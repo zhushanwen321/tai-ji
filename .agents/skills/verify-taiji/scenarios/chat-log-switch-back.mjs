@@ -233,8 +233,8 @@ export async function run(ctx) {
     const getEntriesInWindow = [...windowLog.matchAll(/\[rpc\] send: type=get_entries/g)].length
     const resyncLines = [...windowLog.matchAll(/\[chat-log\] resync session\.history \{[\s\S]*?\n/g)].map((m) => m[0])
     const historyLines = resyncLines.length
-    const switchBackLine = resyncLines.find((l) => l.includes("reason: 'switch-back'"))
-    const epochZeroLine = resyncLines.find((l) => /epoch: 0[,\s]/.test(l))
+    const switchBackLine = resyncLines.find((l) => l.includes('"reason":"switch-back"'))
+    const epochZeroLine = resyncLines.find((l) => /"epoch":0[,\s}]/.test(l))
     ev.assert('C: 切回期间无 get_entries 调用（不拉 pi entry 树）', getEntriesInWindow === 0, {
       channel: 'C', expected: 0, actual: getEntriesInWindow,
     })
@@ -273,14 +273,13 @@ export async function run(ctx) {
       channel: 'A', expected: STEP_COUNT, actual: summaryRows,
     })
 
-    // 轮头 tokens = 日志侧各 assistant usage.outputTokens 之和（独立事实源 = logDump）
-    const expectedTokens = dumpRecords.reduce((sum, r) => {
-      const entry = r?.payload?.entry
-      const msg = entry?.message
-      if (!msg || msg.role !== 'assistant') return sum
-      const u = msg.usage ?? {}
-      const out = typeof u.output === 'number' ? u.output : typeof u.outputTokens === 'number' ? u.outputTokens : 0
-      return sum + out
+    // 轮头 tokens = 快照侧各 assistant usage.outputTokens 之和（独立事实源 = session.history
+    // 的 runtime 侧折叠；渲染侧若重复计数会翻倍）
+    const historyForTokens = await protocol.call('session.history', { sessionId: sidA }, { timeoutMs: 60_000 })
+    const expectedTokens = (historyForTokens.messages ?? []).reduce((sum, m) => {
+      if (m.role !== 'assistant') return sum
+      const out = m.usage?.outputTokens
+      return sum + (typeof out === 'number' ? out : 0)
     }, 0)
     const tokensText = await page.locator('[data-testid="turn-meta-tokens"]').first().innerText().catch(() => '')
     const shownTokens = Number((tokensText.replace(/[^\d]/g, '') || '0'))
@@ -358,6 +357,18 @@ export async function run(ctx) {
     void bashSince
 
     await ui.screenshot('t1-final')
+    const domShape = await page.evaluate(() => {
+      const units = Array.from(document.querySelectorAll('.trace-blk')).map((n) => ({
+        cls: n.className,
+        text: (n.innerText ?? '').slice(0, 60),
+      }))
+      return {
+        units,
+        testids: Array.from(document.querySelectorAll('[data-testid]')).map((n) => n.getAttribute('data-testid')),
+        bodyHas: (needle) => document.body.innerHTML.includes(needle),
+      }
+    })
+    ev.attach('dom-shape', JSON.stringify(domShape, null, 2))
     ev.attach('logDump-summary', JSON.stringify({
       sid: sidA,
       epoch: dump.epoch,
