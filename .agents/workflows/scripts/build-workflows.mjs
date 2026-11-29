@@ -37,6 +37,7 @@
 //   ~/.agents/scripts/workflow-observe.mjs（workflow 外步骤记录命令）。改事件字段或
 //   阶段词表必须三处同步。
 
+import { execSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
@@ -214,6 +215,37 @@ function lexSegments(src) {
 }
 
 // ── pi 管线 ①：代码区 agent( → wfAgent(（词法安全，字符串/注释/正则内不动） ──
+function checkPiArtifactSyntax(name, piOut) {
+  let root;
+  try {
+    root = execSync("git rev-parse --show-toplevel", { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  } catch {
+    return "构建闸无法定位仓根（git rev-parse --show-toplevel 失败，cwd 非仓内）——pi 产物语法闸跳过检查，请手动核验或在工作区内构建";
+  }
+  const syntaxSrcPath = join(root, "packages", "subagent-core", "src", "orchestration", "script-syntax.ts");
+  let namesSrc;
+  try {
+    namesSrc = readFileSync(syntaxSrcPath, "utf8");
+  } catch {
+    return `构建闸无法读引擎保留名清单（${syntaxSrcPath}）——该分支未含 subagent-core 时跳过检查，请手动核验`;
+  }
+  const m = namesSrc.match(/WORKER_IIFE_HOST_DECLARED_NAMES = \[([\s\S]*?)\] as const/);
+  if (!m) {
+    return "构建闸锚失配：script-syntax.ts 的 WORKER_IIFE_HOST_DECLARED_NAMES 形态变了——同步本闸提取器（engine-sync）";
+  }
+  const names = [...m[1].matchAll(/"([\w$]+)"/g)].map((x) => x[1]);
+  if (names.length === 0) {
+    return "构建闸提取保留名为 0——提取器与引擎源形态失配（engine-sync）";
+  }
+  const hostDecls = names.map((n) => `const ${n} = null;`).join("\n");
+  try {
+    new Function(`(async () => {\n${hostDecls}\n${piOut} })();`);
+    return null;
+  } catch (err) {
+    return `pi 产物语法闸红（顶层声明撞宿主预声明名或语法错，宿主名单 ${names.length} 名）：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
 function rewriteAgentCalls(src) {
   const segments = lexSegments(src);
   let count = 0;
@@ -371,6 +403,19 @@ for (const name of NAMES) {
   const piShared = stripTs(rewrittenFull.text);
   const zcOut = stitch(zcTpl, sharedFull);
   const piOut = stitch(piTpl, piShared);
+
+  // 构建期语法闸（pi 产物）：拼「宿主预声明假段 + 产物」过 new Function——产物顶层
+  // 声明撞宿主名在写盘前红，不再等运行期（2026-11-30 前移；此前坏产物静默落盘）。
+  // 保留名名单现读本 worktree 引擎源码（script-syntax.ts 清单是 builder 宿主段的对账
+  // 镜像，单测互查保证同步）——零副本：引擎改名单本闸自动跟随。仓定位 = cwd 的 git
+  // toplevel（多 worktree 各有全量源码）。注意宿主实际运行名单以运行中宿主版本为准，
+  // 引擎升级后重启宿主前，运行期闸（script-syntax 派发期检查）仍守旧名单一侧。
+  const piSyntaxErr = checkPiArtifactSyntax(name, piOut);
+  if (piSyntaxErr) {
+    console.error(`✗ ${name}: ${piSyntaxErr}`);
+    dirty++;
+    continue;
+  }
 
   // 观测契约核对（构建期门禁）
   const obsErrors = [];

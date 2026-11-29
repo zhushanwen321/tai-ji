@@ -2,10 +2,20 @@
  * chat-log-switch-back —— 真机 T1（docs/chat-log/acceptance.md T1 行）。
  *
  * 场景：faux 实例低速流式（TAIJI_FAUX_TPS 固定）长回合生成中切到另一 session 再切回；
- * 断言对话流不重复、过程卡计数 = 脚本步数、轮头 outputTokens = 各 step 之和（非 2 倍）、
- * 在飞消息仍在且流继续；回合结束后重开 session 对话流一致（live ≡ reload）；runtime 日志
- * 侧证明快照来自 runtime 日志（切回期间无 get_entries、无 epoch 0 文件直读回退、有
- * reason=switch-back 的重同步诊断记录）。覆盖面含 bash 执行行与 skill 注入提示行。
+ * 断言对话流不重复、轮头 outputTokens = 各 step 之和（非 2 倍）、在飞消息仍在且流继续；
+ * 回合结束后重开 session 对话流一致（live ≡ reload）；runtime 日志侧证明快照来自 runtime
+ * 日志（切回期间无 get_entries、无 epoch 0 文件直读回退、有 reason=switch-back 的重同步
+ * 诊断记录）。覆盖面含 bash 执行行与 skill 注入提示行。
+ *
+ * 断言口径（宿主裁决 2026-11-29，docs/chat-log/t1-rootcause.md §4 F1/F2/F3）：
+ * - F1 折叠形态按**折叠态 + 展开态两步**立：折叠是现行产品形态（chat-turn-fold-redesign
+ *   2026-11-08 裁决，不得回退）→ 回合落成后只断末位正文；过程卡与中间正文的计数断言放
+ *   展开态，展开态由剧本自己点开产品折叠开关（TurnMeta chevron）。
+ * - F2 哨兵收集根 = `[data-testid="message-stream"]`：TurnRail 的 agent 摘要（第一条非空
+ *   assistant 正文）与 bash 块的 command/output 是合法产品表面，按 body 全文收集会把它们
+ *   算成消息重复；bash 行按容器级（`turn-inline-bash`）计。
+ * - F3 skill 覆盖面改用**失效 skill**（不存在的 name → `skill_missing` 降级分支）：成功注入
+ *   按 D8 契约静默不产提示行，成功面没有可断言的 DOM 行。
  *
  * 退出标记（acceptance 预期列）：SWITCH_BACK_NO_DUPLICATE / SNAPSHOT_FROM_LOG。
  *
@@ -29,6 +39,13 @@ const TEXT_SENTINELS = ['SWB-TEXT-1', 'SWB-TEXT-2', 'SWB-TEXT-3', 'SWB-TEXT-4', 
 
 /** composer bash 执行行哨兵（bash 执行面的覆盖）。 */
 const BASH_SENTINEL = 'SWB-BASH-LINE-OK'
+
+/**
+ * 失效 skill 名（F3）：刻意取不存在的 name 走 `skill_missing` 降级分支——成功注入按 D8
+ * 契约静默（不产 notice、无 DOM 行），成功面没有可断言的提示行。保留 `chat-log-probe`
+ * 前缀约定便于在证据里辨认本剧本的覆盖面。
+ */
+const MISSING_SKILL_NAME = 'chat-log-probe-missing'
 
 export const meta = {
   id: 'chat-log-switch-back',
@@ -69,24 +86,37 @@ export const meta = {
     ],
   },
   provable: [
-    '切回后每个正文哨兵在对话流出现次数 = 1（零重复）',
-    '回合落成后过程卡（agg-summary-row）计数 = 脚本步数',
+    '折叠态（回合落成后）：消息流只显末位正文且各一次（现行折叠形态，不得回退）',
+    '展开态（剧本点开末位回合）：5 个正文各一次、过程卡（agg-summary-row）计数 = 脚本步数、哨兵序 = 脚本序',
     '轮头已生成 tokens = 日志侧各 assistant usage.outputTokens 之和（非 2 倍）',
     '切回瞬间在飞消息仍在且正文继续增长（流未重启）',
     '回合结束后切走再切回，对话流哨兵序与 session.history 快照一致（live ≡ reload）',
     '切回期间 runtime 无 get_entries 调用、无 epoch 0 文件直读回退、有 reason=switch-back 重同步诊断记录',
-    'bash 执行行与 skill 注入提示行切回后仍在且出现次数 = 1',
+    'bash 执行行切回后仍在且容器级计数 = 1（command/output 双元素不计为两份）',
+    '失效 skill 注入提示行在场（skill_missing 降级分支）且切回后仍在、各一次',
   ],
   notProvable: [
     '「切回期间无会话文件读取」的文件系统级证明（无文件读审计点）：本剧本以「无 get_entries + 诊断记录 epoch≥1/watermark>0 + logDump 非空」三证据反证快照来自 runtime 日志，不做 strace 级取证',
+    'skill 成功注入的提示行（D8 契约：成功静默，runtime 不产 notice）：本剧本覆盖面改用失效 skill，成功面无 DOM 行可断',
+    'turn 展开态跨快照保持（回合稳定键随首条消息身份重算）：展开态由剧本在每次断言前重新点开，不把「展开态自己记住」当契约',
   ],
 }
 
-/** 元素直接文本子节点包含 needle 的次数（正文在分区出现次数的 DOM 判据）。 */
+/**
+ * 消息流投影根（F2 断言口径）：哨兵收集与正文计数只认 message-stream（选择器字面见各
+ * evaluate 内——page.evaluate 在浏览器上下文求值，不吃外层常量）。
+ *
+ * 排除的合法产品表面（按 body 全文收集会把它们算成消息重复）：TurnRail 浮层的 agent
+ * 摘要（summarize-turn 取第一条非空 assistant 正文，常驻 DOM）、侧栏悬浮卡。
+ */
+
+/** 元素直接文本子节点包含 needle 的次数（正文在消息流出现次数的 DOM 判据）。 */
 async function countOwnText(page, needle) {
   return page.evaluate((n) => {
+    const root = document.querySelector('[data-testid="message-stream"]')
+    if (root === null) return -1
     let count = 0
-    for (const el of Array.from(document.querySelectorAll('*'))) {
+    for (const el of Array.from(root.querySelectorAll('*'))) {
       const own = Array.from(el.childNodes)
         .filter((c) => c.nodeType === Node.TEXT_NODE)
         .map((c) => c.textContent ?? '')
@@ -97,11 +127,13 @@ async function countOwnText(page, needle) {
   }, needle)
 }
 
-/** 文档序收集命中的哨兵（live ≡ reload 的序列判据）。 */
+/** 消息流内文档序收集命中的哨兵（live ≡ reload 的序列判据）。 */
 async function orderedSentinels(page, needles) {
   return page.evaluate((list) => {
+    const root = document.querySelector('[data-testid="message-stream"]')
+    if (root === null) return []
     const out = []
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
     let node
     while ((node = walker.nextNode())) {
       const t = node.textContent ?? ''
@@ -109,6 +141,59 @@ async function orderedSentinels(page, needles) {
     }
     return out
   }, needles)
+}
+
+/**
+ * bash 执行行计数（F2 断言口径）：按容器级计——一个 bash 行的 command `<span>` 与 output
+ * `<pre>` 是两个都含哨兵的元素，「含哨兵的元素数」会把同一行算成两份。容器 testid
+ * （turn-inline-bash）一行一个。
+ */
+async function countBashRows(page, needle) {
+  return page.evaluate((n) => {
+    const rows = Array.from(document.querySelectorAll('[data-testid="turn-inline-bash"]'))
+    return {
+      rows: rows.length,
+      withSentinel: rows.filter((r) => (r.textContent ?? '').includes(n)).length,
+    }
+  }, needle)
+}
+
+/** 消息流内命中的哨兵集合（展开态就绪判据：markdown 渲染异步，块挂载≠正文可达）。 */
+async function streamSentinelHits(page, needles) {
+  return page.evaluate((list) => {
+    const root = document.querySelector('[data-testid="message-stream"]')
+    if (root === null) return []
+    const out = new Set()
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    let node
+    while ((node = walker.nextNode())) {
+      const t = node.textContent ?? ''
+      for (const n of list) if (t.includes(n)) out.add(n)
+    }
+    return [...out]
+  }, needles)
+}
+
+/**
+ * 剧本自己点开末位回合的展开入口（TurnMeta chevron 按钮 = 产品既有折叠开关，不用受控入口）。
+ * 折叠是现行产品形态（chat-turn-fold-redesign 2026-11-08 裁决）；回合稳定键随首条消息身份
+ * 重算（快照整体替换后 user 消息换文件侧身份），每次切回后需重新探测再点。
+ *
+ * 就绪判据 = 全部正文哨兵在消息流可达（不是 agg-summary-row 在场）：MarkdownRenderer 的
+ * markdown 渲染是异步的（shiki 高亮初始化），块挂载后正文要晚一个微任务批次才进 DOM——
+ * 只看聚合行会在「行已在、正文未到」的窗口读到空计数。
+ */
+async function expandLastTurn(page, needles) {
+  const ready = async () => (await streamSentinelHits(page, needles)).length === needles.length
+  if (await ready()) return
+  const toggle = page.locator('button.turn-meta').last()
+  await toggle.waitFor({ state: 'visible', timeoutMs: 20_000 })
+  await toggle.click({ timeoutMs: 20_000 })
+  await pollUntil(async () => (await ready() ? true : null), {
+    timeoutMs: 60_000,
+    intervalMs: 250,
+    label: '末位回合展开且全部正文块在场',
+  })
 }
 
 /** body innerHTML 条件轮询（同 p1-disconnect-selfheal 口径）。 */
@@ -131,22 +216,18 @@ export async function run(ctx) {
   const { protocol, ev, log, instance, dataDir } = ctx
   const gotchas = [
     'faux 每 assistant 轮消费一个 step；stopReason toolUse 执行工具后开下一轮，stop 终止回合',
-    '过程卡（聚合段）以正文块为段边界：脚本每步都带正文 → 段数 = 步数（思考与工具并入段内）',
+    '折叠态（现行产品形态）只显末位正文：过程卡与中间正文的计数断言必须在展开态立，展开态由剧本点开 TurnMeta chevron',
+    '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
+    'bash 行按容器（turn-inline-bash）计：command 与 output 是同一行的两个元素，按含哨兵元素数计会翻倍',
+    'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产提示行',
     '切换走侧栏 .session-item 点击；分组可能折叠，未现时先点 default-project-head 展开',
   ]
   const ui = ctx.ui
   const page = await instance.page()
 
-  // ── 段 0：临时 cwd + 项目级 skill（skill 注入提示行的覆盖面前提）──────────
+  // ── 段 0：临时 cwd（skill 覆盖面用失效 skill，不落项目级 skill 目录）────────
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-swb-'))
-  const skillDir = path.join(cwd, '.taiji', 'skills', 'chat-log-probe')
-  fs.mkdirSync(skillDir, { recursive: true })
-  fs.writeFileSync(
-    path.join(skillDir, 'SKILL.md'),
-    '---\nname: chat-log-probe\ndescription: chat-log 切回验收探针技能\n---\n\n# chat-log-probe\n\n本技能只用于真机验收的 skill 注入提示行覆盖。\n',
-    'utf8',
-  )
-  log(`临时 cwd=${cwd}（含 .taiji/skills/chat-log-probe）`)
+  log(`临时 cwd=${cwd}（无 .taiji/skills：skill 覆盖面走失效分支 ${MISSING_SKILL_NAME}）`)
 
   try {
     // ── 段 1：建两个会话（A = 被测，B = 切走目标）──────────────────────
@@ -169,9 +250,17 @@ export async function run(ctx) {
     await clickSessionItem(ui, 'chatlog-A')
     ev.step({ step: 'ui.activate.A', channel: 'A', exitCode: 0, stats: { sidA } })
 
-    // ── 段 2：发送（带 skill 注入标记）→ 等流式启动 ────────────────────
+    // ── 段 2：composer 发送（真实用户路径）→ 等流式启动 ──────────────────
+    // 走 composer 而非协议直发：skill 注入提示行的内联锚点是 renderer 的乐观气泡 id
+    // （`u-<clientUuid>`，notice.clientUuid 同源），协议直发不建乐观气泡 → 提示行只有 toast
+    // 没有内联行，覆盖面断不到 DOM。chat-log 机制（投递 / 记录 / 快照）两条路径同构。
     const since = protocol.events.length
-    await protocol.send(sidA, 'SWB-PROMPT 开始切回验收 <taiji-skill name="chat-log-probe"/> 请按步骤推进。')
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type(
+      `SWB-PROMPT 开始切回验收 <taiji-skill name="${MISSING_SKILL_NAME}"/> 请按步骤推进。`,
+      { delay: 15 },
+    )
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
     // 分级定位：先用户气泡（投递记录投影）→ 再 assistant 正文（流式记录投影）
     const userBubble = await pollBody(page, (h) => h.includes('SWB-PROMPT'), { timeoutMs: 60_000, label: '用户气泡在场' })
       .then(() => true)
@@ -179,6 +268,22 @@ export async function run(ctx) {
     ev.assert('A: 用户气泡在场（投递记录投影）', userBubble, {
       channel: 'A', expected: 'SWB-PROMPT 在 DOM', actual: `hit=${userBubble}`,
     })
+
+    // 失效 skill 注入提示（F3：发送文本里的 name 不存在 → skill_missing 降级分支）。
+    // 可见面 = toast（D8：失效类必 toast，8s 停留）+ runtime notice{kind:'skill'} 记录
+    // （切回可得性见段 9）。内联行（skill-notice-inline）对本形态结构性不可达：含
+    // `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记
+    // （session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），\    // publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚，只有 toast。
+    // 「在场」在切走前立；轮询预算刻意取小——失败不抛，但等待窗口会吃掉流式窗口。
+    const skillToast = await pollBody(
+      page,
+      (h) => h.includes(`${MISSING_SKILL_NAME} 不存在`),
+      { timeoutMs: 15_000, intervalMs: 250, label: '失效 skill 注入提示（toast）在场' },
+    ).then(() => true).catch(() => false)
+    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing，D8 失效类 toast）`, skillToast, {
+      channel: 'A', expected: `toast 含「${MISSING_SKILL_NAME} 不存在」`, actual: `hit=${skillToast}`,
+    })
+
     await pollBody(page, (h) => h.includes('SWB-TEXT-1'), { timeoutMs: 120_000, label: '首段正文流式启动' })
     ev.step({ step: 'chat.stream.started', channel: 'A', exitCode: 0, stats: { sidA } })
 
@@ -210,7 +315,9 @@ export async function run(ctx) {
     // 流继续：在飞正文长度增长（同一消息继续接收 delta，不是重启）
     const textLenOf = async () =>
       page.evaluate(() => {
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+        const root = document.querySelector('[data-testid="message-stream"]')
+        if (root === null) return 0
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
         let node
         let total = 0
         while ((node = walker.nextNode())) {
@@ -263,14 +370,20 @@ export async function run(ctx) {
       channel: 'A', expected: 'message.complete', actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
     })
 
-    // ── 段 7：落成态断言（零重复 + 过程卡计数 + 轮头 tokens）────────────
+    // ── 段 7：落成态断言（折叠态 = 现行产品形态）+ 轮头 tokens ─────────────
+    // F1 第一步：折叠态。chat-turn-fold-redesign（2026-11-08 裁决）后非工作回合的 trace 区
+    // 只渲染末位正文块，中间正文与聚合段不产出渲染单元——折叠是现行形态，不得回退。
+    const lastSentinel = TEXT_SENTINELS[TEXT_SENTINELS.length - 1]
     for (const s of TEXT_SENTINELS) {
       const n = await countOwnText(page, s)
-      ev.assert(`A: 正文 ${s} 在分区出现次数 = 1`, n === 1, { channel: 'A', expected: 1, actual: n })
+      const expected = s === lastSentinel ? 1 : 0
+      ev.assert(`A: 折叠态正文 ${s} 在消息流出现次数 = ${expected}`, n === expected, {
+        channel: 'A', expected, actual: n,
+      })
     }
-    const summaryRows = await page.locator('[data-testid="agg-summary-row"]').count()
-    ev.assert('A: 过程卡计数 = 脚本步数', summaryRows === STEP_COUNT, {
-      channel: 'A', expected: STEP_COUNT, actual: summaryRows,
+    const foldedSummaryRows = await page.locator('[data-testid="agg-summary-row"]').count()
+    ev.assert('A: 折叠态过程卡不渲染（agg-summary-row = 0，聚合段收进折叠）', foldedSummaryRows === 0, {
+      channel: 'A', expected: 0, actual: foldedSummaryRows,
     })
 
     // 轮头 tokens = 快照侧各 assistant usage.outputTokens 之和（独立事实源 = session.history
@@ -289,12 +402,32 @@ export async function run(ctx) {
       actual: `${shownTokens}（DOM 原文 "${tokensText.trim()}"）`,
     })
 
+    // ── 段 7b：展开态断言（F1 第二步：剧本自己点开末位回合展开入口）─────────
+    await expandLastTurn(page, TEXT_SENTINELS)
+    for (const s of TEXT_SENTINELS) {
+      const n = await countOwnText(page, s)
+      ev.assert(`A: 展开态正文 ${s} 在消息流出现次数 = 1`, n === 1, { channel: 'A', expected: 1, actual: n })
+    }
+    const summaryRows = await page.locator('[data-testid="agg-summary-row"]').count()
+    ev.assert('A: 展开态过程卡计数 = 脚本步数', summaryRows === STEP_COUNT, {
+      channel: 'A', expected: STEP_COUNT, actual: summaryRows,
+    })
+    const expandedOrder = await orderedSentinels(page, TEXT_SENTINELS)
+    ev.assert('A: 展开态哨兵序 = 脚本序', JSON.stringify(expandedOrder) === JSON.stringify(TEXT_SENTINELS), {
+      channel: 'A',
+      expected: TEXT_SENTINELS.join(' → '),
+      actual: expandedOrder.join(' → ') || '(空)',
+    })
+
     // ── 段 8：live ≡ reload（切走再切回 vs session.history 快照）────────
     const liveBefore = await orderedSentinels(page, TEXT_SENTINELS)
     await clickSessionItem(ui, 'chatlog-B')
     await pollBody(page, (h) => !h.includes('SWB-TEXT-1'), { timeoutMs: 30_000, label: '再次切到 B' })
     await clickSessionItem(ui, 'chatlog-A')
     await pollBody(page, (h) => h.includes('SWB-FINAL'), { timeoutMs: 60_000, label: '再次切回 A（末段正文在场）' })
+    // 回合稳定键随首条消息身份重算（快照整体替换后 user 消息换文件侧身份）→ 展开态不跨快照
+    // 保持，重新点开后再比序列（折叠态只有末位正文，无从比序）。
+    await expandLastTurn(page, TEXT_SENTINELS)
     const liveAfter = await orderedSentinels(page, TEXT_SENTINELS)
     ev.assert('A: 重开 session 对话流一致（切走再切回哨兵序不变、各一次）', JSON.stringify(liveBefore) === JSON.stringify(liveAfter) && liveAfter.length === TEXT_SENTINELS.length, {
       channel: 'A',
@@ -317,7 +450,7 @@ export async function run(ctx) {
       channel: 'C', expected: 'epoch>=1 且 watermark>0', actual: `epoch=${history.epoch} watermark=${history.watermark}`,
     })
 
-    // ── 段 9：bash 执行行 + skill 注入提示行（切回后仍在、不重复）────────
+    // ── 段 9：bash 执行行 + 失效 skill 注入提示行（切回后仍在、不重复）────────
     const bashSince = protocol.events.length
     await protocol.call(
       'message.bash',
@@ -325,14 +458,14 @@ export async function run(ctx) {
       { replyType: 'message.status', timeoutMs: 120_000 },
     )
     await pollBody(page, (h) => h.includes(BASH_SENTINEL), { timeoutMs: 60_000, label: 'bash 执行行在场' })
-    const bashCountBefore = await countOwnText(page, BASH_SENTINEL)
-
-    // skill 注入提示行（发送时带 <taiji-skill/> 标记 → runtime 产 notice）
-    const skillNoticeCount = await page.locator('[data-testid="skill-notice-inline"]').count()
-    ev.assert('A: skill 注入提示行在场（首轮发送即注入）', skillNoticeCount >= 1, {
-      channel: 'A', expected: '>=1', actual: skillNoticeCount,
+    const bashBefore = await countBashRows(page, BASH_SENTINEL)
+    ev.assert('A: bash 执行行容器级计数 = 1（command/output 双元素不计两份）', bashBefore.rows === 1 && bashBefore.withSentinel === 1, {
+      channel: 'A',
+      expected: 'rows=1 且含哨兵行=1',
+      actual: `rows=${bashBefore.rows} withSentinel=${bashBefore.withSentinel}`,
     })
 
+    // 失效 skill 注入提示行（段 2.5 已立「在场」；此处对账切回后仍在且不重复）
     // 切走再切回：两个覆盖面的行都应在场且恰好一份
     await clickSessionItem(ui, 'chatlog-B')
     await pollBody(page, (h) => !h.includes('SWB-FINAL'), { timeoutMs: 30_000, label: '覆盖面部切到 B' })
@@ -340,13 +473,23 @@ export async function run(ctx) {
     await clickSessionItem(ui, 'chatlog-A')
     await pollBody(page, (h) => h.includes(BASH_SENTINEL), { timeoutMs: 60_000, label: '覆盖面切回 A' })
 
-    const bashCountAfter = await countOwnText(page, BASH_SENTINEL)
-    ev.assert('A: bash 执行行切回后仍在且出现次数 = 1', bashCountAfter === 1 && bashCountBefore >= 1, {
-      channel: 'A', expected: 1, actual: `${bashCountAfter}（切回前 ${bashCountBefore}）`,
+    const bashAfter = await countBashRows(page, BASH_SENTINEL)
+    ev.assert('A: bash 执行行切回后仍在且容器级计数 = 1', bashAfter.rows === 1 && bashAfter.withSentinel === 1, {
+      channel: 'A',
+      expected: 'rows=1 且含哨兵行=1',
+      actual: `rows=${bashAfter.rows} withSentinel=${bashAfter.withSentinel}（切回前 rows=${bashBefore.rows}）`,
     })
-    const skillNoticeAfter = await page.locator('[data-testid="skill-notice-inline"]').count()
-    ev.assert('A: skill 注入提示行切回后仍在且出现次数 = 1', skillNoticeAfter === 1, {
-      channel: 'A', expected: 1, actual: skillNoticeAfter,
+    // 「切回后仍在且不重复」：notice{kind:'skill'} 记录驻留 runtime 日志，随快照与
+    // records 回放可得（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）；DOM 内联行
+    // 本形态结构性不可达（段 2.5 注释），不重复由记录条数承担。
+    const finalDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
+    const skillNoticeRecords = (Array.isArray(finalDump.records) ? finalDump.records : []).filter(
+      (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
+    )
+    ev.assert('A: 失效 skill 注入提示切回后仍在且不重复（notice{kind:skill} 记录恰一条）', skillNoticeRecords.length === 1, {
+      channel: 'A',
+      expected: 1,
+      actual: `${skillNoticeRecords.length}${skillNoticeRecords[0] ? `（reason=${skillNoticeRecords[0].payload?.details?.reason}）` : ''}`,
     })
     // 覆盖面切回同样不得拉 pi entry 树
     const finalWindow = readRuntimeLog(dataDir).slice(logLenBeforeFinalBack)
@@ -378,6 +521,18 @@ export async function run(ctx) {
       kinds: dumpRecords.reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
       expectedTokens,
       shownTokens,
+      skillNoticeRecords: skillNoticeRecords.length,
+      bashRows: bashAfter.rows,
+    }, null, 2))
+    // F4 空种子补锚的观测面：快照出口的锚（切快照时派生，取自段 8 的 history reply）
+    // 与日志登记的锚（logDump 所见，空种子恒 null）对照
+    ev.attach('anchor-probe', JSON.stringify({
+      snapshotAnchorEntryId: history.anchorEntryId ?? null,
+      logDumpAnchorEntryId: dump.anchorEntryId,
+      firstMessageFileSideId: (() => {
+        const first = (history.messages ?? [])[0]
+        return first === undefined ? null : (first.piEntryId ?? first.id)
+      })(),
     }, null, 2))
 
     log('SWITCH_BACK_NO_DUPLICATE')
