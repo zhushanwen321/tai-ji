@@ -31,7 +31,10 @@
  *   visibilitychange 事件驱动该产品路径（等价于用户切回前台）；
  * - runtime 重启手段沿用 a3-runtime-restart-recovery（runtimePidOf + SIGKILL + 等
  *   「Restart succeeded on port」日志 + waitReady）；
- * - pi 崩溃手段沿用 p0-stall-kill9-crash-baseline（ps 三锚定定位本实例 pi 子进程）。
+ * - pi 崩溃手段 = 精确定位被测 session 的 pi 进程后 SIGKILL（runtime 直系子进程 + `--mode rpc`
+ *   + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错，禁取第一个；依据见
+ *   locateSessionPiProcess 注释——p0-stall-kill9 的「command 含 repo 路径」匹配式在本
+ *  形态会命中本 worktree 全部 pi 进程，首跑实测杀错进程致横幅断言超时）。
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -106,6 +109,7 @@ export const meta = {
     '真实网络分区/网卡断开形态（本剧本断连 = WS 路由层关闭，页面与 runtime 进程均本地存活）',
     '重连入口以合成 visibilitychange 驱动产品的 visibility 重连路径（ws-client 无自动重连定时器，ADR-0190 零定时器）；等价于用户切回前台，非真实焦点事件',
     'skill 注入提示的 DOM 面（toast / skill-notice-inline 内联行）：含 `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚；本剧本的 skill 覆盖面断在 runtime notice{kind:skill} 记录上',
+    '「杀哪个 pi 进程」不靠 argv 宽匹配 / 顺序 / 时间推断：定位 = runtime 直系子进程 ∩ `--mode rpc` ∩ 实际 cwd=会话 cwd，零命中或多命中即抛错（列候选清单）不做兜底；被测 session 的 pi 尚未成为 runtime 直系子进程时本形态不可判定',
   ],
 }
 
@@ -148,18 +152,91 @@ async function hasStopButton(page) {
   return html.includes('stop-btn')
 }
 
-/** ps 扫描本实例 pi 子进程（锚定：--mode rpc + worktree 路径；ppid 链不可靠，同 p0-stall-kill9）。 */
-function listInstancePiProcesses(repo) {
-  const out = spawnSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' })
-  const rows = []
+/**
+ * 进程实际 cwd（lsof -d cwd -F n：输出形如 `p<pid>` / `fcwd` / `n<path>`）。
+ * macOS 上 /var 是 /private/var 的符号链接，lsof 报的是解析后的真实路径——比较前必须
+ * realpath 化（见 samePath）。
+ * @returns {string|null} 取不到（进程已退出 / lsof 不可用）时返回 null。
+ */
+function processCwdOf(pid) {
+  let out
+  try {
+    out = spawnSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-F', 'n'], { encoding: 'utf8', timeout: 10_000 })
+  } catch {
+    return null
+  }
+  for (const line of String(out.stdout ?? '').split('\n')) {
+    const t = line.trim()
+    if (t.startsWith('n')) return t.slice(1)
+  }
+  return null
+}
+
+/** 路径相等判定：字面相等或 realpath 后相等（/var → /private/var 链接形态）。 */
+function samePath(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  if (a === b) return true
+  let ra = a
+  let rb = b
+  try {
+    ra = fs.realpathSync(a)
+  } catch {
+    /* 路径不存在时退回原值 */
+  }
+  try {
+    rb = fs.realpathSync(b)
+  } catch {
+    /* 同上 */
+  }
+  return ra === rb
+}
+
+/**
+ * 精确定位「被测 session 的主 agent pi 进程」——禁「取第一个候选」。
+ *
+ * 三锚定合取（缺一即抛，不猜、不用顺序/时间兜底）：
+ *   ① ppid = runtime 直系子进程：runtime 进程 pid 由 runtimePidOf(dataDir) 取
+ *      （lsof LISTEN 持有者 + --builtin-plugins-dir 指纹），主 agent pi 恒为 runtime
+ *      spawn 的直系子进程（packages/runtime/src/infra/pi/rpc-client.ts:397
+ *      `spawn(piCmd, args, { cwd: spawnCwd, … })`，无中间 shell / 无进程组中介）；
+ *   ② command 含 `--mode rpc`：pi CLI 的 RPC 形态标记（PI_SPAWN_MODE_ARGS）；
+ *   ③ 实际 cwd === 被测 session 的 cwd：spawn 侧 cwd 即会话 cwd，lsof 读 OS 真值。
+ * 恰好一个命中才采用；零命中或多命中都抛错，错误文案列出全部候选（pid + ppid + cwd）。
+ *
+ * 为什么废弃「command 含 repo 路径 + 取第一个」：pi 的 argv 本身不含 repo 路径，命中来自
+ * `--extension <repo>/apps/electron/resources/extensions/...` 这类值——该匹配器对本
+ * worktree 的**全部** pi 进程（本实例其它 session 的 pi、subagent 的 pi）一律命中，再取
+ * 第一个就杀错进程。T2 首跑实测：matched=5、杀到的不是被测 session 的 pi，runtime 日志
+ * 全程无 `[pi-respawn] … pi process died unexpectedly` 行（crashExit 的唯一 warn），
+ * 崩溃恢复横幅因此永不产生——剧本缺陷，不是实现缺陷。
+ *
+ * @returns {{pid:number, ppid:number, cwd:string|null, command:string, runtimePid:number, directChildren:Array}}
+ */
+function locateSessionPiProcess(dataDir, sessionCwd) {
+  const runtimePid = runtimePidOf(dataDir)
+  if (!runtimePid) {
+    throw new Error('pi 定位链第①步失败：runtimePidOf(dataDir) 零命中（runtime 未就绪或端口文件缺失）——无法收窄到 runtime 直系子进程，不做宽匹配兜底')
+  }
+  const out = spawnSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8', timeout: 15_000 })
+  const directChildren = []
   for (const line of String(out.stdout ?? '').split('\n')) {
     const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/)
     if (!m) continue
-    if (m[3].includes('--mode rpc') && m[3].includes(repo)) {
-      rows.push({ pid: Number(m[1]), ppid: Number(m[2]), command: m[3].slice(0, 200) })
-    }
+    if (Number(m[2]) !== runtimePid) continue
+    if (!m[3].includes('--mode rpc')) continue
+    directChildren.push({ pid: Number(m[1]), ppid: Number(m[2]), command: m[3].slice(0, 200) })
   }
-  return rows
+  const candidates = directChildren.map((c) => ({ ...c, cwd: processCwdOf(c.pid) }))
+  const hits = candidates.filter((c) => samePath(c.cwd, sessionCwd))
+  if (hits.length !== 1) {
+    const listing = candidates.map((c) => `pid=${c.pid} ppid=${c.ppid} cwd=${c.cwd ?? '(不可读)'}`).join('\n  ')
+    throw new Error(
+      `pi 定位失败：runtime(pid=${runtimePid}) 直系 --mode rpc 子进程中 cwd 与会话 cwd 相等的有 ${hits.length} 个（要求恰好 1 个）。\n` +
+      `  会话 cwd=${sessionCwd}\n  候选（${candidates.length} 个）：\n  ${listing || '(无)'}\n` +
+      `  不取第一个、不按顺序猜：零命中说明该 session 的 pi 尚无 runtime 直系子进程关系，多命中说明 cwd 判据不足以收窄，两者都不可判定。`,
+    )
+  }
+  return { ...hits[0], runtimePid, directChildren: candidates }
 }
 
 /** 新建一条独立协议连接（runtime 重启后旧连接的 WS 已死，缓存句柄不可复用）。 */
@@ -169,7 +246,7 @@ async function freshProtocol(dataDir) {
 }
 
 export async function run(ctx) {
-  const { protocol, ev, log, instance, dataDir, repo } = ctx
+  const { protocol, ev, log, instance, dataDir } = ctx
   const gotchas = [
     'faux 响应队列是 per-pi-进程的：pi 崩溃重启后队列从头开始，故脚本按「首轮短回复 + 两个长回合」设计',
     '断连即整屏切「连接中…」过渡屏（App.vue 非 connected 分支卸载 AppShell）——断连窗口内对话 DOM 不可断言',
@@ -177,6 +254,7 @@ export async function run(ctx) {
     'runtime 重启后 pi 随 runtime 一起死，在飞回合不可能续流——isGenerating 复位为 false 是正确终态',
     '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
     'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产 notice；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 notice 记录，没有内联行',
+    '杀 pi 前必须精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错——按「command 含 repo 路径」匹配会命中本 worktree 全部 pi 进程，取第一个即杀错（横幅断言超时的根因）',
   ]
   const ui = ctx.ui
   const page = await instance.page()
@@ -222,10 +300,16 @@ export async function run(ctx) {
     ev.assert('B: 首轮正常落成', true, { channel: 'B', expected: 'message.complete', actual: 'ok' })
 
     // ── 段 3：杀 pi → 崩溃恢复横幅（一次性 notice 记录的产生点）──────
-    const piRows = listInstancePiProcesses(repo)
-    if (piRows.length === 0) throw new Error('未定位到本实例 pi 子进程（ps 锚定 --mode rpc + worktree 路径）')
-    signalPid(piRows[0].pid, 'SIGKILL')
-    ev.step({ step: 'pi.kill9', channel: 'C', exitCode: 0, stats: { pid: piRows[0].pid, matched: piRows.length } })
+    // 精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + cwd=会话 cwd 三锚定合取，
+    // 零命中/多命中都抛错（禁「取第一个」——首跑实测因此杀错进程，见 locateSessionPiProcess 注释）。
+    const pi = locateSessionPiProcess(dataDir, cwd)
+    ev.assert('C: 被测 session 的 pi 进程定位唯一（runtime 直系 + --mode rpc + cwd=会话 cwd）', samePath(pi.cwd, cwd) && pi.ppid === pi.runtimePid, {
+      channel: 'C',
+      expected: `恰好 1 个候选，ppid=${pi.runtimePid}，cwd=${cwd}`,
+      actual: `pid=${pi.pid} ppid=${pi.ppid} cwd=${pi.cwd ?? '(不可读)'}（runtime 直系 --mode rpc 子进程共 ${pi.directChildren.length} 个）`,
+    })
+    signalPid(pi.pid, 'SIGKILL')
+    ev.step({ step: 'pi.kill9', channel: 'C', exitCode: 0, stats: { pid: pi.pid, ppid: pi.ppid, cwd: pi.cwd, runtimePid: pi.runtimePid, directChildren: pi.directChildren.length } })
 
     // 杀 pi 后发下一轮：lazy restore 成功 → notice{pi-respawn} → 崩溃恢复横幅
     const since2 = protocol.events.length
