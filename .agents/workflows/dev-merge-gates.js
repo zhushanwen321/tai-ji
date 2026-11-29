@@ -44,25 +44,25 @@ usage: |
 // 安全改写（agent( → wfAgent(、.ask<T>( → .ask("T", ）并剥离 TS 后在 @@STITCH@@ 处拼入
 // 本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
-// ── $ARGS（平铺字符串）→ argv 对象（zcode 形态）──
+// ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 本层只做承载形态转换；白名单校验与类型 fail-fast 全部由公共体参数段接管（单一权威，
-// 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 argv。
+// 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 args。
 const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
-const argv = {};
+const args = {};
 {
   const raw = $ARGS || {};
-  if (raw.base !== undefined) argv.base = strArg(raw.base);
+  if (raw.base !== undefined) args.base = strArg(raw.base);
   if (raw.maxRounds !== undefined) {
-    argv.maxRounds = typeof raw.maxRounds === "number"
+    args.maxRounds = typeof raw.maxRounds === "number"
       ? raw.maxRounds
       : /^\d+(\.\d+)?$/.test(strArg(raw.maxRounds)) ? Number(strArg(raw.maxRounds)) : raw.maxRounds;
   }
-  if (raw.worktree !== undefined) argv.worktree = strArg(raw.worktree);
-  if (raw.taskId !== undefined) argv.taskId = strArg(raw.taskId);
-  if (raw.executionId !== undefined) argv.executionId = strArg(raw.executionId);
-  if (raw.sampleType !== undefined) argv.sampleType = strArg(raw.sampleType);
+  if (raw.worktree !== undefined) args.worktree = strArg(raw.worktree);
+  if (raw.taskId !== undefined) args.taskId = strArg(raw.taskId);
+  if (raw.executionId !== undefined) args.executionId = strArg(raw.executionId);
+  if (raw.sampleType !== undefined) args.sampleType = strArg(raw.sampleType);
 }
 
 // ── 结构化返回 schema（公共体 ask<T> 的 T → 手写 JSON Schema；引擎 ajv 校验）──
@@ -572,7 +572,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-3376a7f2"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-9bf0a4bb"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
 // 结构化 verdict 硬校验 / 分组修复 / R2+ 对账 / 熔断），已登记差异：
@@ -880,22 +880,22 @@ async function main() {
     }
     // ── 参数窄化 + 白名单（fail-fast；自顶层移入——failObs 需 await，return main() 形态
     //    的顶层不可 await）──
-    for (const key of Object.keys(argv)) {
+    for (const key of Object.keys(args)) {
         if (!VALID_ARG_KEYS.has(key)) {
             await failObs("invalid-args", `未知参数: ${key}（合法参数: ${[...VALID_ARG_KEYS].join("/")}）`);
         }
     }
-    if (argv.base !== undefined && (typeof argv.base !== "string" || argv.base.trim() === "")) {
-        await failObs("invalid-args", `参数 base 非法：${String(argv.base)}（应为非空 ref 名，缺省由 workflow 自解析 merge-base）`);
+    if (args.base !== undefined && (typeof args.base !== "string" || args.base.trim() === "")) {
+        await failObs("invalid-args", `参数 base 非法：${String(args.base)}（应为非空 ref 名，缺省由 workflow 自解析 merge-base）`);
     }
-    const rawMaxRounds = argv.maxRounds;
+    const rawMaxRounds = args.maxRounds;
     if (rawMaxRounds !== undefined && (typeof rawMaxRounds !== "number" || !Number.isFinite(rawMaxRounds) || rawMaxRounds < 1)) {
         await failObs("invalid-args", `参数 maxRounds 非法：${String(rawMaxRounds)}（应为 ≥1 的数字，上界 50 自动截断）`);
     }
     const maxRounds = typeof rawMaxRounds === "number" && rawMaxRounds >= 1
         ? Math.min(50, Math.floor(rawMaxRounds))
         : 10;
-    const rawWorktree = typeof argv.worktree === "string" ? argv.worktree.trim() : "";
+    const rawWorktree = typeof args.worktree === "string" ? args.worktree.trim() : "";
     if (rawWorktree !== "" && !rawWorktree.startsWith("/")) {
         await failObs("invalid-args", `参数 worktree 非法：${rawWorktree}（应为 feat worktree 绝对路径；宿主会话目录不是该 worktree 时必传）`);
     }
@@ -903,7 +903,7 @@ async function main() {
     // 存在性探针（D-1 前移）：前缀合法但路径不存在/不是目录的参数，原本要到首个 git 调用
     // 才以 cd 失败爆出且 stderr 归因模糊——在参数校验段直接 fail-fast。bash test 直查
     // 不依赖 node（node 未就绪时探针仍须可判定）；不经 runSh——runSh 会先 cd 进该路径，
-    // 路径不存在时探针自身失真。路径经 shellQuote 内嵌（参数来自 argv，引号闭合后无
+    // 路径不存在时探针自身失真。路径经 shellQuote 内嵌（参数来自 args，引号闭合后无
     // 注入面）；未传 worktree（空串）不探
     if (rawWorktree !== "") {
         const probeScript = `if [ -d ${shellQuote(rawWorktree)} ]; then echo dir; elif [ -e ${shellQuote(rawWorktree)} ]; then echo file; else echo missing; fi`;
@@ -916,7 +916,7 @@ async function main() {
             await failObs("invalid-args", `参数 worktree 指向的路径不是目录：${rawWorktree}（应为 feat worktree 目录路径）。恢复：ls <workspace 根> 核对后重新发起`);
         }
     }
-    report({ stage: "start", base: argv.base ?? "auto(merge-base github/main HEAD)" });
+    report({ stage: "start", base: args.base ?? "auto(merge-base github/main HEAD)" });
     // （观测 home 装配与 execution start 已在参数校验前完成）
     async function existsViaNode(path) {
         const r = await runSh("node", ["-e", EXISTS, path]);
@@ -1228,7 +1228,7 @@ async function main() {
     phase("gates（质量门聚合 + changeset 前置）");
     report({ stage: "gates" });
     // base 解析（与 quality-gates.mjs resolveBase 的 dev-merge 侧同口径：显式 > merge-base github/main HEAD > main）
-    let base = typeof argv.base === "string" ? argv.base.trim() : "";
+    let base = typeof args.base === "string" ? args.base.trim() : "";
     if (base === "") {
         const mb = await runSh("git", ["merge-base", "github/main", "HEAD"]);
         base = mb.exitCode === 0 ? mb.stdout.trim() : "main";
@@ -1578,7 +1578,7 @@ async function main() {
             // 根因与恢复动作都不同，报错拆开写（基线登记归类：git 工具 stderr 错误信号归因，
             // format-validation，非 agent 输出证据搜索）
             if (wt === "" && /not a git repository/i.test(reportTopRes.stderr)) {
-                throw new Error("宿主会话目录不是 git 仓库（workspace 根形态）且未传 worktree 参数。恢复：CreateWorkflow argv.worktree = <feat worktree 绝对路径> 后重新发起（pi 宿主对应 workflow run --args worktree=<feat worktree 绝对路径>）");
+                throw new Error("宿主会话目录不是 git 仓库（workspace 根形态）且未传 worktree 参数。恢复：CreateWorkflow args.worktree = <feat worktree 绝对路径> 后重新发起（pi 宿主对应 workflow run --args worktree=<feat worktree 绝对路径>）");
             }
             throw new Error(`无法解析项目根（git rev-parse --show-toplevel 失败，exit ${reportTopRes.exitCode}）：${reportTopRes.stderr.trim() || "无 stderr"}；确认在 worktree 根发起后重新发起`);
         }

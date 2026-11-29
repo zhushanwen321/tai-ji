@@ -44,25 +44,25 @@ usage: |
 // 安全改写（agent( → wfAgent(、.ask<T>( → .ask("T", ）并剥离 TS 后在 @@STITCH@@ 处拼入
 // 本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
-// ── $ARGS（平铺字符串）→ argv 对象（zcode 形态）──
+// ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 本层只做承载形态转换；白名单校验与类型 fail-fast 全部由公共体参数段接管（单一权威，
-// 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 argv。
+// 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 args。
 const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
-const argv = {};
+const args = {};
 {
   const raw = $ARGS || {};
-  if (raw.base !== undefined) argv.base = strArg(raw.base);
+  if (raw.base !== undefined) args.base = strArg(raw.base);
   if (raw.maxRounds !== undefined) {
-    argv.maxRounds = typeof raw.maxRounds === "number"
+    args.maxRounds = typeof raw.maxRounds === "number"
       ? raw.maxRounds
       : /^\d+(\.\d+)?$/.test(strArg(raw.maxRounds)) ? Number(strArg(raw.maxRounds)) : raw.maxRounds;
   }
-  if (raw.worktree !== undefined) argv.worktree = strArg(raw.worktree);
-  if (raw.taskId !== undefined) argv.taskId = strArg(raw.taskId);
-  if (raw.executionId !== undefined) argv.executionId = strArg(raw.executionId);
-  if (raw.sampleType !== undefined) argv.sampleType = strArg(raw.sampleType);
+  if (raw.worktree !== undefined) args.worktree = strArg(raw.worktree);
+  if (raw.taskId !== undefined) args.taskId = strArg(raw.taskId);
+  if (raw.executionId !== undefined) args.executionId = strArg(raw.executionId);
+  if (raw.sampleType !== undefined) args.sampleType = strArg(raw.sampleType);
 }
 
 // ── 结构化返回 schema（公共体 ask<T> 的 T → 手写 JSON Schema；引擎 ajv 校验）──

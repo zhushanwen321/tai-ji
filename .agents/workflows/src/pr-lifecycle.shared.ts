@@ -108,12 +108,12 @@ async function failObs(kind: string, msg: string): Promise<never> {
   }
 }
 const VALID_ARG_KEYS = new Set(["base", "maxRounds", "worktree", "reviewers", "simplifyMode", "skipSteps", "taskId", "executionId", "sampleType"]);
-for (const key of Object.keys(argv)) {
+for (const key of Object.keys(args)) {
   if (!VALID_ARG_KEYS.has(key)) {
     await failObs("invalid-args", `未知参数: ${key}（合法参数: ${[...VALID_ARG_KEYS].join("/")}）`);
   }
 }
-const rawWorktree = typeof argv.worktree === "string" ? argv.worktree.trim() : "";
+const rawWorktree = typeof args.worktree === "string" ? args.worktree.trim() : "";
 if (rawWorktree !== "" && !rawWorktree.startsWith("/")) {
   await failObs("invalid-args", `参数 worktree 非法：${rawWorktree}（应为 feature worktree 绝对路径；宿主会话目录不是该 worktree 时必传）`);
 }
@@ -122,7 +122,7 @@ wt = rawWorktree;
 // 才以 cd 失败爆出且 stderr 归因模糊——在参数校验段直接 fail-fast。bash test 直查不
 // 依赖 node（本段先于环境预检的 node 定位，node 未就绪时探针仍须可判定）；不经
 // runSh——runSh 会先 cd 进该路径，路径不存在时探针自身失真。路径经 shellQuote 内嵌
-// （参数来自 argv，引号闭合后无注入面）；未传 worktree（空串）不探
+// （参数来自 args，引号闭合后无注入面）；未传 worktree（空串）不探
 if (rawWorktree !== "") {
   const probeScript = `if [ -d ${shellQuote(rawWorktree)} ]; then echo dir; elif [ -e ${shellQuote(rawWorktree)} ]; then echo file; else echo missing; fi`;
   const p = await world.run("bash", ["-c", probeScript]);
@@ -134,36 +134,36 @@ if (rawWorktree !== "") {
     await failObs("invalid-args", `参数 worktree 指向的路径不是目录：${rawWorktree}（应为 feature worktree 目录路径）。恢复：ls <workspace 根> 核对后重新发起`);
   }
 }
-const baseRaw = typeof argv.base === "string" ? argv.base.trim() : "";
-const base = baseRaw !== "" ? baseRaw : "main"; // 默认 main 仅适用 dev→main 终局 PR；feature→dev 的 PR 调用方必须传 argv.base=<目标 dev 分支>（pr-cr-fix SKILL 的 PR_BASE 约定）
+const baseRaw = typeof args.base === "string" ? args.base.trim() : "";
+const base = baseRaw !== "" ? baseRaw : "main"; // 默认 main 仅适用 dev→main 终局 PR；feature→dev 的 PR 调用方必须传 args.base=<目标 dev 分支>（pr-cr-fix SKILL 的 PR_BASE 约定）
 // base 缺省披露（不改行为）：feature→dev 的 PR 忘传 base 时增量口径静默含整条 dev 线
 // 未发布内容（coverage/metrics/changeset 全部按错口径出数），至少在日志出声让发起方知情
 if (baseRaw === "") {
-  log("[argv] base=main 为缺省值；若本分支目标为 dev 集成线，增量口径含整条 dev 线未发布内容——显式传 argv.base=<目标 dev 分支> 可修正");
+  log("[args] base=main 为缺省值；若本分支目标为 dev 集成线，增量口径含整条 dev 线未发布内容——显式传 args.base=<目标 dev 分支> 可修正");
 }
 // 上界 50：每轮 cr-fix 产生 ~2 条 report（逐轮 + 每 attempt 汇总），引擎 256 条/run
 // 上限会在 maxRounds ≥ ~126 时中途击穿整 run；50 已远超实际收敛轮数（stuck 阈值 3）。
 // 显式非法值（非数字/<1）fail-fast 不静默回落默认——与拼错键 fail-fast 同姿态
-if (argv.maxRounds !== undefined && (typeof argv.maxRounds !== "number" || !Number.isFinite(argv.maxRounds) || argv.maxRounds < 1)) {
-  await failObs("invalid-args", `参数 maxRounds 非法：${String(argv.maxRounds)}（应为 ≥1 的数字，上界 50 自动截断）——0/负数/非数字不静默回落默认 10`);
+if (args.maxRounds !== undefined && (typeof args.maxRounds !== "number" || !Number.isFinite(args.maxRounds) || args.maxRounds < 1)) {
+  await failObs("invalid-args", `参数 maxRounds 非法：${String(args.maxRounds)}（应为 ≥1 的数字，上界 50 自动截断）——0/负数/非数字不静默回落默认 10`);
 }
 const maxRounds =
-  typeof argv.maxRounds === "number" && argv.maxRounds >= 1
-    ? Math.min(50, Math.floor(argv.maxRounds))
+  typeof args.maxRounds === "number" && args.maxRounds >= 1
+    ? Math.min(50, Math.floor(args.maxRounds))
     : 10;
-const reviewers = Array.isArray(argv.reviewers)
-  ? (argv.reviewers as unknown[]).filter((x): x is string => typeof x === "string" && x.trim() !== "")
+const reviewers = Array.isArray(args.reviewers)
+  ? (args.reviewers as unknown[]).filter((x): x is string => typeof x === "string" && x.trim() !== "")
   : [];
-if (argv.simplifyMode !== undefined && argv.simplifyMode !== "apply" && argv.simplifyMode !== "report") {
-  await failObs("invalid-args", `参数 simplifyMode 非法：${String(argv.simplifyMode)}（应为 "apply" | "report"）——apply 是自动改码模式，拼错值静默按 apply 处理会放大授权范围，故 fail-fast`);
+if (args.simplifyMode !== undefined && args.simplifyMode !== "apply" && args.simplifyMode !== "report") {
+  await failObs("invalid-args", `参数 simplifyMode 非法：${String(args.simplifyMode)}（应为 "apply" | "report"）——apply 是自动改码模式，拼错值静默按 apply 处理会放大授权范围，故 fail-fast`);
 }
-const simplifyMode = argv.simplifyMode === "report" ? "report" : "apply";
+const simplifyMode = args.simplifyMode === "report" ? "report" : "apply";
 const STEP_IDS = [
   "preflight", "static-gate", "pr-meta", "pr-submit",
   "constraints", "gate-suite", "cr-fix", "simplify", "final-gates",
 ] as const;
-const skipSteps = Array.isArray(argv.skipSteps)
-  ? (argv.skipSteps as unknown[]).map((x) => String(x))
+const skipSteps = Array.isArray(args.skipSteps)
+  ? (args.skipSteps as unknown[]).map((x) => String(x))
   : [];
 for (const s of skipSteps) {
   if (!(STEP_IDS as readonly string[]).includes(s)) {
@@ -1675,7 +1675,7 @@ log(`node 可执行：${nodeAbs}`);
     // 与恢复动作都不同，报错拆开写（基线登记归类：git 工具 stderr 错误信号归因，
     // format-validation，非 agent 输出证据搜索）
     if (wt === "" && /not a git repository/i.test(topRes.stderr)) {
-      await failObs("setup-failure", "宿主会话目录不是 git 仓库（workspace 根形态）且未传 worktree 参数。恢复：CreateWorkflow argv.worktree = <feature worktree 绝对路径> 后重新发起（pi 宿主对应 workflow run --args worktree=<feature worktree 绝对路径>）");
+      await failObs("setup-failure", "宿主会话目录不是 git 仓库（workspace 根形态）且未传 worktree 参数。恢复：CreateWorkflow args.worktree = <feature worktree 绝对路径> 后重新发起（pi 宿主对应 workflow run --args worktree=<feature worktree 绝对路径>）");
     }
     await failObs("setup-failure", `无法解析项目根（git rev-parse --show-toplevel 失败，exit ${topRes.exitCode}）：${topRes.stderr.trim() || "无 stderr"}；确认在仓库根发起后重新发起`);
   }
@@ -2392,7 +2392,7 @@ if (fail) {
     // pr-submit 已成功后才失败时 PR 信息不丢（重跑 pr-submit 幂等更新既有 PR，不会重复开）
     ...(prUrl ? { prUrl } : {}),
     skippedSteps,
-    recovery: `处置后重新发起本 workflow（CreateWorkflow path 指向 .agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts）；已人工接管的 step 在 argv.skipSteps 中跳过。run 被中断（非 failed）时优先 ResumeWorkflowRun。${prUrl ? `PR 已开（${prUrl}），重新发起时 pr-submit 幂等更新既有 PR。` : ""}`,
+    recovery: `处置后重新发起本 workflow（CreateWorkflow path 指向 .agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts）；已人工接管的 step 在 args.skipSteps 中跳过。run 被中断（非 failed）时优先 ResumeWorkflowRun。${prUrl ? `PR 已开（${prUrl}），重新发起时 pr-submit 幂等更新既有 PR。` : ""}`,
   };
 }
 return {

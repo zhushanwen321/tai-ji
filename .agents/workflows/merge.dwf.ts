@@ -277,7 +277,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "merge-ed95b58a"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "merge-79ba4c95"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // merge.shared.ts — merge skill 九阶段合并发布流程的单 workflow 公共体（zcode+pi 双平台单源）
 // 本文件由 .agents/workflows/scripts/build-workflows.mjs 拼进两壳生成产物：
 //   zcode = .agents/workflows/merge.dwf.ts；pi = .agents/workflows/merge.js（勿手工维护产物）。
@@ -316,7 +316,7 @@ const SKILL_VERSION = "merge-ed95b58a"; // 构建注入：观测层 skill_versio
 // - 全程 world.run + worktree 包装（bash -c 'cd <wt> && exec "$@"'），免会话 bash 依赖；
 //   cleanup 删除 feature worktree 后流程不受影响（所有命令 cd main 执行）。
 // - 恢复双通道：run 被中断 → ResumeWorkflowRun（journal 重放，已成功步骤零重跑）；
-//   failed 终态处置后 → 重新发起 + argv.skipSteps 跳过已完成 step。
+//   failed 终态处置后 → 重新发起 + args.skipSteps 跳过已完成 step。
 //
 // 已裁决范围（2026-11-09）：0.5 = agent 判定无需整理放行、需整理停回（needs-squash-
 // approval）；4N = 检测到 extensions 改动时记录 npmHandoff 移交主 agent 人工段，主链继续；
@@ -422,14 +422,14 @@ const STEP_IDS = [
   "notes", "verify", "gitcode-sync", "cleanup",
 ] as const;
 const VALID_ARG_KEYS = new Set(["worktree", "prNumber", "squashMode", "maxRescueRounds", "skipSteps", "taskId", "executionId", "sampleType"]);
-for (const key of Object.keys(argv)) {
+for (const key of Object.keys(args)) {
   if (!VALID_ARG_KEYS.has(key)) {
     await failObs("invalid-args", `未知参数: ${key}（合法参数: ${[...VALID_ARG_KEYS].join("/")}）`);
   }
 }
-const rawWorktree = typeof argv.worktree === "string" ? argv.worktree.trim() : "";
+const rawWorktree = typeof args.worktree === "string" ? args.worktree.trim() : "";
 if (rawWorktree === "" || !rawWorktree.startsWith("/")) {
-  await failObs("invalid-args", `参数 worktree 必传且为 feature worktree 绝对路径（当前值：${JSON.stringify(argv.worktree ?? "")}）——merge 全流程在 main 与该 worktree 两目录操作，cwd 包装依赖绝对路径`);
+  await failObs("invalid-args", `参数 worktree 必传且为 feature worktree 绝对路径（当前值：${JSON.stringify(args.worktree ?? "")}）——merge 全流程在 main 与该 worktree 两目录操作，cwd 包装依赖绝对路径`);
 }
 {
   const probeScript = `if [ -d ${shq(rawWorktree)} ]; then echo dir; elif [ -e ${shq(rawWorktree)} ]; then echo file; else echo missing; fi`;
@@ -462,17 +462,17 @@ const targetTag = `v${targetVersion}`;
 if (targetVersion === "") {
   log(`[version-anchor] WARN: worktree 目录名 ${branchName} 非 dev-X.Y.Z 命名，无法推导发布目标版本——幂等预检与 bump 回退 main 当前版本形态（DEV-WORKFLOW §4 命名约定外场景，无伪 pass 防线）`);
 }
-const squashModeRaw = typeof argv.squashMode === "string" ? argv.squashMode.trim() : "";
+const squashModeRaw = typeof args.squashMode === "string" ? args.squashMode.trim() : "";
 const squashMode = squashModeRaw === "" ? "auto" : squashModeRaw;
 if (squashMode !== "auto" && squashMode !== "skip") {
   await failObs("invalid-args", `参数 squashMode 非法：${squashModeRaw}（合法值 auto=agent 判定 / skip=跳过 commit 整理）`);
 }
-const maxRescueRoundsRaw = argv.maxRescueRounds;
+const maxRescueRoundsRaw = args.maxRescueRounds;
 const maxRescueRounds = maxRescueRoundsRaw === undefined ? 2 : Number(maxRescueRoundsRaw);
 if (!Number.isInteger(maxRescueRounds) || maxRescueRounds < 0 || maxRescueRounds > 5) {
   await failObs("invalid-args", `参数 maxRescueRounds 非法：${JSON.stringify(maxRescueRoundsRaw)}（合法值 0-5 整数，默认 2；0 = 不派 rescue agent）`);
 }
-const skipStepsRaw = Array.isArray(argv.skipSteps) ? argv.skipSteps : [];
+const skipStepsRaw = Array.isArray(args.skipSteps) ? args.skipSteps : [];
 const skipSet = new Set<string>();
 for (const s of skipStepsRaw) {
   if (typeof s !== "string" || !(STEP_IDS as readonly string[]).includes(s)) {
@@ -480,9 +480,9 @@ for (const s of skipStepsRaw) {
   }
   skipSet.add(s);
 }
-let prNumber = typeof argv.prNumber === "number" && Number.isInteger(argv.prNumber) && argv.prNumber > 0 ? argv.prNumber : 0;
-if (argv.prNumber !== undefined && prNumber === 0) {
-  await failObs("invalid-args", `参数 prNumber 非法：${JSON.stringify(argv.prNumber)}（应为正整数 PR 号；缺省由 init.sh 输出取）`);
+let prNumber = typeof args.prNumber === "number" && Number.isInteger(args.prNumber) && args.prNumber > 0 ? args.prNumber : 0;
+if (args.prNumber !== undefined && prNumber === 0) {
+  await failObs("invalid-args", `参数 prNumber 非法：${JSON.stringify(args.prNumber)}（应为正整数 PR 号；缺省由 init.sh 输出取）`);
 }
 if (skipSet.has("init") && prNumber === 0) {
   await failObs("invalid-args", "skipSteps 含 init 时必须显式传 prNumber——init.sh 是 PR 号的发现入口，跳过后后续 step 无从取得");
@@ -970,7 +970,7 @@ ${commits.join("\n")}
     failure = {
       step: "squash-check",
       status: "needs-squash-approval",
-      error: `commit 整理计划待批准（${verdict.reason}）：\n${verdict.plan}\n\n批准路径：主 agent 按 SKILL 阶段 0.5 人工段执行整理（路线 A reset --soft / 路线 B 非交互 rebase，机械校验全过），完成后重新发起本 workflow 并在 argv.skipSteps 中含 squash-check。rebase 实操提示：① 起点用清单标注的整理起点（最后 merge commit 之后），不要改用 merge-base——git rebase -i 会线性化区间内 merge commit，破坏合并历史；② 非交互 todo 行形态为 pick <hash> # <subject>（hash 后带 # 注释符），sed 改写模式须兼容`,
+      error: `commit 整理计划待批准（${verdict.reason}）：\n${verdict.plan}\n\n批准路径：主 agent 按 SKILL 阶段 0.5 人工段执行整理（路线 A reset --soft / 路线 B 非交互 rebase，机械校验全过），完成后重新发起本 workflow 并在 args.skipSteps 中含 squash-check。rebase 实操提示：① 起点用清单标注的整理起点（最后 merge commit 之后），不要改用 merge-base——git rebase -i 会线性化区间内 merge commit，破坏合并历史；② 非交互 todo 行形态为 pick <hash> # <subject>（hash 后带 # 注释符），sed 改写模式须兼容`,
     };
     stages["squash-check"] = "needs-approval";
     return;
@@ -1428,7 +1428,7 @@ const nextActionParts: string[] = [];
 if (npmHandoff.detected) nextActionParts.push("执行 4N npm 发布人工段（按 npm-detect 的 check-version-changes 输出人工定 type，走 SKILL 阶段 4N）");
 if (e2eNote !== "（未执行）") nextActionParts.push("定夺是否执行 3.7 圈出的真机 e2e（A2 烧真实 token 须用户当场确认）");
 nextActionParts.push("向用户输出三节合并总结（事故 / 流程偏离 / 遗留债务），README diff 与 rescue 记录随偏离节披露");
-const recoveryText = `处置后重新发起本 workflow（CreateWorkflow path 指向 <workspace>/.agents/workflows/merge.dwf.ts，argv.worktree 同前）；已完成的 step 在 argv.skipSteps 中跳过（本次已通过：${doneSteps.join("/") || "无"}；squash-check 之外被跳过的 step 会触发清理门禁 needs-human）。run 被中断（非 failed）时优先 ResumeWorkflowRun（journal 重放，已成功步骤零重跑）。`;
+const recoveryText = `处置后重新发起本 workflow（CreateWorkflow path 指向 <workspace>/.agents/workflows/merge.dwf.ts，args.worktree 同前）；已完成的 step 在 args.skipSteps 中跳过（本次已通过：${doneSteps.join("/") || "无"}；squash-check 之外被跳过的 step 会触发清理门禁 needs-human）。run 被中断（非 failed）时优先 ResumeWorkflowRun（journal 重放，已成功步骤零重跑）。`;
 
 if (fail !== null) {
   return {
