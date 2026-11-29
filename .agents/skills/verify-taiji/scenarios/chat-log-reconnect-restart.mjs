@@ -396,6 +396,13 @@ export async function run(ctx) {
       expected: `>=1 条 notice{skill}，reason 恒 skill_missing`,
       actual: `${skillNoticesBeforeSever.length} 条`,
     })
+    ev.attach('before-sever-logDump-summary', JSON.stringify({
+      epoch: dumpBeforeSever.epoch,
+      watermark: dumpBeforeSever.watermark,
+      records: (dumpBeforeSever.records ?? []).length,
+      kinds: (dumpBeforeSever.records ?? []).reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
+      notices: (dumpBeforeSever.records ?? []).filter((r) => r.kind === 'notice').map((r) => r.payload),
+    }, null, 2))
 
     // ── 段 4：形态 ② —— 长回合流式中 sever WS → 回合在 runtime 侧照常完成 ──
     // 第三轮（restore 后队列的 step 2 = RST-TEXT-1 长回合）：先等流式启动，再 sever，
@@ -431,10 +438,10 @@ export async function run(ctx) {
     const reconnectWindow = readRuntimeLog(dataDir)
     const reconnectReasonLines = [...reconnectWindow.matchAll(/\[chat-log\] resync [a-z.]+ \{[\s\S]*?\n/g)]
       .map((m) => m[0])
-      .filter((l) => l.includes("reason: 'reconnect'"))
+      .filter((l) => l.includes('"reason":"reconnect"'))
     ev.assert('C: 重连的重同步诊断记录带 reason=reconnect', reconnectReasonLines.length > 0, {
       channel: 'C',
-      expected: "至少一条 [chat-log] resync { reason: 'reconnect', ... }",
+      expected: '至少一条 [chat-log] resync {"reason":"reconnect", ... }',
       actual: `${reconnectReasonLines.length} 条`,
     })
     ev.attach('reconnect-resync-lines', reconnectReasonLines.slice(-3).join('\n'))
@@ -524,10 +531,10 @@ export async function run(ctx) {
     const restartWindow = readRuntimeLog(dataDir)
     const restartReasonLines = [...restartWindow.matchAll(/\[chat-log\] resync [a-z.]+ \{[\s\S]*?\n/g)]
       .map((m) => m[0])
-      .filter((l) => l.includes("reason: 'runtime-restart'"))
+      .filter((l) => l.includes('"reason":"runtime-restart"'))
     ev.assert('C: 重启的重同步诊断记录带 reason=runtime-restart', restartReasonLines.length > 0, {
       channel: 'C',
-      expected: "至少一条 [chat-log] resync { reason: 'runtime-restart', ... }",
+      expected: '至少一条 [chat-log] resync {"reason":"runtime-restart", ... }',
       actual: `${restartReasonLines.length} 条`,
     })
     ev.attach('restart-resync-lines', restartReasonLines.slice(-3).join('\n'))
@@ -575,6 +582,23 @@ export async function run(ctx) {
       ev.attach('failure-runtime-log-tail', readRuntimeLog(dataDir).slice(-8000))
     } catch {
       /* 日志不可用 */
+    }
+    try {
+      ev.attach('failure-launch-log-tail', readLaunchLog(dataDir).slice(-6000))
+    } catch {
+      /* 装配日志不可用 */
+    }
+    try {
+      ev.attach(
+        'failure-log-dir',
+        JSON.stringify(
+          fs.readdirSync(path.join(dataDir, 'logs')).map((f) => ({ f, size: fs.statSync(path.join(dataDir, 'logs', f)).size })),
+          null,
+          1,
+        ),
+      )
+    } catch {
+      /* 日志目录不可用 */
     }
     try {
       ev.attach(
