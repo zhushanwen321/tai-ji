@@ -54,10 +54,10 @@ usage: |
 // 词法安全改写（agent( → wfAgent(、.ask<T>( → .ask("T", ）并剥离 TS 后在 @@STITCH@@ 处
 // 拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
-// ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
+// ── $ARGS（平铺字符串）→ argv 对象（zcode 形态）──
 // 本层只做承载形态转换（字符串 → 对象/数字/数组）；白名单校验与类型 fail-fast 全部由
 // 公共体参数段接管（单一权威，两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，
-// 不属于业务参数，不进 args。未知键同理交给公共体白名单报错。
+// 不属于业务参数，不进 argv。未知键同理交给公共体白名单报错。
 const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
@@ -66,17 +66,17 @@ const splitList = (v) =>
     ? v.map((s) => String(s).trim()).filter(Boolean)
     : String(v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const numArg = (v) => (typeof v === "number" ? v : /^\d+$/.test(strArg(v)) ? Number(strArg(v)) : v);
-const args = {};
+const argv = {};
 {
   const raw = $ARGS || {};
-  if (raw.worktree !== undefined) args.worktree = strArg(raw.worktree);
-  if (raw.prNumber !== undefined) args.prNumber = numArg(raw.prNumber);
-  if (raw.squashMode !== undefined) args.squashMode = strArg(raw.squashMode);
-  if (raw.maxRescueRounds !== undefined) args.maxRescueRounds = numArg(raw.maxRescueRounds);
-  if (raw.skipSteps !== undefined && String(strArg(raw.skipSteps)) !== "") args.skipSteps = splitList(raw.skipSteps);
-  if (raw.taskId !== undefined) args.taskId = strArg(raw.taskId);
-  if (raw.executionId !== undefined) args.executionId = strArg(raw.executionId);
-  if (raw.sampleType !== undefined) args.sampleType = strArg(raw.sampleType);
+  if (raw.worktree !== undefined) argv.worktree = strArg(raw.worktree);
+  if (raw.prNumber !== undefined) argv.prNumber = numArg(raw.prNumber);
+  if (raw.squashMode !== undefined) argv.squashMode = strArg(raw.squashMode);
+  if (raw.maxRescueRounds !== undefined) argv.maxRescueRounds = numArg(raw.maxRescueRounds);
+  if (raw.skipSteps !== undefined && String(strArg(raw.skipSteps)) !== "") argv.skipSteps = splitList(raw.skipSteps);
+  if (raw.taskId !== undefined) argv.taskId = strArg(raw.taskId);
+  if (raw.executionId !== undefined) argv.executionId = strArg(raw.executionId);
+  if (raw.sampleType !== undefined) argv.sampleType = strArg(raw.sampleType);
 }
 
 // ── 结构化返回 schema（公共体 ask<T> 的 T → 手写 JSON Schema；引擎 ajv 校验）──

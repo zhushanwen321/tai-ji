@@ -43,9 +43,9 @@ usage: |
 // 本壳提供宿主注入物。生成物勿手工维护。
 // 本 workflow 无 agent( 调用点（构建器 NO_AGENT 显式登记），故无 wfAgent/SCHEMA_BY_KEY。
 
-// ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
+// ── $ARGS（平铺字符串）→ argv 对象（zcode 形态）──
 // 只做承载形态转换；白名单校验与类型 fail-fast 全部由公共体参数段接管（单一权威，
-// 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 args。
+// 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 argv。
 const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
@@ -55,14 +55,14 @@ const numArg = (v) =>
     : typeof v === "string" && /^\d+$/.test(v.trim())
       ? Number(v.trim())
       : v;
-const args = {};
+const argv = {};
 {
   const raw = $ARGS || {};
-  if (raw.targetLabel !== undefined) args.targetLabel = strArg(raw.targetLabel);
-  if (raw.checks !== undefined) args.checks = raw.checks; // 数组或 JSON 字符串原样传，公共体统一窄化
-  if (raw.pollSeconds !== undefined) args.pollSeconds = numArg(raw.pollSeconds);
-  if (raw.maxRounds !== undefined) args.maxRounds = numArg(raw.maxRounds);
-  if (raw.cwd !== undefined) args.cwd = strArg(raw.cwd);
+  if (raw.targetLabel !== undefined) argv.targetLabel = strArg(raw.targetLabel);
+  if (raw.checks !== undefined) argv.checks = raw.checks; // 数组或 JSON 字符串原样传，公共体统一窄化
+  if (raw.pollSeconds !== undefined) argv.pollSeconds = numArg(raw.pollSeconds);
+  if (raw.maxRounds !== undefined) argv.maxRounds = numArg(raw.maxRounds);
+  if (raw.cwd !== undefined) argv.cwd = strArg(raw.cwd);
 }
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
