@@ -12,8 +12,14 @@
  *   - 重启后日志重新种子且 seq 从 1 起
  *   - 诊断记录 reason=runtime-restart（重启形态）/ reconnect（重连形态）
  *   - 崩溃恢复横幅：runtime 重启后不复活（一次性通知语义）；同进程重连后仍在
- *   - skill 注入提示行：同进程重连后仍在且恰好一份
+ *   - 失效 skill 注入提示：notice{kind:'skill'} 记录同进程重连后仍在（DOM 内联行对含
+ *     `<taiji-skill/>` 的文本结构性不可达，见段 3.5 / 段 5 注释）
  *
+ * 断言口径（宿主裁决 2026-11-29，docs/chat-log/t1-rootcause.md §4 F2/F3）：
+ * - F2 哨兵收集根 = `[data-testid="message-stream"]`：TurnRail 的 agent 摘要（第一条非空
+ *   assistant 正文）是合法产品表面，按 body 全文收集会把摘要算成消息重复。
+ * - F3 skill 覆盖面改用失效 skill（不存在的 name → skill_missing 降级分支）：成功注入按
+ *   D8 契约静默不产提示，成功面没有可断言的记录。
  * 退出标记（acceptance 预期列）：RECONNECT_NO_DUPLICATE / EPOCH_FLIPPED。
  *
  * 装配与驱动依据：
@@ -34,8 +40,24 @@ import path from 'node:path'
 
 import { pollUntil, readLaunchLog, readRuntimeLog, readRuntimePort, runtimePidOf, signalPid } from './lib-conn-datasync.mjs'
 
-/** 正文哨兵（每个 assistant 轮一个；重连/重启后各恰好一份）。 */
+/**
+ * 正文哨兵（每个 assistant 轮一个；重连/重启后各恰好一份）。
+ */
 const TEXT_SENTINELS = ['RST-TEXT-1', 'RST-TEXT-2']
+
+/**
+ * 失效 skill 名（F3，同 T1 口径）：刻意取不存在的 name 走 `skill_missing` 失效分支——
+ * 成功注入按 D8 契约静默（不产 notice），成功面没有可断言的提示行。保留 `chat-log-probe`
+ * 前缀约定便于在证据里辨认本剧本的覆盖面。
+ */
+const MISSING_SKILL_NAME = 'chat-log-probe-missing'
+
+/** notice{kind:'skill'} 记录过滤（F3 覆盖面：runtime 记录侧，DOM 内联行本形态不可达，见头注）。 */
+function skillNoticeRecordsOf(records) {
+  return (Array.isArray(records) ? records : []).filter(
+    (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
+  )
+}
 
 export const meta = {
   id: 'chat-log-reconnect-restart',
@@ -77,20 +99,28 @@ export const meta = {
     'runtime 重启后 epoch 翻转（日志出现 reason=runtime-restart 的 epoch 记录）且重新种子、seq 从 1 起',
     '诊断记录 reason=reconnect（重连形态）/ reason=runtime-restart（重启形态）',
     '崩溃恢复横幅：runtime 重启后不复活；同进程重连后仍在且恰好一份',
-    'skill 注入提示行：同进程重连后仍在且恰好一份',
+    '失效 skill 注入提示：notice{kind:skill} 记录同进程重连后仍在且条数不变（不重复）',
     'runtime 重启期间无 get_entries 之外的 pi 拉取偏差（重启形态快照同样来自日志）',
   ],
   notProvable: [
     '真实网络分区/网卡断开形态（本剧本断连 = WS 路由层关闭，页面与 runtime 进程均本地存活）',
     '重连入口以合成 visibilitychange 驱动产品的 visibility 重连路径（ws-client 无自动重连定时器，ADR-0190 零定时器）；等价于用户切回前台，非真实焦点事件',
+    'skill 注入提示的 DOM 面（toast / skill-notice-inline 内联行）：含 `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚；本剧本的 skill 覆盖面断在 runtime notice{kind:skill} 记录上',
   ],
 }
 
-/** 元素直接文本子节点包含 needle 的次数（出现次数的 DOM 判据）。 */
+/** 元素直接文本子节点包含 needle 的次数（出现次数的 DOM 判据；根 = message-stream）。
+ *
+ * F2 断言口径（同 T1）：TurnRail 浮层的 agent 摘要（summarize-turn 取第一条非空 assistant
+ * 正文，常驻 DOM）与 bash 块的 command/output 是合法产品表面，按 body 全文收集会把它们
+ * 算成消息重复；哨兵收集与正文计数只认 message-stream。
+ */
 async function countOwnText(page, needle) {
   return page.evaluate((n) => {
+    const root = document.querySelector('[data-testid="message-stream"]')
+    if (root === null) return -1
     let count = 0
-    for (const el of Array.from(document.querySelectorAll('*'))) {
+    for (const el of Array.from(root.querySelectorAll('*'))) {
       const own = Array.from(el.childNodes)
         .filter((c) => c.nodeType === Node.TEXT_NODE)
         .map((c) => c.textContent ?? '')
@@ -145,20 +175,15 @@ export async function run(ctx) {
     '断连即整屏切「连接中…」过渡屏（App.vue 非 connected 分支卸载 AppShell）——断连窗口内对话 DOM 不可断言',
     '重连入口 = 产品 visibility 监听（ws-client 零自动重连定时器）；剧本以合成 visibilitychange 驱动',
     'runtime 重启后 pi 随 runtime 一起死，在飞回合不可能续流——isGenerating 复位为 false 是正确终态',
+    '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
+    'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产 notice；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 notice 记录，没有内联行',
   ]
   const ui = ctx.ui
   const page = await instance.page()
 
-  // ── 段 0：临时 cwd + 项目级 skill ───────────────────────────────────
+  // ── 段 0：临时 cwd（skill 覆盖面用失效 skill，不落项目级 skill 目录）────────
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-rst-'))
-  const skillDir = path.join(cwd, '.taiji', 'skills', 'chat-log-probe')
-  fs.mkdirSync(skillDir, { recursive: true })
-  fs.writeFileSync(
-    path.join(skillDir, 'SKILL.md'),
-    '---\nname: chat-log-probe\ndescription: chat-log 重连/重启验收探针技能\n---\n\n# chat-log-probe\n\n本技能只用于真机验收的 skill 注入提示行覆盖。\n',
-    'utf8',
-  )
-  log(`临时 cwd=${cwd}`)
+  log(`临时 cwd=${cwd}（无 .taiji/skills：skill 覆盖面走失效分支 ${MISSING_SKILL_NAME}）`)
 
   // ── 段 1：WS 路由 + reload 进路由代（形态 ② 的断连手段前提）────────
   const runtimePort = readRuntimePort(dataDir)
@@ -192,7 +217,7 @@ export async function run(ctx) {
     await ui.click('css=.session-item:has-text("chatlog-rst")', { timeoutMs: 30_000 })
 
     const since1 = protocol.events.length
-    await protocol.send(sid, 'RST-PROMPT-1 首轮 <taiji-skill name="chat-log-probe"/> 开始。')
+    await protocol.send(sid, `RST-PROMPT-1 首轮 <taiji-skill name="${MISSING_SKILL_NAME}"/> 开始。`)
     await protocol.waitTurnEnd(sid, { since: since1, timeoutMs: 180_000 })
     ev.assert('B: 首轮正常落成', true, { channel: 'B', expected: 'message.complete', actual: 'ok' })
 
@@ -211,6 +236,18 @@ export async function run(ctx) {
       channel: 'A', expected: 1, actual: bannerCount,
     })
     await pollBody(page, (h) => h.includes('RST-TEXT-1'), { timeoutMs: 120_000, label: '第二轮流式启动' })
+
+    // ── 段 3.5：失效 skill 注入提示「在场」（notice 记录侧，F3）───────────
+    // 两轮 prompt 都带 <taiji-skill name="..."/> 且 name 不存在 → skill-injector 走
+    // skill_missing 失效分支 → runtime 产 notice{kind:'skill'} 记录（成功注入按 D8 静默、
+    // 零记录——这正是覆盖面改用失效 skill 的理由）。
+    const dumpBeforeSever = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
+    const skillNoticesBeforeSever = skillNoticeRecordsOf(dumpBeforeSever.records)
+    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, skillNoticesBeforeSever.length >= 1 && skillNoticesBeforeSever.every((r) => r.payload?.details?.reason === 'skill_missing'), {
+      channel: 'A',
+      expected: `>=1 条 notice{skill}，reason 恒 skill_missing`,
+      actual: `${skillNoticesBeforeSever.length} 条`,
+    })
 
     // ── 段 4：形态 ② —— 流式中 sever WS → 回合在 runtime 侧照常完成 ──
     severed = true
@@ -252,9 +289,17 @@ export async function run(ctx) {
     ev.assert('A: 崩溃恢复横幅同进程重连后仍在且恰好一份', bannerAfterReconnect === 1, {
       channel: 'A', expected: 1, actual: bannerAfterReconnect,
     })
-    const skillNoticeAfterReconnect = await page.locator('[data-testid="skill-notice-inline"]').count()
-    ev.assert('A: skill 注入提示行同进程重连后仍在且恰好一份', skillNoticeAfterReconnect === 1, {
-      channel: 'A', expected: 1, actual: skillNoticeAfterReconnect,
+    // 失效 skill 注入提示：同进程重连后仍在（notice{kind:'skill'} 记录条数不变、不新增不丢失）。
+    // DOM 内联行（skill-notice-inline）对含 `<taiji-skill/>` 的文本结构性不可达——该文本按
+    // skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry
+    // isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 提取不到 clientUuid →
+    // 无内联锚；可得性由 runtime 记录承载（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）。
+    const dumpAfterReconnect = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
+    const skillNoticesAfterReconnect = skillNoticeRecordsOf(dumpAfterReconnect.records)
+    ev.assert('A: 失效 skill 注入提示同进程重连后仍在且不重复（notice{kind:skill} 记录条数不变）', skillNoticesAfterReconnect.length === skillNoticesBeforeSever.length, {
+      channel: 'A',
+      expected: skillNoticesBeforeSever.length,
+      actual: skillNoticesAfterReconnect.length,
     })
     const generatingAfterReconnect = await hasStopButton(page)
     ev.assert('A: 重连后 isGenerating 已复位（回合已结束，停止位消失）', generatingAfterReconnect === false, {

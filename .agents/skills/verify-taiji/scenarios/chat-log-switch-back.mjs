@@ -93,11 +93,13 @@ export const meta = {
     '回合结束后切走再切回，对话流哨兵序与 session.history 快照一致（live ≡ reload）',
     '切回期间 runtime 无 get_entries 调用、无 epoch 0 文件直读回退、有 reason=switch-back 重同步诊断记录',
     'bash 执行行切回后仍在且容器级计数 = 1（command/output 双元素不计为两份）',
-    '失效 skill 注入提示行在场（skill_missing 降级分支）且切回后仍在、各一次',
+    '失效 skill 注入提示在场（skill_missing 降级分支 → notice{kind:skill} 记录，成功注入按 D8 静默零记录）',
+    '失效 skill 注入的 notice{kind:skill} 记录切回后仍在且恰一条（不重复）',
   ],
   notProvable: [
     '「切回期间无会话文件读取」的文件系统级证明（无文件读审计点）：本剧本以「无 get_entries + 诊断记录 epoch≥1/watermark>0 + logDump 非空」三证据反证快照来自 runtime 日志，不做 strace 级取证',
     'skill 成功注入的提示行（D8 契约：成功静默，runtime 不产 notice）：本剧本覆盖面改用失效 skill，成功面无 DOM 行可断',
+    'skill 注入提示的 DOM 面（toast / skill-notice-inline 内联行）：含 `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚；本剧本的 skill 覆盖面断在 runtime notice{kind:skill} 记录上（api.md 对账表 SkillNoticeInline 行归类「记录（新）」），toast 是 8s 瞬态面不立断言（会为等它吃掉流式窗口）',
     'turn 展开态跨快照保持（回合稳定键随首条消息身份重算）：展开态由剧本在每次断言前重新点开，不把「展开态自己记住」当契约',
   ],
 }
@@ -219,7 +221,7 @@ export async function run(ctx) {
     '折叠态（现行产品形态）只显末位正文：过程卡与中间正文的计数断言必须在展开态立，展开态由剧本点开 TurnMeta chevron',
     '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
     'bash 行按容器（turn-inline-bash）计：command 与 output 是同一行的两个元素，按含哨兵元素数计会翻倍',
-    'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产提示行',
+    'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产提示；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 toast + notice 记录，没有内联行',
     '切换走侧栏 .session-item 点击；分组可能折叠，未现时先点 default-project-head 展开',
   ]
   const ui = ctx.ui
@@ -267,21 +269,6 @@ export async function run(ctx) {
       .catch(() => false)
     ev.assert('A: 用户气泡在场（投递记录投影）', userBubble, {
       channel: 'A', expected: 'SWB-PROMPT 在 DOM', actual: `hit=${userBubble}`,
-    })
-
-    // 失效 skill 注入提示（F3：发送文本里的 name 不存在 → skill_missing 降级分支）。
-    // 可见面 = toast（D8：失效类必 toast，8s 停留）+ runtime notice{kind:'skill'} 记录
-    // （切回可得性见段 9）。内联行（skill-notice-inline）对本形态结构性不可达：含
-    // `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记
-    // （session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），\    // publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚，只有 toast。
-    // 「在场」在切走前立；轮询预算刻意取小——失败不抛，但等待窗口会吃掉流式窗口。
-    const skillToast = await pollBody(
-      page,
-      (h) => h.includes(`${MISSING_SKILL_NAME} 不存在`),
-      { timeoutMs: 15_000, intervalMs: 250, label: '失效 skill 注入提示（toast）在场' },
-    ).then(() => true).catch(() => false)
-    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing，D8 失效类 toast）`, skillToast, {
-      channel: 'A', expected: `toast 含「${MISSING_SKILL_NAME} 不存在」`, actual: `hit=${skillToast}`,
     })
 
     await pollBody(page, (h) => h.includes('SWB-TEXT-1'), { timeoutMs: 120_000, label: '首段正文流式启动' })
@@ -368,6 +355,22 @@ export async function run(ctx) {
     const end = await protocol.waitTurnEnd(sidA, { since, timeoutMs: 240_000 })
     ev.assert('A: 回合正常落成（message.complete 非 error）', end.ok === true, {
       channel: 'A', expected: 'message.complete', actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
+    })
+
+    // ── 段 6.5：失效 skill 注入提示「在场」（notice 记录侧）──────────────
+    // F3 覆盖面：name 不存在 → skill-injector 走 skill_missing 失效分支 → runtime 产
+    // notice{kind:'skill'} 记录（成功注入按 D8 静默、零记录——这正是覆盖面改用失效 skill
+    // 的理由）。断言点放在回合落成后：notice 在 prompt 受理后发布，此刻必已在日志里，
+    // 且不占流式窗口（切走必须赶在首段正文写完前，见段 3）。
+    const skillNoticeRecordsOf = (records) => (Array.isArray(records) ? records : []).filter(
+      (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
+    )
+    const earlyDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
+    const earlySkillNotices = skillNoticeRecordsOf(earlyDump.records)
+    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, earlySkillNotices.length === 1 && earlySkillNotices[0].payload?.details?.reason === 'skill_missing' && (earlySkillNotices[0].payload?.details?.skills ?? []).includes(MISSING_SKILL_NAME), {
+      channel: 'A',
+      expected: `1 条 notice{skill}，reason=skill_missing，skills 含 ${MISSING_SKILL_NAME}`,
+      actual: `${earlySkillNotices.length} 条${earlySkillNotices[0] ? `（reason=${earlySkillNotices[0].payload?.details?.reason}）` : ''}`,
     })
 
     // ── 段 7：落成态断言（折叠态 = 现行产品形态）+ 轮头 tokens ─────────────
@@ -483,9 +486,7 @@ export async function run(ctx) {
     // records 回放可得（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）；DOM 内联行
     // 本形态结构性不可达（段 2.5 注释），不重复由记录条数承担。
     const finalDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
-    const skillNoticeRecords = (Array.isArray(finalDump.records) ? finalDump.records : []).filter(
-      (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
-    )
+    const skillNoticeRecords = skillNoticeRecordsOf(finalDump.records)
     ev.assert('A: 失效 skill 注入提示切回后仍在且不重复（notice{kind:skill} 记录恰一条）', skillNoticeRecords.length === 1, {
       channel: 'A',
       expected: 1,
