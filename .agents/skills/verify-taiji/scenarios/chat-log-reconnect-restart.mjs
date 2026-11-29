@@ -76,6 +76,11 @@ export const meta = {
   covers: ['chat.send', 'chat.stream', 'session.history', 'chat.reload-equiv', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 540,
+  // restore 后必须继续对话（段 3 的惰性恢复轮 + 段 6 的重启后轮）：faux 扩展的进程级
+  // once 播种在「pi 进程内 factory 跑第二次」（session_start 侧重载行为）时会让**新 core**
+  // 拿空队列 → 后续 turn 命中 `No more faux responses queued`（fixture 注释已实证该形态）。
+  // 本 env 是 fixture 的显式退出通道：每次 factory 都播种，队列跨 reload 不回卷也不空转。
+  env: { TAIJI_FAUX_RESEED_ON_RELOAD: '1' },
   faux: {
     tps: 6,
     responses: [
@@ -278,6 +283,7 @@ export async function run(ctx) {
 
   // ── 段 1：WS 路由 + reload 进路由代（形态 ② 的断连手段前提）────────
   const runtimePort = readRuntimePort(dataDir)
+  const activeServerLegs = new Set()
   let severed = false
   await page.routeWebSocket(
     (url) => url.port === String(runtimePort),
@@ -286,7 +292,10 @@ export async function run(ctx) {
         void ws.close().catch(() => {})
         return
       }
-      ws.connectToServer()
+      // 记下服务端腿：sever 时必须关**已建立**的连接，只翻旗标对新连接生效、既有腿不断
+      // （p1-disconnect-selfheal 实测形态）——不断既有腿则页面看不到断连、无过渡屏、
+      // 也无 reason=reconnect 的重同步诊断。
+      activeServerLegs.add(ws.connectToServer())
     },
   )
   await page.reload()
@@ -351,7 +360,7 @@ export async function run(ctx) {
     // 不重订则恢复轮及其后所有 session 帧都收不到，waitTurnEnd 只能靠超时收场。
     await protocol.subscribe(sid)
     const since2 = protocol.events.length
-    await protocol.send(sid, 'RST-PROMPT-1B pi 崩溃后的惰性恢复轮（本发送触发 ensureActive → restore）。')
+    await protocol.send(sid, `RST-PROMPT-1B pi 崩溃后的惰性恢复轮（本发送触发 ensureActive → restore）<taiji-skill name="${MISSING_SKILL_NAME}"/>。`)
     // 崩溃恢复横幅：判据与断言同源——直接轮询 testid 计数。
     // testid 用 slot 形态（`respawn-notice-bar-slot`）：SystemNotice 给 RespawnNoticeBar 传了
     // `data-testid="respawn-notice-bar-slot"`，Vue 属性透传覆盖组件根自身的
@@ -392,10 +401,15 @@ export async function run(ctx) {
     // 第三轮（restore 后队列的 step 2 = RST-TEXT-1 长回合）：先等流式启动，再 sever，
     // 让断连动作稳定落在流式窗口内。
     const since3 = protocol.events.length
-    await protocol.send(sid, 'RST-PROMPT-2 断连重连形态的长回合（本轮流式中将 sever WS）。')
+    await protocol.send(sid, `RST-PROMPT-2 断连重连形态的长回合（本轮流式中将 sever WS）<taiji-skill name="${MISSING_SKILL_NAME}"/>。`)
     await pollBody(page, (h) => h.includes('RST-TEXT-1'), { timeoutMs: 120_000, label: '第二轮流式启动' })
     severed = true
-    ev.step({ step: 'ws.severed', channel: 'C', exitCode: 0 })
+    const legsAtSever = [...activeServerLegs]
+    for (const leg of legsAtSever) {
+      await leg.close().catch(() => {})
+    }
+    activeServerLegs.clear()
+    ev.step({ step: 'ws.severed', channel: 'C', exitCode: 0, stats: { legs: legsAtSever.length } })
     // 断连窗口内页面切过渡屏（App.vue 非 connected 分支）
     const severedHtml = await pollBody(page, (h) => h.includes('connecting-screen'), { timeoutMs: 30_000, label: '断连过渡屏' }).catch(() => '')
     ev.assert('A: 断连窗口页面切连接过渡屏（断连成立的用户可见面）', severedHtml.includes('connecting-screen'), {
@@ -455,7 +469,7 @@ export async function run(ctx) {
     // ── 段 6：形态 ① —— 流式中 SIGKILL runtime → 自动重启 → 重连 ────
     // 第四轮（restore 后队列的 step 3 = RST-TEXT-2 长回合）：runtime 重启形态。
     const since4 = protocol.events.length
-    await protocol.send(sid, 'RST-PROMPT-3 runtime 重启形态的长回合（本轮流式中将重启 runtime）。')
+    await protocol.send(sid, `RST-PROMPT-3 runtime 重启形态的长回合（本轮流式中将重启 runtime）<taiji-skill name="${MISSING_SKILL_NAME}"/>。`)
     await pollBody(page, (h) => h.includes('RST-TEXT-2'), { timeoutMs: 120_000, label: '第三轮流式启动' })
     const generatingBeforeKill = await hasStopButton(page)
     ev.assert('A: 杀 runtime 前 isGenerating = true（停止位在场）', generatingBeforeKill === true, {
@@ -561,6 +575,22 @@ export async function run(ctx) {
       ev.attach('failure-runtime-log-tail', readRuntimeLog(dataDir).slice(-8000))
     } catch {
       /* 日志不可用 */
+    }
+    try {
+      ev.attach(
+        'failure-protocol-events',
+        JSON.stringify(
+          (protocol.events ?? []).slice(-40).map((e) => ({
+            type: e.type,
+            at: e.receivedAt,
+            payload: JSON.stringify(e.payload ?? {}).slice(0, 500),
+          })),
+          null,
+          1,
+        ),
+      )
+    } catch {
+      /* 协议事件不可用 */
     }
     throw e
   }
