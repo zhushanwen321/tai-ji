@@ -346,18 +346,22 @@ export async function run(ctx) {
     // 杀 pi 后发下一轮：崩溃已登记 → lazy restore 成功 → notice{pi-respawn} → 崩溃恢复横幅
     const since2 = protocol.events.length
     await protocol.send(sid, 'RST-PROMPT-1B pi 崩溃后的惰性恢复轮（本发送触发 ensureActive → restore）。')
-    // 崩溃恢复横幅：判据与断言同源——直接轮询 testid 计数（不用 innerHTML 字符串包含：
-    // `respawn-notice-bar-slot` 是 `respawn-notice-bar` 的前缀串，字符串判据会把槽位
-    // 容器也算成「横幅在场」，与 locator 计数不是同一判据）。
-    const bannerWait = async (label) =>
-      pollUntil(
-        async () => ((await page.locator('[data-testid="respawn-notice-bar"]').count()) >= 1 ? true : null),
-        { timeoutMs: 120_000, intervalMs: 250, label },
-      ).then(() => true).catch(() => false)
-    const bannerPresent = await bannerWait('崩溃恢复横幅在场（testid 计数 ≥ 1）')
-    const bannerCount = await page.locator('[data-testid="respawn-notice-bar"]').count()
-    ev.assert('A: pi 崩溃恢复横幅在场（notice{pi-respawn} 记录投影）', bannerPresent && bannerCount === 1, {
-      channel: 'A', expected: '轮询命中且计数 = 1', actual: `wait=${bannerPresent} count=${bannerCount}`,
+    // 崩溃恢复横幅：判据与断言同源——直接轮询 testid 计数。
+    // testid 用 slot 形态（`respawn-notice-bar-slot`）：SystemNotice 给 RespawnNoticeBar 传了
+    // `data-testid="respawn-notice-bar-slot"`，Vue 属性透传覆盖组件根自身的
+    // `data-testid="respawn-notice-bar"`（实测：经 SystemNotice 渲染时前者在、后者不在，
+    // packages/ui/src/features/chat/__tests__/SystemNotice.test.ts:158 即按 slot testid 断言）。
+    // 判据取「两者任一」防将来任一侧改名漏判，但不用 innerHTML 字符串包含——
+    // `respawn-notice-bar-slot` 含 `respawn-notice-bar` 前缀串，字符串判据与 locator 计数
+    // 不是同一判据（曾据此把「横幅在场」判成真而计数为 0）。
+    const BANNER_SEL = '[data-testid="respawn-notice-bar-slot"], [data-testid="respawn-notice-bar"]'
+    const bannerCount = async () => page.locator(BANNER_SEL).count()
+    const bannerPresent = await pollUntil(
+      async () => ((await bannerCount()) >= 1 ? true : null),
+      { timeoutMs: 120_000, intervalMs: 250, label: '崩溃恢复横幅在场（testid 计数 ≥ 1）' },
+    ).then(() => true).catch(() => false)
+    ev.assert('A: pi 崩溃恢复横幅在场（notice{pi-respawn} 记录投影）', bannerPresent && (await bannerCount()) === 1, {
+      channel: 'A', expected: '轮询命中且计数 = 1', actual: `wait=${bannerPresent} count=${await bannerCount()}`,
     })
     // 恢复轮（prompt 2）吃的是重种子后的队首 step 1（faux 队列驻 pi 进程内存，新进程回队首）
     // ——短回合，等它落成以证明「惰性恢复后会话可用」，再进断连重连形态。
@@ -419,7 +423,7 @@ export async function run(ctx) {
       const n = await countOwnText(page, s)
       ev.assert(`A: 重连后 ${s} 出现次数 = 1（零重复）`, n === 1, { channel: 'A', expected: 1, actual: n })
     }
-    const bannerAfterReconnect = await page.locator('[data-testid="respawn-notice-bar"]').count()
+    const bannerAfterReconnect = await page.locator(BANNER_SEL).count()
     ev.assert('A: 崩溃恢复横幅同进程重连后仍在且恰好一份', bannerAfterReconnect === 1, {
       channel: 'A', expected: 1, actual: bannerAfterReconnect,
     })
@@ -513,7 +517,7 @@ export async function run(ctx) {
       const n = await countOwnText(page, s)
       ev.assert(`A: 重启后 ${s} 出现次数 = 1（投影整体替换零重复）`, n === 1, { channel: 'A', expected: 1, actual: n })
     }
-    const bannerAfterRestart = await page.locator('[data-testid="respawn-notice-bar"]').count()
+    const bannerAfterRestart = await page.locator(BANNER_SEL).count()
     ev.assert('A: 崩溃恢复横幅 runtime 重启后不复活（一次性通知语义）', bannerAfterRestart === 0, {
       channel: 'A', expected: 0, actual: bannerAfterRestart,
     })
