@@ -266,6 +266,7 @@ export async function run(ctx) {
     '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
     'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产 notice；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 notice 记录，没有内联行',
     '杀 pi 后必须等 runtime 的 crashExit 上报行落盘再发下一轮：SIGKILL 与 prompt 相隔一次 RPC 往返，exit 事件未收敛时 ensureActive 快路径把死 client 当活进程返回 → prompt 写进死管道 → 投递终败 → 恢复链不触发（等确定性事实，非等时间）',
+    '杀 pi 后必须重订协议连接：崩溃收敛链把全部 session 订阅者摘掉（clear-session subscribersRemoved=2 = 渲染进程 WS + 本协议连接），渲染进程由 onSessionRestored 自动重订、本连接不会——不重订则恢复轮起所有 session 帧丢失，waitTurnEnd 只能超时收场',
     '杀 pi 前必须精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错——按「command 含 repo 路径」匹配会命中本 worktree 全部 pi 进程，取第一个即杀错（横幅断言超时的根因）',
   ]
   const ui = ctx.ui
@@ -344,6 +345,11 @@ export async function run(ctx) {
     })
 
     // 杀 pi 后发下一轮：崩溃已登记 → lazy restore 成功 → notice{pi-respawn} → 崩溃恢复横幅
+    // 先重订协议连接：崩溃收敛链（onSessionExit → removeSessionEntry → bus.clearSession）
+    // 把**全部** session 订阅者摘掉（实测 clear-session subscribersRemoved=2 = 渲染进程 WS +
+    // 本协议连接），渲染进程侧由 onSessionRestored → resubscribe 自动重订，本连接不会——
+    // 不重订则恢复轮及其后所有 session 帧都收不到，waitTurnEnd 只能靠超时收场。
+    await protocol.subscribe(sid)
     const since2 = protocol.events.length
     await protocol.send(sid, 'RST-PROMPT-1B pi 崩溃后的惰性恢复轮（本发送触发 ensureActive → restore）。')
     // 崩溃恢复横幅：判据与断言同源——直接轮询 testid 计数。
