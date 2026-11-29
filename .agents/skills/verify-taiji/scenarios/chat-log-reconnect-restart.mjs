@@ -3,7 +3,8 @@
  *
  * 两形态（同一实例内串行）：
  *   ② 流式中 WS 断连重连（routeWebSocket sever/restore + 产品自身的 visibility 重连入口）
- *   ① 流式中重启 runtime（SIGKILL runtime 子进程 → supervisor 自动重启 → 端口复用重连）
+ *   ① 流式中重启 runtime（SIGKILL runtime → supervisor 广播 runtime-failed 等手动重试 →
+ *      剧本点连接屏 runtime-retry-btn → 新 runtime 进程 + 端口迁移重连）
  *
  * 断言（acceptance T2 行）：
  *   - 重连后对话流无重复（每个哨兵恰好一份）
@@ -24,6 +25,16 @@
  *   assistant 正文）是合法产品表面，按 body 全文收集会把摘要算成消息重复。
  * - F3 skill 覆盖面改用失效 skill（不存在的 name → skill_missing 降级分支）：成功注入按
  *   D8 契约静默不产提示，成功面没有可断言的记录。
+ *
+ * 形态 ① 现行契约（宿主裁决 2026-11-30，t1-rootcause.md §4 F8）：ADR-0190 已退役 runtime
+ * 自动重启——SIGKILL 后 supervisor 广播 `runtime-failed` 并等用户手动重试（连接屏
+ * `runtime-retry-btn` → IPC runtime-restart → supervisor.restartRuntime）。本剧本按现行
+ * 契约立断言：崩溃广播与「无自动重启」→ failed 屏 → 剧本代用户点重试 → 回到 connected →
+ * 新进程 reattach 重种子（epoch 翻转 / seq 从 1 / 诊断 reason=runtime-restart）→ 投影整体
+ * 替换零重复 → 一次性通知（崩溃横幅）不复活。在飞回合随 runtime 死亡：其正文从未落 pi
+ * 文件（assistant entry 在 message_end 才 append），重启后投影 = 文件真值，故该回合哨兵
+ * 计数 0 是正确终态（不断言其复活）。
+ *
  * 退出标记（acceptance 预期列）：RECONNECT_NO_DUPLICATE / EPOCH_FLIPPED。
  *
  * 装配与驱动依据：
@@ -33,8 +44,9 @@
  * - 重连入口 = 产品自身的 visibility 监听（use-connection：切回可见且未连接 → 用上次
  *   url/凭据重连）——ws-client 无自动重连定时器（ADR-0190 零定时器），本剧本以合成
  *   visibilitychange 事件驱动该产品路径（等价于用户切回前台）；
- * - runtime 重启手段沿用 a3-runtime-restart-recovery（runtimePidOf + SIGKILL + 等
- *   「Restart succeeded on port」日志 + waitReady）；
+ * - runtime 重启手段 = runtimePidOf + SIGKILL（形态 ① 的故障注入），恢复 = 点连接屏
+ *   runtime-retry-btn（App.vue onRetry → IPC runtime-restart → supervisor.restartRuntime）
+ *   等实例 waitReady + composer-box 回场；
  * - pi 崩溃手段 = 精确定位被测 session 的 pi 进程后 SIGKILL（runtime 直系子进程 + `--mode rpc`
  *   + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错，禁取第一个；依据见
  *   locateSessionPiProcess 注释——p0-stall-kill9 的「command 含 repo 路径」匹配式在本
@@ -53,7 +65,15 @@ import { pollUntil, readLaunchLog, readRuntimeLog, readRuntimePort, runtimePidOf
 /**
  * 正文哨兵（每个 assistant 轮一个；重连/重启后各恰好一份）。
  */
-const TEXT_SENTINELS = ['RST-TEXT-1', 'RST-TEXT-2']
+/**
+ * 正文哨兵（每个 assistant 轮一个）：
+ * - SENTINEL_LANDED：step 2 回合的哨兵——回合已落成且落盘，重连 / 重启后各恰好一份；
+ * - SENTINEL_KILLED_INFLIGHT：step 3 回合的哨兵——SIGKILL runtime 落在其流式窗口内，pi 随
+ *   runtime 死亡，assistant entry 从未落盘（message_end 才 append）→ 重启后投影 = 文件真值，
+ *   计数 0 是正确终态（段 6 断其不幽灵复活，不断言复活）。
+ */
+const SENTINEL_LANDED = 'RST-TEXT-1'
+const SENTINEL_KILLED_INFLIGHT = 'RST-TEXT-2'
 
 /**
  * 失效 skill 名（F3，同 T1 口径）：刻意取不存在的 name 走 `skill_missing` 失效分支——
@@ -116,16 +136,19 @@ export const meta = {
     '同进程重连后对话流零重复（每个哨兵恰好一份）',
     'isGenerating：流式中停止位在场，回合结束后消失',
     'runtime 重启后 epoch 翻转（日志出现 reason=runtime-restart 的 epoch 记录）且重新种子、seq 从 1 起',
-    '诊断记录 reason=reconnect（重连形态）/ reason=runtime-restart（重启形态）',
+    '诊断记录 reason=reconnect（重连形态）/ reason=runtime-restart（重启形态，含手动重试后的重连）',
     '崩溃恢复横幅：runtime 重启后不复活；同进程重连后仍在且恰好一份',
     '失效 skill 注入提示：notice{kind:skill} 记录同进程重连后仍在且条数不变（不重复）',
     'runtime 重启期间无 get_entries 之外的 pi 拉取偏差（重启形态快照同样来自日志）',
+    'runtime 意外退出的现行契约（ADR-0190）：广播 runtime-failed 等手动重试、无自动重启；页面切 failed 屏且重试按钮可驱动',
   ],
   notProvable: [
     '真实网络分区/网卡断开形态（本剧本断连 = WS 路由层关闭，页面与 runtime 进程均本地存活）',
     '重连入口以合成 visibilitychange 驱动产品的 visibility 重连路径（ws-client 无自动重连定时器，ADR-0190 零定时器）；等价于用户切回前台，非真实焦点事件',
+    '手动重试以剧本点击 runtime-retry-btn 驱动（等价用户点击；IPC runtime-restart → supervisor.restartRuntime 的真实键鼠路径不进剧本）',
     'skill 注入提示的 DOM 面（toast / skill-notice-inline 内联行）：含 `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚；本剧本的 skill 覆盖面断在 runtime notice{kind:skill} 记录上',
     '「杀哪个 pi 进程」不靠 argv 宽匹配 / 顺序 / 时间推断：定位 = runtime 直系子进程 ∩ `--mode rpc` ∩ 实际 cwd=会话 cwd，零命中或多命中即抛错（列候选清单）不做兜底；被测 session 的 pi 尚未成为 runtime 直系子进程时本形态不可判定',
+    '重启形态在飞回合的续流：pi 随 runtime 死亡，其正文从未落 pi 文件（assistant entry 在 message_end 才 append）——重启后该回合哨兵计数 0 是正确终态，不断言其复活',
   ],
 }
 
@@ -267,12 +290,14 @@ export async function run(ctx) {
     'faux 响应队列驻 pi 进程内存（createFauxCore + setResponses）：pi 崩溃后 restore 起新进程 → 队列回队首，故「杀 pi 后触发惰性恢复」那一轮吃的仍是 step 1 短回复，之后才轮到 step 2/3 两个长回合——剧本按四轮 prompt 设计，不是三轮',
     '断连即整屏切「连接中…」过渡屏（App.vue 非 connected 分支卸载 AppShell）——断连窗口内对话 DOM 不可断言',
     '重连入口 = 产品 visibility 监听（ws-client 零自动重连定时器）；剧本以合成 visibilitychange 驱动',
-    'runtime 重启后 pi 随 runtime 一起死，在飞回合不可能续流——isGenerating 复位为 false 是正确终态',
+    'runtime 重启（形态 ①）后页面切 failed 屏（ws onclose + supervisor runtime-failed 广播，ADR-0190 无自动重启）：恢复入口 = 连接屏 runtime-retry-btn（IPC runtime-restart → supervisor.restartRuntime），剧本代用户点击；点完到 connected 之间 AppShell 卸载，对话 DOM 同样不可断言',
+    'runtime 重启后 pi 随 runtime 一起死，在飞回合不可能续流——isGenerating 复位为 false 是正确终态；该回合正文从未落 pi 文件（assistant entry 在 message_end 才 append），重启后投影 = 文件真值，其哨兵计数 0 不断言复活',
     '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
     'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产 notice；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 notice 记录，没有内联行',
     '杀 pi 后必须等 runtime 的 crashExit 上报行落盘再发下一轮：SIGKILL 与 prompt 相隔一次 RPC 往返，exit 事件未收敛时 ensureActive 快路径把死 client 当活进程返回 → prompt 写进死管道 → 投递终败 → 恢复链不触发（等确定性事实，非等时间）',
     '杀 pi 后必须重订协议连接：崩溃收敛链把全部 session 订阅者摘掉（clear-session subscribersRemoved=2 = 渲染进程 WS + 本协议连接），渲染进程由 onSessionRestored 自动重订、本连接不会——不重订则恢复轮起所有 session 帧丢失，waitTurnEnd 只能超时收场',
     '杀 pi 前必须精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错——按「command 含 repo 路径」匹配会命中本 worktree 全部 pi 进程，取第一个即杀错（横幅断言超时的根因）',
+    '形态 ① 杀 runtime 后旧协议连接随进程死亡：logDump / history 断言必须新建协议连接（freshProtocol 读新端口文件）；且须先等新进程 reattach 的重种子落定（runtime 日志 "epochFlip":"runtime-restart"）再断 epoch——reattach 与渲染进程重连并行，早到会读到未种子化的 epoch 0',
   ]
   const ui = ctx.ui
   const page = await instance.page()
@@ -446,10 +471,10 @@ export async function run(ctx) {
     })
     ev.attach('reconnect-resync-lines', reconnectReasonLines.slice(-3).join('\n'))
 
-    for (const s of TEXT_SENTINELS) {
-      const n = await countOwnText(page, s)
-      ev.assert(`A: 重连后 ${s} 出现次数 = 1（零重复）`, n === 1, { channel: 'A', expected: 1, actual: n })
-    }
+    // 已落盘回合的哨兵才可断「恰好一份」：段 5 时只消费到 step 2，step 3 的在飞回合哨兵
+    // 尚未产生——对未产出的哨兵断 1 是口径错（首跑实测恒 0 的红，见 SENTINEL 常量注释）。
+    const landedAfterReconnect = await countOwnText(page, SENTINEL_LANDED)
+    ev.assert(`A: 重连后 ${SENTINEL_LANDED} 出现次数 = 1（零重复）`, landedAfterReconnect === 1, { channel: 'A', expected: 1, actual: landedAfterReconnect })
     const bannerAfterReconnect = await page.locator(BANNER_SEL).count()
     ev.assert('A: 崩溃恢复横幅同进程重连后仍在且恰好一份', bannerAfterReconnect === 1, {
       channel: 'A', expected: 1, actual: bannerAfterReconnect,
@@ -473,9 +498,8 @@ export async function run(ctx) {
 
     log('RECONNECT_NO_DUPLICATE')
 
-    // ── 段 6：形态 ① —— 流式中 SIGKILL runtime → 自动重启 → 重连 ────
+    // ── 段 6：形态 ① —— 流式中 SIGKILL runtime → runtime-failed 广播 → 手动重试 → 重连 ────
     // 第四轮（restore 后队列的 step 3 = RST-TEXT-2 长回合）：runtime 重启形态。
-    const since4 = protocol.events.length
     await protocol.send(sid, `RST-PROMPT-3 runtime 重启形态的长回合（本轮流式中将重启 runtime）<taiji-skill name="${MISSING_SKILL_NAME}"/>。`)
     await pollBody(page, (h) => h.includes('RST-TEXT-2'), { timeoutMs: 120_000, label: '第三轮流式启动' })
     const generatingBeforeKill = await hasStopButton(page)
@@ -489,23 +513,63 @@ export async function run(ctx) {
     signalPid(rtPid, 'SIGKILL')
     ev.step({ step: 'runtime.kill9', channel: 'C', exitCode: 0, stats: { pid: rtPid } })
 
-    const restarted = await pollUntil(
+    // ADR-0190 现行契约：意外退出不自动重启——supervisor 广播 runtime-failed 等用户手动重试
+    // （runtime-supervisor.ts onRuntimeExit：`Process exited unexpectedly (code N) — broadcasting
+    // runtime-failed, waiting for manual retry`）。等这条确定性事实落盘（非等时间）。
+    const failedTail = await pollUntil(
       async () => {
         const tail = readLaunchLog(dataDir).slice(launchLogLen)
-        return /\[runtime\] Restart succeeded on port \d+/.test(tail) ? tail : null
+        return /Process exited unexpectedly \(code \d+\) — broadcasting runtime-failed/.test(tail) ? tail : null
       },
-      { timeoutMs: 180_000, intervalMs: 500, label: 'runtime 自动重启' },
-    )
-    ev.assert('C: runtime 自动重启（Restart succeeded on port）', /Restart succeeded on port \d+/.test(restarted), {
-      channel: 'C', expected: 'Restart succeeded on port', actual: restarted.split('\n').filter((l) => /Restart succeeded/.test(l)).slice(-1)[0] ?? '(无)',
+      { timeoutMs: 60_000, intervalMs: 250, label: 'supervisor 广播 runtime-failed（等手动重试）' },
+    ).then((tail) => tail).catch(() => '')
+    ev.assert('C: runtime 意外退出 → 广播 runtime-failed、等待手动重试（ADR-0190 现行契约）', /Process exited unexpectedly/.test(failedTail) && /broadcasting runtime-failed/.test(failedTail), {
+      channel: 'C',
+      expected: 'Process exited unexpectedly (code N) — broadcasting runtime-failed, waiting for manual retry',
+      actual: failedTail.split('\n').filter((l) => /Process exited|runtime-failed/.test(l)).slice(-2).join(' | ') || '(60s 内未出现)',
     })
+    // 无自动重启：同一窗口内不出现旧自动重启形态的成功行（Restart succeeded on port）
+    ev.assert('C: 无自动重启（窗口内不出现 Restart succeeded on port）', !/Restart succeeded on port/.test(failedTail), {
+      channel: 'C', expected: '窗口内零命中', actual: `${(failedTail.match(/Restart succeeded on port/g) ?? []).length} 处`,
+    })
+    ev.attach('runtime-failed-launch-tail', failedTail.slice(-3000))
+
+    // 页面切 failed 屏：ws onclose + IPC runtime-failed → App.vue failed 分支（重试按钮在场）
+    const RETRY_SEL = '[data-testid="runtime-retry-btn"]'
+    const retryBtnCount = async () => page.locator(RETRY_SEL).count()
+    const failedScreen = await pollUntil(
+      async () => ((await retryBtnCount()) >= 1 ? true : null),
+      { timeoutMs: 60_000, intervalMs: 250, label: 'failed 屏 runtime-retry-btn 在场' },
+    ).then(() => true).catch(() => false)
+    ev.assert('A: runtime 崩溃后页面切 failed 屏（runtime-retry-btn 手动重试入口在场）', failedScreen && (await retryBtnCount()) === 1, {
+      channel: 'A', expected: '轮询命中且计数 = 1', actual: `wait=${failedScreen} count=${await retryBtnCount()}`,
+    })
+
+    // 用户（剧本代）点重试 → IPC runtime-restart → supervisor.restartRuntime → 新进程 + 新端口
+    await ui.click(`css=${RETRY_SEL}`, { timeoutMs: 30_000 })
+    ev.step({ step: 'runtime.manual-retry', channel: 'C', exitCode: 0 })
     const readyAfter = await instance.waitReady({ timeoutMs: 180_000 })
     ev.step({ step: 'runtime.ready', channel: 'C', exitCode: 0, stats: { runtimePort: readyAfter.runtimePort } })
 
-    // 等页面重连（supervisor 快照推送 → 连接迁移）
-    await pollBody(page, (h) => h.includes('composer-box'), { timeoutMs: 120_000, label: '重启后页面重连' })
+    // 等页面重连（restartRuntime spawn → listen-ready → runtime-port 广播 → 连接迁移）
+    await pollBody(page, (h) => h.includes('composer-box'), { timeoutMs: 120_000, label: '手动重试后页面重连' })
 
-    // 新协议连接（旧连接随 runtime 死亡）
+    // 等新进程的 reattach 重种子落定（确定性事实：seeded 日志带 epochFlip=runtime-restart）——
+    // reattach 与渲染进程重连并行启动，早到会读到未种子化的 epoch 0（reattach 含 spawn 耗时）。
+    // 不按偏移切窗：runtime 换代后 readRuntimeLog 取的是新进程的日志文件（mtime 最新），
+    // 且旧进程从未产出 runtime-restart 翻转（段 5 的重连形态是 reconnect），无串味面。
+    const flipSeeded = await pollUntil(
+      async () => (readRuntimeLog(dataDir).includes('"epochFlip":"runtime-restart"') ? readRuntimeLog(dataDir) : null),
+      { timeoutMs: 120_000, intervalMs: 500, label: 'reattach 重种子（epochFlip=runtime-restart）' },
+    ).then((tail) => tail).catch(() => '')
+    ev.assert('C: 新进程 reattach 以 runtime-restart 翻转重种子（seeded 日志带 epochFlip）', /"epochFlip":"runtime-restart"/.test(flipSeeded), {
+      channel: 'C',
+      expected: '[session-log] seeded {..., "epochFlip":"runtime-restart"}',
+      actual: flipSeeded.split('\n').filter((l) => /session-log] seeded/.test(l)).slice(-1)[0] ?? '(120s 内未出现)',
+    })
+    ev.attach('restart-seed-line', flipSeeded.split('\n').filter((l) => /session-log] seeded/.test(l)).slice(-1)[0] ?? '(无)')
+
+    // 新协议连接（旧连接随 runtime 死亡；freshProtocol 读新端口文件）
     const proto2 = await freshProtocol(dataDir)
     let dump
     try {
@@ -527,7 +591,9 @@ export async function run(ctx) {
     })
     log('EPOCH_FLIPPED')
 
-    // reason=runtime-restart 的重同步诊断记录
+    // reason=runtime-restart 的重同步诊断记录（手动重试重连的 connected 边沿：渲染进程
+    // refreshHistory / resubscribeAll 带 runtime-restart——use-connection 的 runtime-failed
+    // IPC 归因写点，见 t1-rootcause.md §4 F8）
     const restartWindow = readRuntimeLog(dataDir)
     const restartReasonLines = [...restartWindow.matchAll(/\[chat-log\] resync [a-z.]+ \{[\s\S]*?\n/g)]
       .map((m) => m[0])
@@ -539,11 +605,13 @@ export async function run(ctx) {
     })
     ev.attach('restart-resync-lines', restartReasonLines.slice(-3).join('\n'))
 
-    // 投影整体替换 + 零重复 + 一次性通知不复活
-    for (const s of TEXT_SENTINELS) {
-      const n = await countOwnText(page, s)
-      ev.assert(`A: 重启后 ${s} 出现次数 = 1（投影整体替换零重复）`, n === 1, { channel: 'A', expected: 1, actual: n })
-    }
+    // 投影整体替换 + 零重复 + 一次性通知不复活。在飞回合（step 3）的正文从未落 pi 文件
+    // （assistant entry 在 message_end 才 append）→ 重启后投影 = 文件真值：RST-TEXT-1
+    // （已落成回合）恰一份、RST-TEXT-2（被杀回合）0 份是正确终态，不断言其复活。
+    const landedAfterRestart = await countOwnText(page, SENTINEL_LANDED)
+    ev.assert(`A: 重启后 ${SENTINEL_LANDED} 出现次数 = 1（投影整体替换零重复）`, landedAfterRestart === 1, { channel: 'A', expected: 1, actual: landedAfterRestart })
+    const killedAfterRestart = await countOwnText(page, SENTINEL_KILLED_INFLIGHT)
+    ev.assert(`A: 重启后在飞回合正文不复活（${SENTINEL_KILLED_INFLIGHT} = 0：未落盘内容不幽灵重现）`, killedAfterRestart === 0, { channel: 'A', expected: 0, actual: killedAfterRestart })
     const bannerAfterRestart = await page.locator(BANNER_SEL).count()
     ev.assert('A: 崩溃恢复横幅 runtime 重启后不复活（一次性通知语义）', bannerAfterRestart === 0, {
       channel: 'A', expected: 0, actual: bannerAfterRestart,
@@ -554,11 +622,21 @@ export async function run(ctx) {
     })
 
     // 重连快照来自日志（非文件直读）：history reply epoch≥1 / watermark>0
-    const history = await proto2.call('session.history', { sessionId: sid }, { timeoutMs: 60_000 })
-    ev.assert('C: 重启后的 session.history 快照来自日志（epoch≥1 / watermark>0）', Number(history.epoch) >= 1 && Number(history.watermark) > 0, {
-      channel: 'C', expected: 'epoch>=1 且 watermark>0', actual: `epoch=${history.epoch} watermark=${history.watermark}`,
-    })
-    await proto2.close().catch(() => {})
+    const proto3 = await freshProtocol(dataDir)
+    try {
+      const history = await proto3.call('session.history', { sessionId: sid }, { timeoutMs: 60_000 })
+      ev.assert('C: 重启后的 session.history 快照来自日志（epoch≥1 / watermark>0）', Number(history.epoch) >= 1 && Number(history.watermark) > 0, {
+        channel: 'C', expected: 'epoch>=1 且 watermark>0', actual: `epoch=${history.epoch} watermark=${history.watermark}`,
+      })
+      // [chat-log T-f F7] 快照 notices 段：重启形态的日志从文件重种子（pi 无 notice entry）→
+      // notices 为空 = 一次性通知语义的 runtime 侧事实（横幅不复活有记录侧依据）。
+      const notices = Array.isArray(history.notices) ? history.notices : []
+      ev.assert('C: 重启后快照 notices 段为空（一次性通知无文件侧对应，不随重种子复活）', notices.length === 0, {
+        channel: 'C', expected: 0, actual: notices.length,
+      })
+    } finally {
+      await proto3.close().catch(() => {})
+    }
 
     await ui.screenshot('t2-final')
     ev.attach('restart-logDump-summary', JSON.stringify({
