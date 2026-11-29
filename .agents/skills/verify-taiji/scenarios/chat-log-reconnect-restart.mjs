@@ -15,6 +15,10 @@
  *   - 失效 skill 注入提示：notice{kind:'skill'} 记录同进程重连后仍在（DOM 内联行对含
  *     `<taiji-skill/>` 的文本结构性不可达，见段 3.5 / 段 5 注释）
  *
+ * 轮次编排（faux 队列驻 pi 进程内存，见 faux.responses 注释）：
+ *   P1 → step1 短回合（落成）→ 杀 pi → 等 crashExit 上报 → P1B 触发惰性恢复
+ *   （队列回队首，吃的还是 step1）→ 横幅 + 恢复轮落成 → P2 → step2 长回合（sever 落在
+ *   其流式窗口内）→ 重连自愈 → P3 → step3 长回合（SIGKILL runtime 落在其窗口内）。 *
  * 断言口径（宿主裁决 2026-11-29，docs/chat-log/t1-rootcause.md §4 F2/F3）：
  * - F2 哨兵收集根 = `[data-testid="message-stream"]`：TurnRail 的 agent 摘要（第一条非空
  *   assistant 正文）是合法产品表面，按 body 全文收集会把摘要算成消息重复。
@@ -34,7 +38,10 @@
  * - pi 崩溃手段 = 精确定位被测 session 的 pi 进程后 SIGKILL（runtime 直系子进程 + `--mode rpc`
  *   + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错，禁取第一个；依据见
  *   locateSessionPiProcess 注释——p0-stall-kill9 的「command 含 repo 路径」匹配式在本
- *  形态会命中本 worktree 全部 pi 进程，首跑实测杀错进程致横幅断言超时）。
+ *   形态会命中本 worktree 全部 pi 进程，首跑实测杀错进程致横幅断言超时），并**先等
+ *   runtime 的 crashExit 上报行落盘**再发下一轮（SIGKILL 与 prompt 相隔一次 RPC 往返，
+ *   exit 事件未收敛时 ensureActive 快路径会把死 client 当活进程返回 → prompt 写进死管道 →
+ *   投递终败 → 恢复链不触发、横幅永不产生；等确定性事实而非等时间）。
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -72,8 +79,12 @@ export const meta = {
   faux: {
     tps: 6,
     responses: [
-      // step 1 = 首轮（短，正常落成；随后杀 pi 触发崩溃恢复横幅）
-      { text: 'RST-TURN-1 首轮短回复：用于在杀 pi 前建立一个已落成的回合。', stopReason: 'stop' },
+      // step 1 = 短回合（正常落成）。**被消费两次**：faux 响应队列驻 pi 进程内存
+      // （packages/runtime/src/__tests__/fixtures/faux-llm-ext.ts createFauxCore +
+      // setResponses，进程级 once 播种），pi 崩溃后 restore 起的是新进程 → 队列回到队首，
+      // 故「杀 pi 后触发惰性恢复」那一轮吃的仍是 step 1。文案不含任何哨兵，两轮消费都
+      // 不影响 RST-TEXT-1/2 的出现次数断言。
+      { text: 'RST-RECOVER 短回复：建立一个已落成的回合；pi 崩溃恢复后这一轮会被再消费一次。', stopReason: 'stop' },
       // step 2 = 断连重连形态的长回合（sever 落在其流式窗口内）
       {
         thinking: 'RST-THINK-2 断连重连形态的思考：这段思考与正文都故意拉长，把流式窗口拉开。',
@@ -248,12 +259,13 @@ async function freshProtocol(dataDir) {
 export async function run(ctx) {
   const { protocol, ev, log, instance, dataDir } = ctx
   const gotchas = [
-    'faux 响应队列是 per-pi-进程的：pi 崩溃重启后队列从头开始，故脚本按「首轮短回复 + 两个长回合」设计',
+    'faux 响应队列驻 pi 进程内存（createFauxCore + setResponses）：pi 崩溃后 restore 起新进程 → 队列回队首，故「杀 pi 后触发惰性恢复」那一轮吃的仍是 step 1 短回复，之后才轮到 step 2/3 两个长回合——剧本按四轮 prompt 设计，不是三轮',
     '断连即整屏切「连接中…」过渡屏（App.vue 非 connected 分支卸载 AppShell）——断连窗口内对话 DOM 不可断言',
     '重连入口 = 产品 visibility 监听（ws-client 零自动重连定时器）；剧本以合成 visibilitychange 驱动',
     'runtime 重启后 pi 随 runtime 一起死，在飞回合不可能续流——isGenerating 复位为 false 是正确终态',
     '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
     'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产 notice；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 notice 记录，没有内联行',
+    '杀 pi 后必须等 runtime 的 crashExit 上报行落盘再发下一轮：SIGKILL 与 prompt 相隔一次 RPC 往返，exit 事件未收敛时 ensureActive 快路径把死 client 当活进程返回 → prompt 写进死管道 → 投递终败 → 恢复链不触发（等确定性事实，非等时间）',
     '杀 pi 前必须精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错——按「command 含 repo 路径」匹配会命中本 worktree 全部 pi 进程，取第一个即杀错（横幅断言超时的根因）',
   ]
   const ui = ctx.ui
@@ -311,18 +323,51 @@ export async function run(ctx) {
     signalPid(pi.pid, 'SIGKILL')
     ev.step({ step: 'pi.kill9', channel: 'C', exitCode: 0, stats: { pid: pi.pid, ppid: pi.ppid, cwd: pi.cwd, runtimePid: pi.runtimePid, directChildren: pi.directChildren.length } })
 
-    // 杀 pi 后发下一轮：lazy restore 成功 → notice{pi-respawn} → 崩溃恢复横幅
-    const since2 = protocol.events.length
-    await protocol.send(sid, 'RST-PROMPT-2 第二轮（pi 已崩溃，本发送触发惰性恢复）。')
-    await pollBody(page, (h) => h.includes('respawn-notice-bar'), { timeoutMs: 120_000, label: '崩溃恢复横幅在场' })
-    const bannerCount = await page.locator('[data-testid="respawn-notice-bar"]').count()
-    ev.assert('A: pi 崩溃恢复横幅在场（notice{pi-respawn} 记录投影）', bannerCount === 1, {
-      channel: 'A', expected: 1, actual: bannerCount,
+    // 等 runtime 自己的崩溃上报行落盘（确定性事实，非时间等待）：crashExit 的唯一 warn
+    // （packages/runtime/src/services/session/pi-respawn.ts `pi process died unexpectedly`）。
+    // 为什么必须等它再发下一轮：ensureActive 的快路径判据是 `client.exited`，而该标志由
+    // child_process 的 exit 事件处理后置位——SIGKILL 与 prompt 之间隔着一次 RPC 往返
+    // （首跑实测相隔 4ms，exit 事件 115ms 后才收敛），此刻快路径会把「已死但 runtime 尚
+    // 未得知」的 client 当活进程返回 → prompt 写进死管道 → 投递终败（delivery failed
+    // terminal，ADR-0122 ⑧ 首败即停）→ 恢复链根本不触发、崩溃横幅永不产生。
+    // 等事实（runtime 已上报死亡）而非等时间：报告行落盘 = exit 事件已收敛 + 崩溃已登记，
+    // 此后 ensureActive 必走 ensureRestored → onRestoreSuccess 发布 notice{pi-respawn}。
+    const crashReportLine = `[pi-respawn] session ${sid} pi process died unexpectedly`
+    const crashReported = await pollUntil(
+      async () => (readRuntimeLog(dataDir).includes(crashReportLine) ? crashReportLine : null),
+      { timeoutMs: 60_000, intervalMs: 100, label: 'runtime 上报 pi 崩溃（crashExit warn）' },
+    ).then(() => true).catch(() => false)
+    ev.assert('C: runtime 已上报被测 session 的 pi 崩溃（crashExit warn 落盘，杀对了进程）', crashReported, {
+      channel: 'C',
+      expected: crashReportLine,
+      actual: crashReported ? '在场' : '60s 内未出现（定位杀错进程或 runtime 未感知死亡）',
     })
-    await pollBody(page, (h) => h.includes('RST-TEXT-1'), { timeoutMs: 120_000, label: '第二轮流式启动' })
+
+    // 杀 pi 后发下一轮：崩溃已登记 → lazy restore 成功 → notice{pi-respawn} → 崩溃恢复横幅
+    const since2 = protocol.events.length
+    await protocol.send(sid, 'RST-PROMPT-1B pi 崩溃后的惰性恢复轮（本发送触发 ensureActive → restore）。')
+    // 崩溃恢复横幅：判据与断言同源——直接轮询 testid 计数（不用 innerHTML 字符串包含：
+    // `respawn-notice-bar-slot` 是 `respawn-notice-bar` 的前缀串，字符串判据会把槽位
+    // 容器也算成「横幅在场」，与 locator 计数不是同一判据）。
+    const bannerWait = async (label) =>
+      pollUntil(
+        async () => ((await page.locator('[data-testid="respawn-notice-bar"]').count()) >= 1 ? true : null),
+        { timeoutMs: 120_000, intervalMs: 250, label },
+      ).then(() => true).catch(() => false)
+    const bannerPresent = await bannerWait('崩溃恢复横幅在场（testid 计数 ≥ 1）')
+    const bannerCount = await page.locator('[data-testid="respawn-notice-bar"]').count()
+    ev.assert('A: pi 崩溃恢复横幅在场（notice{pi-respawn} 记录投影）', bannerPresent && bannerCount === 1, {
+      channel: 'A', expected: '轮询命中且计数 = 1', actual: `wait=${bannerPresent} count=${bannerCount}`,
+    })
+    // 恢复轮（prompt 2）吃的是重种子后的队首 step 1（faux 队列驻 pi 进程内存，新进程回队首）
+    // ——短回合，等它落成以证明「惰性恢复后会话可用」，再进断连重连形态。
+    const endRecover = await protocol.waitTurnEnd(sid, { since: since2, timeoutMs: 240_000 })
+    ev.assert('B: 惰性恢复后回合正常落成（restore 出的新 pi 可收发）', endRecover.ok === true, {
+      channel: 'B', expected: 'message.complete 非 error', actual: `${endRecover.type} ${endRecover.payload?.stopReason ?? ''}`,
+    })
 
     // ── 段 3.5：失效 skill 注入提示「在场」（notice 记录侧，F3）───────────
-    // 两轮 prompt 都带 <taiji-skill name="..."/> 且 name 不存在 → skill-injector 走
+    // 前两轮 prompt 都带 <taiji-skill name="..."/> 且 name 不存在 → skill-injector 走
     // skill_missing 失效分支 → runtime 产 notice{kind:'skill'} 记录（成功注入按 D8 静默、
     // 零记录——这正是覆盖面改用失效 skill 的理由）。
     const dumpBeforeSever = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
@@ -333,7 +378,12 @@ export async function run(ctx) {
       actual: `${skillNoticesBeforeSever.length} 条`,
     })
 
-    // ── 段 4：形态 ② —— 流式中 sever WS → 回合在 runtime 侧照常完成 ──
+    // ── 段 4：形态 ② —— 长回合流式中 sever WS → 回合在 runtime 侧照常完成 ──
+    // 第三轮（restore 后队列的 step 2 = RST-TEXT-1 长回合）：先等流式启动，再 sever，
+    // 让断连动作稳定落在流式窗口内。
+    const since3 = protocol.events.length
+    await protocol.send(sid, 'RST-PROMPT-2 断连重连形态的长回合（本轮流式中将 sever WS）。')
+    await pollBody(page, (h) => h.includes('RST-TEXT-1'), { timeoutMs: 120_000, label: '第二轮流式启动' })
     severed = true
     ev.step({ step: 'ws.severed', channel: 'C', exitCode: 0 })
     // 断连窗口内页面切过渡屏（App.vue 非 connected 分支）
@@ -343,7 +393,7 @@ export async function run(ctx) {
     })
 
     // 回合在 runtime 侧继续（pi 与 runtime 都活着；协议连接独立于页面 WS）
-    const end2 = await protocol.waitTurnEnd(sid, { since: since2, timeoutMs: 240_000 })
+    const end2 = await protocol.waitTurnEnd(sid, { since: since3, timeoutMs: 240_000 })
     ev.assert('B: 断连期间回合在 runtime 侧照常完成', end2.ok === true, {
       channel: 'B', expected: 'message.complete 非 error', actual: `${end2.type} ${end2.payload?.stopReason ?? ''}`,
     })
@@ -393,8 +443,9 @@ export async function run(ctx) {
     log('RECONNECT_NO_DUPLICATE')
 
     // ── 段 6：形态 ① —— 流式中 SIGKILL runtime → 自动重启 → 重连 ────
-    const since3 = protocol.events.length
-    await protocol.send(sid, 'RST-PROMPT-3 第三轮（本轮流式中将重启 runtime）。')
+    // 第四轮（restore 后队列的 step 3 = RST-TEXT-2 长回合）：runtime 重启形态。
+    const since4 = protocol.events.length
+    await protocol.send(sid, 'RST-PROMPT-3 runtime 重启形态的长回合（本轮流式中将重启 runtime）。')
     await pollBody(page, (h) => h.includes('RST-TEXT-2'), { timeoutMs: 120_000, label: '第三轮流式启动' })
     const generatingBeforeKill = await hasStopButton(page)
     ev.assert('A: 杀 runtime 前 isGenerating = true（停止位在场）', generatingBeforeKill === true, {
