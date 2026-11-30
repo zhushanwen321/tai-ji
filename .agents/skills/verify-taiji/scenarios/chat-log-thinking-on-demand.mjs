@@ -277,6 +277,28 @@ export async function run(ctx) {
       const cur = await readBodyLen()
       if (cur > secondLen) secondLen = cur
     }
+    if (secondLen <= firstLen) {
+      // 失败现场保全：把「增量到底有没有到」与「DOM 侧读成什么」一起落证据——前者证明通道、
+      // 后者证明投影，两者分开才能归因（verify-taiji §3.1 观测通路先于观测断言）。
+      const sinceBatch = protocol.events.slice(since).filter((e) => e.type === 'message.delta_batch' && e.payload?.sessionId === sid)
+      const thinkingDeltas = sinceBatch.reduce((n, e) => n + (e.payload?.deltas ?? []).filter((d) => d.type === 'thinking').length, 0)
+      const textDeltas = sinceBatch.reduce((n, e) => n + (e.payload?.deltas ?? []).filter((d) => d.type === 'text').length, 0)
+      ev.attach('growth-debug', JSON.stringify({
+        firstLen,
+        secondLen,
+        batchFrames: sinceBatch.length,
+        thinkingDeltas,
+        textDeltas,
+        dom: await page.evaluate(() => ({
+          bodyNodes: document.querySelectorAll('[data-testid="agg-thinking-text"]').length,
+          bodyLen: (document.querySelector('[data-testid="agg-thinking-text"]')?.textContent ?? '').length,
+          rows: document.querySelectorAll('[data-testid="agg-thinking-row"]').length,
+          toggleExpanded: document.querySelector('[data-testid="agg-thinking-toggle"]')?.getAttribute('aria-expanded'),
+          progressChip: document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? null,
+        })),
+        console: console0.flush().slice(-25),
+      }, null, 2))
+    }
     ev.assert('A: 点开后正文随流式持续增长', secondLen > firstLen, {
       channel: 'A',
       expected: `> ${firstLen}`,
