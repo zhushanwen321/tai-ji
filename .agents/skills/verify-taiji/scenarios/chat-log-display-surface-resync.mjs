@@ -2,6 +2,12 @@
 /**
  * chat-log-display-surface-resync —— 真机 R3（docs/chat-log/acceptance.md R3 行）。
  *
+ * **环境前提（硬性）**：background-bash 面依赖 bash 工具的 `background:true` 分支，而该分支在
+ * pi 进程被判为 subagent 时按 D14 降级走前台（`isSubagentProcess()` = `TAIJI_AGENT_SUBAGENT=1`）。
+ * AI agent 驱动的验收进程树常带该标记（宿主自身跑在 taiji subagent 内），整树继承会使本面
+ * 结构性不可达——那不是产品缺陷。运行方式：`env -u TAIJI_AGENT_SUBAGENT node e2e/chat-log/
+ * display-surface-resync.mjs ...`（本剧本开头有守卫，标记在场即响亮失败并给该修法）。
+ *
  * 场景：faux 装配下依次触发六类「对话流可显示内容」（api.md「对话流可显示内容对账表」
  * 覆盖面底稿），每类触发后切到另一 session 再切回（其中一次切回前先做 WS 断连重连），
  * 断言这些行仍在 DOM 且出现次数 = 1（不重复、不丢失）；回合全部结束后再重开 session
@@ -23,8 +29,9 @@
  *      记录侧 = 源 session 日志的 `notice{kind:'fork'}`。
  *   5. 变更集卡（write 工具）—— file_changes 记录 → ChangeSetCard（testid=change-set-card）。
  *   6. background-bash 结构化行 —— bash 工具 `background:true` 派后台任务，退出时扩展产
- *      customType:"background-bash" custom_message（details 经 shared 单点解析）→ SystemNotice
- *      结构化行（testid=system-notice-text，文案键 bashFinished）。
+ *      customType:"background-bash" custom_message（details 经 shared 单点解析）→ 回合内收纳
+ *      通知行（testid=turn-meta-folded-type-bash，文案键 bashFinished）。完成通知经 steer 档
+ *      注入，会多驱动一个 assistant 轮次——faux 脚本末尾预留兜底步吸收（否则队尾耗尽报错轮）。
  *
  * 断言口径：
  * - 哨兵 / 行计数收集根 = `[data-testid="message-stream"]`（T1/T2 同款 F2 口径：TurnRail 的
@@ -48,6 +55,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { pollUntil, readRuntimeLog, readRuntimePort } from './lib-conn-datasync.mjs'
+import { spawnSync } from 'node:child_process'
 
 /** 失效 skill 名（同 T1/T2 的 F3 口径）：走 `skill_missing` 降级分支产 notice{skill} 记录。 */
 const MISSING_SKILL_NAME = 'chat-log-probe-missing'
@@ -55,14 +63,18 @@ const MISSING_SKILL_NAME = 'chat-log-probe-missing'
 /** 停止提示行文案（locale zh-CN panel.stoppedBeforeStart）。 */
 const STOPPED_NOTICE_TEXT = '已停止：回复尚未开始'
 
-/** 后台命令完成行文案（locale zh-CN panel.bashFinished）。 */
+/** 后台命令完成行文案（locale zh-CN panel.bashFinished；收纳行的文本判据）。 */
 const BG_BASH_NOTICE_TEXT = '后台命令已完成'
+
+/** 后台命令完成行的 DOM 判据：回合内收纳通知行（testid=turn-meta-folded-type-bash）。 */
+const BG_BASH_ROW_SELECTOR = '[data-testid="turn-meta-folded-type-bash"]'
 
 /** 各可显示面的 DOM 行选择器（testid 命中即「行在场」）。 */
 const ROW_SELECTOR = {
   bash: '[data-testid="bash-output-block"]',
   fork: '[data-testid="fork-notice-view"]',
   changeset: '[data-testid="change-set-card"]',
+  bgBash: BG_BASH_ROW_SELECTOR,
 }
 
 /** composer bash 命令哨兵（bash 执行行的内容判据）。 */
@@ -78,6 +90,11 @@ export const meta = {
   covers: ['chat.send', 'chat.stream', 'chat.bash', 'session.fork', 'session.switch', 'session.history', 'render.change-set', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 540,
+  // dispatching 窗口的 TTFT：真实 LLM 的首 token 延迟（数百 ms 级）是「发送后点停止仍早于
+  // 首个 assistant 实体」的生产前提；faux 即时响应下该窗口结构性为负（停止位比 message_start
+  // 晚 ~11ms 上场，实测）。fixture 的 env 门控首包延迟（faux-llm-ext.ts withFirstEventDelay）
+  // 把窗口拉到 600ms，UI 停止路径可稳定命中。仅本剧本开启，其他 faux 消费者零影响。
+  env: { TAIJI_FAUX_TTFT_MS: '600' },
   faux: {
     // 低速流式：把回合窗口拉开，dispatching 窗口点停止的动作可可靠落在窗口内
     tps: 6,
@@ -105,6 +122,10 @@ export const meta = {
       { text: 'DS-TEXT-STOP 这一轮的正文永远不该出现：它会在 dispatching 窗口被停止。', stopReason: 'stop' },
       // step 7 = 兜底（上面的步序若因工具续轮偏移，多给一轮）
       { text: 'DS-TEXT-7 兜底回合：不承载断言，只保证队列不空转。', stopReason: 'stop' },
+      // step 8/9 = background-bash 完成通知的 steer 注入会多驱动一个 assistant 轮次（实测
+      // 通知落账后 agent 续轮），队列队尾须有步吸收——否则命中 faux 耗尽 error 轮。
+      { text: 'DS-TEXT-8 兜底回合：吸收后台任务完成通知驱动的续轮。', stopReason: 'stop' },
+      { text: 'DS-TEXT-9 兜底回合：再吸收一轮，保证续轮后仍有干净终态。', stopReason: 'stop' },
     ],
   },
   provable: [
@@ -186,9 +207,28 @@ export async function run(ctx) {
     '切换走侧栏 .session-item 点击；切回后快照到达判据 = runtime 日志新的 reason=switch-back 重同步诊断行',
   ]
 
-  // ── 段 0：临时 cwd + WS 路由预装（sever 手段的前提：renderer 连接进路由代）────────
+  // ── 段 0：环境守卫 + 临时 git 仓库（变更集面需要 git diff 才产 file_changes）─────
+  // 环境守卫：TAIJI_AGENT_SUBAGENT=1 会被整棵进程树继承到 pi 子进程，bash 工具的 background
+  // 分支按 D14 降级走前台 → background-bash 面结构性不可达（非产品缺陷）。响亮失败 + 给修法。
+  if (process.env['TAIJI_AGENT_SUBAGENT'] === '1') {
+    throw new Error(
+      '环境守卫：检测到 TAIJI_AGENT_SUBAGENT=1（本验收进程树跑在 taiji subagent 内）——pi 子进程会继承它，'
+      + 'bash 工具 background:true 分支按 D14 降级走前台，background-bash 面不可达。'
+      + '修法：env -u TAIJI_AGENT_SUBAGENT node e2e/chat-log/display-surface-resync.mjs --repo . --artifacts-dir <dir>',
+    )
+  }
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-dsr-'))
-  log(`临时 cwd=${cwd}（skill 覆盖面走失效分支 ${MISSING_SKILL_NAME}）`)
+  // 变更集面的产出链 = tool_call_end 时的 git baseline diff（snapshotGitStatus/diffSnapshots）：
+  // cwd 必须是 git 仓库，否则 diff 为空、无 file_changes 记录、无变更集卡（首跑实测：临时
+  // 裸目录下面 0 张）。建一个最小 git 仓库（seed commit）供 write 工具产 diff。
+  const git = (args) => spawnSync('git', args, { cwd, encoding: 'utf8' })
+  git(['init'])
+  git(['config', 'user.email', 'dsr@test.local'])
+  git(['config', 'user.name', 'dsr'])
+  fs.writeFileSync(path.join(cwd, 'seed.txt'), 'seed\n')
+  git(['add', '.'])
+  git(['commit', '-m', 'seed'])
+  log(`临时 cwd=${cwd}（git 仓库：${git(['rev-parse', '--is-inside-work-tree']).stdout.trim()}；skill 覆盖面走失效分支 ${MISSING_SKILL_NAME}）`)
 
   const runtimePort = readRuntimePort(dataDir)
   const activeServerLegs = new Set()
@@ -249,7 +289,7 @@ export async function run(ctx) {
       fork: await countRow(page, ROW_SELECTOR.fork),
       changeset: await countRow(page, ROW_SELECTOR.changeset),
       stopped: await countSystemNoticeText(page, STOPPED_NOTICE_TEXT),
-      bgBash: await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT),
+      bgBash: await countRow(page, ROW_SELECTOR.bgBash),
     })
 
     /** 记录侧一次采齐（logDump：skill / stopped / fork 三类 notice 记录）。 */
@@ -346,15 +386,26 @@ export async function run(ctx) {
     })
     // 完成通知由扩展退出感知链投递（直接后台任务持 child 句柄、exit 事件驱动）
     const bgBashLive = await pollUntil(
-      async () => ((await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT)) >= 1 ? true : null),
-      { timeoutMs: 60_000, intervalMs: 250, label: 'background-bash 结构化行在场（后台命令已完成）' },
-    ).then(() => true).catch(() => false)
-    ev.assert('A: background-bash 结构化行在场', bgBashLive, {
-      channel: 'A', expected: '>=1 行', actual: `${await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT)} 行`,
+      async () => {
+        const rows = await countRow(page, ROW_SELECTOR.bgBash)
+        if (rows < 1) return null
+        // 收纳行（turn-meta-folded-type-bash）的显示文案是汇总形态「已处理后台任务 Ns」；
+        // 「后台命令已完成」短语在行的标题/详情载体里（innerHTML 含属性文本）——判据取
+        // 「收纳行在场 + 短语在消息流 HTML 内」，不断行文本本身（那是汇总文案不是提示文案）。
+        const phraseInStream = await page.evaluate((needle) => {
+          const root = document.querySelector('[data-testid="message-stream"]')
+          return root ? root.innerHTML.includes(needle) : false
+        }, BG_BASH_NOTICE_TEXT)
+        return phraseInStream ? { rows, phraseInStream } : null
+      },
+      { timeoutMs: 60_000, intervalMs: 250, label: 'background-bash 结构化行在场（收纳行 + 完成短语）' },
+    ).then((m) => m).catch(() => null)
+    ev.assert('A: background-bash 结构化行在场（收纳行 + 完成短语）', bgBashLive !== null, {
+      channel: 'A', expected: '收纳行 >=1 且消息流含「后台命令已完成」', actual: bgBashLive ? JSON.stringify(bgBashLive) : '未出现（60s 超时）',
     })
 
     await switchAwayAndBack('bg-bash')
-    const bgBashBack = await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT)
+    const bgBashBack = await countRow(page, ROW_SELECTOR.bgBash)
     ev.assert('A: background-bash 结构化行切回后仍在且恰一份', bgBashBack === 1, {
       channel: 'A', expected: 1, actual: bgBashBack,
     })
@@ -369,12 +420,19 @@ export async function run(ctx) {
       const send = document.querySelector('[data-testid="composer-send-btn"]')
       if (!send) return 'no-send-btn'
       send.click()
-      // 等 Vue flush 把发送位换成停止位（microtask 级；setTimeout 0 必在其后）
-      await new Promise((r) => setTimeout(r, 0))
-      const stop = document.querySelector('.stop-btn')
-      if (!stop) return 'no-stop-btn'
-      stop.click()
-      return 'clicked'
+      // 停止位在 submit reply 到达后才上场（useChat 的乐观 pendingSend 挂在 await submitSegments
+      // 之后）——页内轮询即现即点，把「发送 → 点停止」的总时延压到最小（两次 CDP 往返会把
+      // 动作拖过首个 assistant 实体，回合就有实体了，「回复尚未开始」行投影不出）。
+      const deadline = Date.now() + 8000
+      while (Date.now() < deadline) {
+        const stop = document.querySelector('.stop-btn')
+        if (stop) {
+          stop.click()
+          return 'clicked'
+        }
+        await new Promise((r) => setTimeout(r, 4))
+      }
+      return 'no-stop-btn'
     })
     ev.assert('A: dispatching 窗口停止动作已驱动（发送后同帧点停止）', stopDrive === 'clicked', {
       channel: 'A', expected: 'clicked', actual: stopDrive,
@@ -391,8 +449,14 @@ export async function run(ctx) {
     ev.assert('A: dispatching 窗口点停止的提示行在场（「已停止：回复尚未开始」）', stoppedLive, {
       channel: 'A', expected: '>=1 行', actual: `${await countSystemNoticeText(page, STOPPED_NOTICE_TEXT)} 行`,
     })
-    ev.assert('A: 被停止回合的正文不出现（停止早于首个 assistant 实体）', (await page.evaluate(() => document.body.innerHTML.includes('DS-TEXT-STOP'))) === false, {
-      channel: 'A', expected: 'DS-TEXT-STOP 不在 DOM', actual: '见左',
+    const stoppedTurnTextBlocks = await page.evaluate((promptNeedle) => {
+      const turns = Array.from(document.querySelectorAll('[data-testid^="turn-"]'))
+      const turn = turns.find((t) => (t.textContent ?? '').includes(promptNeedle))
+      if (!turn) return -1
+      return turn.querySelectorAll('[data-testid="block-text"]').length
+    }, 'DS-PROMPT-5')
+    ev.assert('A: 被停止回合自身无 assistant 正文块（停止早于首个实体；提示行是 turn 外 static 项）', stoppedTurnTextBlocks === 0, {
+      channel: 'A', expected: '0 个 block-text', actual: `${stoppedTurnTextBlocks} 个`,
     })
     const recStoppedLive = await sampleRecords()
     ev.assert('C: 停止提示记录在场（notice{kind:turn-stopped}）', recStoppedLive.stopped >= 1, {
@@ -400,7 +464,10 @@ export async function run(ctx) {
     })
 
     // ── 段 7：面 ④ fork 成功反馈行（session.fork → forkNotice + notice{kind:fork}）──
-    const forked = await protocol.call('session.fork', { srcSessionId: sidA, label: 'chatlog-A-fork' }, { timeoutMs: 120_000 })
+    // label 刻意不带 "chatlog-A" 子串：侧栏 .session-item:has-text 是子串匹配，fork 标签若含
+    // A 的名字会把「切回 A」的点击误命中 fork 项（首跑实测：侧栏首条即 fork，切回切到 fork
+    // 会话 → 后续断言全在 fork 投影上采样）。
+    const forked = await protocol.call('session.fork', { srcSessionId: sidA, label: 'dsr-fork' }, { timeoutMs: 120_000 })
     const forkNewSid = forked.session?.id
     ev.assert('B: session.fork 成功（reply session.created）', Boolean(forkNewSid), {
       channel: 'B', expected: 'session.id 非空', actual: JSON.stringify(forked.session ?? {}).slice(0, 200),

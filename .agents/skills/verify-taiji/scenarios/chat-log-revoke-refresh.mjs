@@ -81,6 +81,16 @@ async function countOwnText(page, needle) {
   }, needle)
 }
 
+/** 在侧栏点击指定 label 的 session 行（真实用户路径；分组可能折叠，未现时先展开）。 */
+async function clickSessionItem(ui, label) {
+  try {
+    await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 10_000 })
+  } catch {
+    await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
+    await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 20_000 })
+  }
+}
+
 /** body innerHTML 条件轮询。 */
 async function pollBody(page, predicate, { timeoutMs = 90_000, intervalMs = 250, label = 'condition' } = {}) {
   return pollUntil(
@@ -115,13 +125,7 @@ export async function run(ctx) {
     await protocol.subscribe(sid)
     ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sid } })
 
-    try {
-      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
-    } catch {
-      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
-      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
-    }
-    await ui.click('css=.session-item:has-text("chatlog-revoke")', { timeoutMs: 20_000 })
+    await clickSessionItem(ui, 'chatlog-revoke')
     ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
 
     /** composer 发送一条提示词并等回合落成（真实用户路径：skill 注入的内联锚点依赖投递标记）。 */
@@ -155,8 +159,14 @@ export async function run(ctx) {
     ev.attach('before-revoke-counts', JSON.stringify(beforeRevoke))
 
     // ── 段 3：UI 驱动撤回第二回合的 user 消息 ───────────────────────────
-    // 定位含第二回合提示词的 turn（最后一个），hover 其 user 气泡 → 动作槽可命中 → 点撤回
-    const targetTurn = page.locator('[data-testid^="turn-"]').filter({ hasText: PROMPT_SENTINEL_2 }).last()
+    // 定位第二回合（精确 testid：`turn-<index>` 前缀选择器会误命中 turn-meta-* /
+    // turn-actions-anchor 等同前缀元素，.last() 取到的可能不含 user 气泡——实测 hover 超时），
+    // 先校验该 turn 确实含第二回合提示词，再 hover 其 user 气泡 → 动作槽可命中 → 点撤回。
+    const targetTurn = page.locator('[data-testid="turn-2"]')
+    const turn2Text = await targetTurn.textContent().catch(() => '')
+    ev.assert('A: 第二回合定位（turn-2 含 S1-PROMPT-2）', turn2Text.includes(PROMPT_SENTINEL_2), {
+      channel: 'A', expected: `turn-2 含 ${PROMPT_SENTINEL_2}`, actual: turn2Text.slice(0, 60) || '(空)',
+    })
     await targetTurn.locator('.group\\/user').first().hover({ timeoutMs: 20_000 })
     const revokeBtn = targetTurn.locator('[data-testid="msg-revoke-button"]').first()
     await revokeBtn.waitFor({ state: 'visible', timeoutMs: 20_000 })
@@ -208,10 +218,13 @@ export async function run(ctx) {
       expected: "epoch 记录 reason='revoke' 且 dump.epoch>=2",
       actual: `epoch=${dump.epoch} record=${epochRecord ? JSON.stringify(epochRecord.payload) : '(无)'}`,
     })
-    // 重种子后日志 = 文件真值（树回退后只剩第一回合的 entry；第二回合的 entry 不在驻留段）
-    const entryRecords = (dump.records ?? []).filter((r) => r.kind === 'entry')
-    ev.assert('C: 日志已重种子且驻留段 = 回退后的文件真值（entry 记录数骤减）', entryRecords.length > 0 && entryRecords.length < 4, {
-      channel: 'C', expected: '0 < entry 记录数 < 4（两个回合回退到一个）', actual: `${entryRecords.length} 条`,
+    // 重种子的结构签名：驻留窗以 epoch 记录为首条（flipAndSeed 先写翻转再铺种子段），
+    // 旧纪元的记录整体废弃——「新快照整体替换」的 runtime 侧事实（投影侧真值由下方
+    // history / messages 断言承载：只剩第一回合、第二回合不在场）。
+    const recordsAfterRevoke = dump.records ?? []
+    const firstRecord = recordsAfterRevoke[0]
+    ev.assert('C: 日志已重种子（驻留窗以 reason=revoke 的 epoch 记录为首条）', firstRecord !== undefined && firstRecord.kind === 'epoch' && firstRecord.payload?.reason === 'revoke', {
+      channel: 'C', expected: 'records[0] = epoch 记录（reason=revoke）', actual: firstRecord ? `${firstRecord.kind}@${firstRecord.seq}` : '(空)',
     })
     ev.attach('revoke-logDump-summary', JSON.stringify({
       sid, epoch: dump.epoch, watermark: dump.watermark, anchorEntryId: dump.anchorEntryId,
@@ -241,7 +254,7 @@ export async function run(ctx) {
     })
 
     // ── 段 5：撤回后投影的稳定性（切走再切回仍零重复）────────────────────
-    await ui.click('css=.session-item:has-text("chatlog-revoke")', { timeoutMs: 20_000 })
+    await clickSessionItem(ui, 'chatlog-revoke')
     await pollBody(page, (h) => h.includes(TEXT_SENTINEL_1), { timeoutMs: 60_000, label: '重切后第一回合正文在场' })
     const reopen = {
       p1: await countOwnText(page, PROMPT_SENTINEL_1),
