@@ -1,0 +1,299 @@
+/**
+ * chat-log-perf-compare —— 真机 P1（docs/chat-log/acceptance.md P1 行）。
+ *
+ * 场景：同一 faux 剧本（长思考 + 长正文）在改造前后各跑一轮，用
+ * `scripts/render-sampling/lib.mjs`（L47 扩展版）采样三项指标，与基线
+ * `docs/chat-log/baseline/perf-before.json` 对照；标记 PERF_NOT_REGRESSED。
+ *
+ * 三项判读口径（design.md 未决点 U6；「JSON 解析行数」指标已随 L13a 虚构处置删除）：
+ *   ① renderer 每秒长任务数      —— after ≤ before（U6 的 50% 改进目标；before=0 时
+ *      faux 环境无 >50ms 任务，记 0/0 并由 CPU 侧差分承载实质信号，一并判不回归）
+ *   ② 每百条 delta 的分区 ref 赋值次数 —— after ≤ before × 0.1（U6 原阈值）
+ *   ③ GPU 合成层数（峰值）      —— after ≤ before
+ *
+ * 指标②的实机口径：分区 ref 赋值次数在真机不可直接插桩（禁改生产代码），取其在 wire 上
+ * 的驱动因子——「入站 delta 帧数」。轻量探针 P2（batch-offset.mts）已在进程内用 Proxy
+ * 证明「一批 = 一次 ref 赋值」，故 帧数/delta 数×100 就是该指标的同构测量。legacy 形态
+ * 下每条 delta 一帧（比值 100），batch 形态下一批一帧。
+ *
+ * 为什么 faux 不限速（不设 TAIJI_FAUX_TPS）：pi-ai 的 faux provider 用 setTimeout 逐 chunk
+ * 投递，限速形态下每个 delta 独占一个 event-loop 拍——同拍合并结构性是恒等变换，机制无法
+ * 显现。不限速时 faux 以 queueMicrotask 全量倾泻（pi-ai dist/providers/faux.js:207-213），
+ * 正是「真实 LLM 突发 + runtime 背压」的合并区间；且两次采样内容逐字相同、零定时器抖动，
+ * 前后对照是同口径的。限速形态的可见流式由 T1/T4 等剧本覆盖，不在本 case 范围。
+ *
+ * 退出标记（acceptance 预期列）：PERF_NOT_REGRESSED。
+ *
+ * 装配与形态依据：
+ * - faux 通道（SKILL.md §1.1）：`meta.faux` 声明式响应脚本；
+ * - 发送走真实用户路径（composer 输入 + 发送钮）；
+ * - 采样管道 = scripts/render-sampling/lib.mjs（连接 / 等待 / 采样 / 落盘四环节复用）。
+ *
+ * 参数经 env 由薄壳转发（runner 不认 --baseline/--out，见 e2e/chat-log/perf-compare.mjs）：
+ *   TAIJI_VERIFY_PERF_BASELINE  基线 JSON 路径（缺省 = 采集模式）
+ *   TAIJI_VERIFY_PERF_OUT       改造后产物路径
+ *   TAIJI_VERIFY_PERF_DELTA_MODE 强制 TAIJI_CHAT_LOG_DELTA_MODE（基线采集用 legacy）
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+/**
+ * 采样管道库的动态装载（repo 相对路径）。
+ *
+ * 为什么不是顶层静态 import：`.agents` 是 workspace 级 symlink，Node 按**真实路径**解析相对
+ * import——静态写 `../../../../scripts/render-sampling/lib.mjs` 会解析到 workspace 根而找不到
+ * 本 worktree 的仓内资产。ctx.repo 是 runner 解析出的权威仓根，故在 run() 内按它动态装载。
+ */
+async function loadSamplingLib(repo) {
+  const href = pathToFileURL(path.join(repo, 'scripts', 'render-sampling', 'lib.mjs')).href
+  return import(href)
+}
+
+/** 采样剧本的正文字符量（faux 默认 chunk = 12~20 字符，故 delta 数 ≈ 字符数/16）。 */
+const THINKING_CHARS = 1600
+const TEXT_CHARS = 6400
+
+/** 思考哨兵（点开思考卡的断言锚；本剧本不断言 DOM 思考正文，只取证）。 */
+const THINKING_SENTINEL = 'PC-THINK'
+const TEXT_SENTINEL = 'PC-TEXT'
+const PROMPT_SENTINEL = 'PC-PROMPT-1'
+
+/** delta 帧类型（legacy 逐条形态与 batch 合批形态的并集）。 */
+const DELTA_FRAME_TYPES = new Set(['message.text_delta', 'message.thinking_delta', 'message.delta_batch'])
+
+/** 基线 / 产物 schema 标识（结构变化即升版，禁 silently 改键名）。 */
+const SCHEMA = 'chat-log/perf-sample@1'
+
+/** 生成确定性正文（前后两次采样内容逐字相同——同口径对照的前提）。 */
+function filler(prefix, chars) {
+  const unit = `${prefix} 采样正文：确认分块链表与偏移门控在长字节流下的成本形态，段落重复以便拉长渲染尾块。`
+  let out = ''
+  while (out.length < chars) out += unit
+  return out.slice(0, chars)
+}
+
+export const meta = {
+  id: 'chat-log-perf-compare',
+  priority: 'P0',
+  title: 'P1：改造前后性能对照——长任务 / 分区 ref 赋值 / 合成层数三项不回归',
+  covers: ['chat.send', 'chat.stream', 'render.thinking', 'evidence.logs'],
+  requires: ['faux'],
+  estimateSec: 300,
+  faux: {
+    responses: [
+      {
+        thinking: filler(THINKING_SENTINEL, THINKING_CHARS),
+        text: filler(TEXT_SENTINEL, TEXT_CHARS),
+        stopReason: 'stop',
+      },
+    ],
+  },
+  // 可选：强制 delta 模式（基线采集传 legacy；缺省 = 产品缺省值）
+  ...(process.env.TAIJI_VERIFY_PERF_DELTA_MODE
+    ? { env: { TAIJI_CHAT_LOG_DELTA_MODE: process.env.TAIJI_VERIFY_PERF_DELTA_MODE } }
+    : {}),
+  provable: [
+    'renderer 每秒长任务数（PerformanceObserver longtask + CDP Performance 差分）',
+    '每百条 delta 的分区 ref 赋值次数（入站 delta 帧数 / delta 数 ×100；P2 探针证明一批=一次赋值）',
+    'GPU 合成层数峰值（CDP LayerTree.layerTreeDidChange）',
+  ],
+  notProvable: [
+    'renderer 内部 ref 赋值次数直接插桩（禁改生产代码）——经 P2 进程内 Proxy 探针证明帧→赋值的 1:1 映射后按 wire 驱动因子测量',
+    '真实 LLM 的到达节奏（faux 不限速倾泻；限速形态下同拍合并是恒等变换，机制不可显现，见文件头）',
+  ],
+}
+
+/** 从协议事件流统计 delta 帧数与 delta 条数（按 session 过滤）。 */
+function countDeltaTraffic(events, sid) {
+  let frames = 0
+  let deltas = 0
+  for (const evt of events) {
+    if (evt.payload?.sessionId !== sid) continue
+    if (!DELTA_FRAME_TYPES.has(evt.type)) continue
+    frames += 1
+    const list = evt.payload?.deltas
+    deltas += Array.isArray(list) ? list.length : 1
+  }
+  return { frames, deltas }
+}
+
+export async function run(ctx) {
+  const { protocol, ev, log, instance, dataDir, repo } = ctx
+  const ui = ctx.ui
+  const page = await instance.page()
+  const evidenceDir = ev.runDir
+  const {
+    beginLayerTreeWatch,
+    beginLongTaskWatch,
+    captureConsole,
+    endLongTaskWatch,
+    sampleDomShape,
+    saveArtifacts,
+  } = await loadSamplingLib(repo)
+
+  const baselinePath = process.env.TAIJI_VERIFY_PERF_BASELINE
+  const outPath = process.env.TAIJI_VERIFY_PERF_OUT
+  const collectMode = baselinePath === undefined || baselinePath === ''
+
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-perf-'))
+  log(`临时 cwd=${cwd}；模式=${collectMode ? 'collect(基线采集)' : `compare(基线 ${baselinePath})`}`)
+
+  let layerWatch = null
+  try {
+    // ── 段 1：建会话 + 激活 ────────────────────────────────────────────
+    const created = await protocol.call('session.create', { cwd, label: 'chatlog-PERF' }, { timeoutMs: 120_000 })
+    const sid = created.session?.id
+    if (!sid) throw new Error('session.create 未返回 sessionId')
+    await protocol.subscribe(sid)
+    ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sid, cwd } })
+
+    try {
+      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
+    } catch {
+      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
+      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
+    }
+    await ui.click(`css=.session-item:has-text("chatlog-PERF")`, { timeoutMs: 20_000 })
+    ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
+
+    // ── 段 2：三条观测通道就位（长任务 / 合成层 / console）──────────────
+    const consoleCapture = captureConsole(page)
+    const longTask = await beginLongTaskWatch(page)
+    layerWatch = await beginLayerTreeWatch(page)
+    const since = protocol.events.length
+    const startedAt = Date.now()
+
+    // ── 段 3：真实用户路径发送 ─────────────────────────────────────────
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type(`PC-PROMPT 开始性能采样 ${PROMPT_SENTINEL}`, { delay: 8 })
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
+    ev.step({ step: 'chat.send', channel: 'A', exitCode: 0, stats: { via: 'composer-send-btn' } })
+
+    // ── 段 4：等回合结束（流式窗口 = 观测窗口）──────────────────────────
+    const end = await protocol.waitTurnEnd(sid, { since, timeoutMs: 240_000 })
+    ev.assert('A: 回合正常落成（message.complete 非 error）', end.ok === true, {
+      channel: 'A',
+      expected: 'message.complete',
+      actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
+    })
+    // 渲染收敛（尾块增量 markdown 的 rAF 节流尾巴）
+    await page.waitForTimeout(1500)
+    const streamSeconds = Number(((Date.now() - startedAt) / 1000).toFixed(3))
+
+    // ── 段 5：收通道 + 统计 ────────────────────────────────────────────
+    const longTaskSample = await endLongTaskWatch(page, longTask)
+    const layerSample = await layerWatch.end()
+    const traffic = countDeltaTraffic(protocol.events.slice(since), sid)
+
+    const longTaskCount = longTaskSample.longTasks.count
+    const metrics = {
+      longTaskCount,
+      longTaskTotalMs: Number(longTaskSample.longTasks.totalMs.toFixed(2)),
+      longTaskMaxMs: Number(longTaskSample.longTasks.maxMs.toFixed(2)),
+      longTasksPerSecond: Number((longTaskCount / streamSeconds).toFixed(4)),
+      streamSeconds,
+      refAssignmentFrames: traffic.frames,
+      deltaCount: traffic.deltas,
+      refAssignmentsPer100Deltas: traffic.deltas === 0 ? 0 : Number(((traffic.frames / traffic.deltas) * 100).toFixed(4)),
+      layerPeak: layerSample.peak,
+      layerLast: layerSample.last,
+      layerFrames: layerSample.frames,
+    }
+
+    ev.assert('C: delta 流量非零（观测通路完整）', traffic.deltas > 0, {
+      channel: 'C',
+      expected: '> 0 deltas',
+      actual: { frames: traffic.frames, deltas: traffic.deltas },
+    })
+
+    // ── 段 6：DOM 形态 + 截图取证 ──────────────────────────────────────
+    const domShape = await sampleDomShape(page, {
+      rootSelector: '[data-testid="message-stream"]',
+      styleProbeSelectors: ['[data-testid="agg-tape"]'],
+      styleProbeProps: ['content-visibility', 'animation-play-state', 'mask-image'],
+    })
+    await saveArtifacts(path.join(evidenceDir, 'perf-evidence'), 'perf', {
+      page,
+      domShape,
+      consoleLines: consoleCapture.flush(),
+    })
+
+    const sample = {
+      schema: SCHEMA,
+      collectedAt: new Date().toISOString(),
+      commit: process.env.TAIJI_VERIFY_PERF_COMMIT ?? '',
+      deltaMode: process.env.TAIJI_VERIFY_PERF_DELTA_MODE ?? '(product default)',
+      faux: { throttled: false, thinkingChars: THINKING_CHARS, textChars: TEXT_CHARS },
+      metrics,
+      raw: {
+        longTasks: longTaskSample.longTasks,
+        performanceDelta: longTaskSample.metricsDelta,
+        layers: layerSample,
+      },
+    }
+
+    if (collectMode) {
+      const target = process.env.TAIJI_VERIFY_PERF_OUT ?? path.join(os.tmpdir(), 'perf-before.json')
+      fs.mkdirSync(path.dirname(path.resolve(target)), { recursive: true })
+      fs.writeFileSync(target, `${JSON.stringify(sample, null, 2)}\n`)
+      ev.attach('perf-sample', JSON.stringify(sample, null, 2))
+      console.log(`PERF_BASELINE_COLLECTED ${target}`)
+      console.log(`PERF_SAMPLE ${JSON.stringify(metrics)}`)
+      return { collected: target, metrics }
+    }
+
+    // ── 段 7：与基线对照（三项全判）────────────────────────────────────
+    const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'))
+    const before = baseline.metrics ?? {}
+    const verdicts = [
+      {
+        metric: 'longTasksPerSecond',
+        before: before.longTasksPerSecond,
+        after: metrics.longTasksPerSecond,
+        rule: 'after <= before',
+        ok: metrics.longTasksPerSecond <= (before.longTasksPerSecond ?? 0),
+      },
+      {
+        metric: 'refAssignmentsPer100Deltas',
+        before: before.refAssignmentsPer100Deltas,
+        after: metrics.refAssignmentsPer100Deltas,
+        rule: 'after <= before * 0.1',
+        ok: metrics.refAssignmentsPer100Deltas <= (before.refAssignmentsPer100Deltas ?? 0) * 0.1,
+      },
+      {
+        metric: 'layerPeak',
+        before: before.layerPeak,
+        after: metrics.layerPeak,
+        rule: 'after <= before',
+        ok: metrics.layerPeak <= (before.layerPeak ?? 0),
+      },
+    ]
+    for (const v of verdicts) {
+      ev.assert(`P1 指标 ${v.metric}（${v.rule}）`, v.ok, {
+        channel: 'C',
+        expected: `${v.rule}（before=${v.before}）`,
+        actual: `after=${v.after}`,
+      })
+      console.log(`PERF_METRIC ${v.metric} before=${v.before} after=${v.after} rule="${v.rule}" ok=${v.ok}`)
+    }
+
+    const after = { ...sample, baseline: { path: baselinePath, commit: baseline.commit ?? '' } }
+    if (outPath) {
+      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true })
+      fs.writeFileSync(outPath, `${JSON.stringify(after, null, 2)}\n`)
+    }
+    ev.attach('perf-verdicts', JSON.stringify(verdicts, null, 2))
+
+    const allOk = verdicts.every((v) => v.ok)
+    if (!allOk) {
+      console.log('FAIL: perf regression on at least one U6 metric')
+      throw new Error(`P1 指标回归：${verdicts.filter((v) => !v.ok).map((v) => v.metric).join(', ')}`)
+    }
+    console.log('PERF_NOT_REGRESSED')
+    return { metrics, verdicts }
+  } finally {
+    if (layerWatch) await layerWatch.end().catch(() => {})
+  }
+}
