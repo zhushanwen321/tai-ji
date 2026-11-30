@@ -383,14 +383,6 @@ function renderBudgetLines(packages, gates) {
   return lines
 }
 
-/**
- * 对账主函数（纯判定，不读登记文件）。
- * - junitFiles：本次运行产出的 junit（junitFiles 省略 = 不判包）；freshSinceMs 给定时只采信
- *   mtime ≥ 它的 junit（防把上一次运行的陈旧 junit 当本次结果）
- * - gates：[{ gate, wallSeconds, ranPackages }]——墙钟由调用方从 gate 产物 timing 节读出
- * 返回 { verdict: pass|fail|skip, packages, gates, lines }：有任一超预算 = fail；一项都没判上
- * （全部未登记 / 陈旧 / 缺失）= skip。
- */
 /** 单个 junit 落点的对账条目：{ key, tier, status: pass|fail|unregistered|stale|missing, … }。 */
 function judgePackageJunit(budgets, root, tier, file, freshSinceMs, mtimeMs) {
   const key = junitOwnerKey(root, file)
@@ -432,7 +424,9 @@ export function judgeTestBudgets({ budgets, root = ROOT, tier = 'plain', junitFi
   const packages = junitFiles.map((file) => judgePackageJunit(budgets, root, tier, file, freshSinceMs, mtimeMs))
   const gateResults = judgeGateWalls(budgets, gates)
   const judged = [...packages, ...gateResults].filter((x) => x.status === 'pass' || x.status === 'fail')
-  const verdict = judged.some((x) => x.status === 'fail') ? 'fail' : judged.length === 0 ? 'skip' : 'pass'
+  let verdict = 'pass'
+  if (judged.some((x) => x.status === 'fail')) verdict = 'fail'
+  else if (judged.length === 0) verdict = 'skip'
   return { verdict, tier, packages, gates: gateResults, lines: renderBudgetLines(packages, gateResults) }
 }
 

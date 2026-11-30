@@ -935,11 +935,9 @@ function budgetToolError(e) {
 
 /** 两次口径调用的结果归并：任一 fail = FAIL；全部 skip = SKIP；否则 PASS。lines = 披露行。 */
 function mergeBudgetResults(results) {
-  const verdict = results.some((r) => r.verdict === 'fail')
-    ? 'fail'
-    : results.every((r) => r.verdict === 'skip')
-      ? 'skip'
-      : 'pass'
+  let verdict = 'pass'
+  if (results.some((r) => r.verdict === 'fail')) verdict = 'fail'
+  else if (results.every((r) => r.verdict === 'skip')) verdict = 'skip'
   const lines = []
   for (const r of results) {
     if (r.reason) {
