@@ -1,0 +1,521 @@
+{
+  "_meta": {
+    "schemaVersion": 1,
+    "name": "测试耗时预算登记（独立登记 SSOT）",
+    "semantics": {
+      "登记存在 = 门禁启用": "本文件存在即启用耗时门禁；文件不存在时各消费方跳过并披露（WARN），不阻塞",
+      "packages.<key>": "key = junit 落点所属目录（含 test-results/ 的目录，仓库相对路径；仓库根兜底 config 记 \".\"）",
+      "packages.<key>.testSeconds.plain": "非插桩口径（vitest run，不带 --coverage）的包总耗时预算，单位秒。判定量 = 该包 junit 全部 <testsuite time> 之和（套件时间总和，不是墙钟）",
+      "packages.<key>.testSeconds.coverage": "coverage 插桩口径（vitest run --coverage，coverage-gate.py 默认 3 worker）的包总耗时预算，判定量同上",
+      "packages.<key>.coverageWallSeconds": "该包 coverage 运行的墙钟预算，单位秒；只被 gates.<id>.overheadWallSeconds 的公式消费，不单独判定",
+      "gates.<id>.wallSeconds": "gate 脚本自身墙钟预算（固定值），单位秒",
+      "gates.<id>.overheadWallSeconds": "gate 墙钟预算的公式形态：预算 = 本值 + 所跑各包 packages.<key>.coverageWallSeconds 之和；所跑包未全部登记时不判定并披露",
+      "evidence": "每条预算的依据：measuredAt（测量日期）/ load（测量窗口的背景负载条件）/ source（原始数据位置）/ maxObservedSeconds（观测包络最大值）；预算不得低于观测包络",
+      "note": "可选说明"
+    },
+    "policy": {
+      "machineClass": "10 核 mac 本机实测；其他机器类别（含 CI runner）须另行标定，不套用本文件数字",
+      "budgetRule": "预算 = 观测包络（非饱和轮次的最大值）× 1.25，不低于噪声下限 0.5s，向上取整到 0.1s",
+      "verdict": "超预算按失败处理（exit 1），不是警告；未登记的包 / gate 不判定、逐项披露",
+      "fixRule": "修复方向 = 让测试本身变快（mock 重组件 / 拆套件 / 消除 setup 泄漏）；禁止为过门禁抬高本文件的任何数字，改数字须附新的实测依据并由用户裁决",
+      "consumers": [
+        "scripts/check-slow-tests.mjs --budgets scripts/test-budgets.json（唯一检查器）",
+        "scripts/quality-gates.mjs（test 步骤后对账；dev-merge 边界）",
+        ".agents/workflows/src/pr-lifecycle.shared.ts 的 gate-suite step（coverage-gate 后复用同一次运行的 junit）"
+      ]
+    },
+    "notRegisteredYet": [
+      "gates.pr-pre-merge / gates.quality-gates / gates.metrics-gate：无实测墙钟，未登记",
+      "packages.<其余包>.testSeconds.coverage 与 coverageWallSeconds：coverage 档只实测了 renderer",
+      "taste-lint / resources/plugins/scheduler-manager / .（scripts-guards 快速守卫族）：无受控实测，未登记"
+    ]
+  },
+  "packages": {
+    "packages/shared": {
+      "testSeconds": {
+        "plain": 2.1
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/shared/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 1.64,
+          "observed": {
+            "main-r2": 1.64,
+            "dev-r2": 1.4,
+            "main-r3": 1.1,
+            "dev-r3": 1.24,
+            "main-r4": 1.14,
+            "dev-r4": 1.12
+          },
+          "saturatedReference": {
+            "main-r1": 2.88,
+            "dev-r1": 2.63
+          }
+        }
+      }
+    },
+    "packages/state-machine": {
+      "testSeconds": {
+        "plain": 0.5
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/state-machine/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 0.04,
+          "observed": {
+            "main-r2": 0.03,
+            "dev-r2": 0.03,
+            "main-r3": 0.03,
+            "dev-r3": 0.04,
+            "main-r4": 0.03,
+            "dev-r4": 0.02
+          },
+          "saturatedReference": {
+            "main-r1": 0.02,
+            "dev-r1": 0.13
+          }
+        }
+      }
+    },
+    "packages/extension-protocol": {
+      "testSeconds": {
+        "plain": 3.0
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/extension-protocol/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 2.39,
+          "observed": {
+            "main-r2": 2.03,
+            "dev-r2": 2.39,
+            "main-r3": 2.01,
+            "dev-r3": 2.22,
+            "main-r4": 2.3,
+            "dev-r4": 2.13
+          },
+          "saturatedReference": {
+            "main-r1": 3.19,
+            "dev-r1": 2.72
+          }
+        }
+      }
+    },
+    "packages/pi-rpc": {
+      "testSeconds": {
+        "plain": 0.5
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/pi-rpc/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 0.05,
+          "observed": {
+            "main-r2": 0.03,
+            "dev-r2": 0.03,
+            "main-r3": 0.03,
+            "dev-r3": 0.04,
+            "main-r4": 0.05,
+            "dev-r4": 0.03
+          },
+          "saturatedReference": {
+            "main-r1": 0.13,
+            "dev-r1": 0.09
+          }
+        }
+      }
+    },
+    "packages/dom-core": {
+      "testSeconds": {
+        "plain": 4.2
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/dom-core/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 3.34,
+          "observed": {
+            "main-r2": 3.34,
+            "dev-r2": 2.76,
+            "main-r3": 1.88,
+            "dev-r3": 2.75,
+            "main-r4": 1.67,
+            "dev-r4": 1.33
+          },
+          "saturatedReference": {
+            "main-r1": 7.5,
+            "dev-r1": 3.84
+          }
+        }
+      }
+    },
+    "packages/session-core": {
+      "testSeconds": {
+        "plain": 0.5
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/session-core/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 0.07,
+          "observed": {
+            "main-r2": 0.07,
+            "dev-r2": 0.05,
+            "main-r3": 0.04,
+            "dev-r3": 0.05,
+            "main-r4": 0.06,
+            "dev-r4": 0.06
+          },
+          "saturatedReference": {
+            "main-r1": 0.19,
+            "dev-r1": 0.07
+          }
+        }
+      }
+    },
+    "packages/session-delivery": {
+      "testSeconds": {
+        "plain": 1.0
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/session-delivery/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 0.75,
+          "observed": {
+            "main-r2": 0.59,
+            "dev-r2": 0.66,
+            "main-r3": 0.51,
+            "dev-r3": 0.75,
+            "main-r4": 0.33,
+            "dev-r4": 0.36
+          },
+          "saturatedReference": {
+            "main-r1": 1.21,
+            "dev-r1": 1.13
+          }
+        }
+      }
+    },
+    "packages/subagent-engine-sdk": {
+      "testSeconds": {
+        "plain": 1.0
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/subagent-engine-sdk/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 0.74,
+          "observed": {
+            "main-r2": 0.74,
+            "dev-r2": 0.56,
+            "main-r3": 0.57,
+            "dev-r3": 0.6,
+            "main-r4": 0.6,
+            "dev-r4": 0.52
+          },
+          "saturatedReference": {
+            "main-r1": 1.59,
+            "dev-r1": 1.13
+          }
+        }
+      }
+    },
+    "packages/zcode-session-source": {
+      "testSeconds": {
+        "plain": 0.6
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/zcode-session-source/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 0.42,
+          "observed": {
+            "main-r2": 0.17,
+            "dev-r2": 0.42,
+            "main-r3": 0.35,
+            "dev-r3": 0.32,
+            "main-r4": 0.32,
+            "dev-r4": 0.39
+          },
+          "saturatedReference": {
+            "main-r1": 0.36,
+            "dev-r1": 0.28
+          }
+        }
+      }
+    },
+    "packages/pi-subagent-cli": {
+      "testSeconds": {
+        "plain": 3.5
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/pi-subagent-cli/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 2.73,
+          "observed": {
+            "main-r2": 2.73,
+            "dev-r2": 2.19,
+            "main-r3": 1.55,
+            "dev-r3": 2.73,
+            "main-r4": 1.53,
+            "dev-r4": 1.72
+          },
+          "saturatedReference": {
+            "main-r1": 3.7,
+            "dev-r1": 3.47
+          }
+        }
+      }
+    },
+    "packages/ui": {
+      "testSeconds": {
+        "plain": 14.3
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/ui/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 11.42,
+          "observed": {
+            "main-r2": 11.42,
+            "dev-r2": 8.75,
+            "main-r3": 6.24,
+            "dev-r3": 6.58,
+            "main-r4": 6.06,
+            "dev-r4": 5.44
+          },
+          "saturatedReference": {
+            "main-r1": 14.32,
+            "dev-r1": 11.71
+          }
+        }
+      }
+    },
+    "packages/mobile-renderer": {
+      "testSeconds": {
+        "plain": 23.1
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/mobile-renderer/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 18.45,
+          "observed": {
+            "main-r2": 8.83,
+            "dev-r2": 18.45,
+            "main-r3": 7.04,
+            "dev-r3": 11.22,
+            "main-r4": 9.78,
+            "dev-r4": 7.69
+          },
+          "saturatedReference": {
+            "main-r1": 16.21,
+            "dev-r1": 20.73
+          }
+        }
+      }
+    },
+    "packages/core": {
+      "testSeconds": {
+        "plain": 6.3
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/core/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 5.01,
+          "observed": {
+            "main-r2": 5.01,
+            "dev-r2": 3.43,
+            "main-r3": 2.96,
+            "dev-r3": 3.46,
+            "main-r4": 3.01,
+            "dev-r4": 3.34
+          },
+          "saturatedReference": {
+            "main-r1": 6.33,
+            "dev-r1": 7.79
+          }
+        }
+      }
+    },
+    "packages/zcode-subagent-cli": {
+      "testSeconds": {
+        "plain": 2.4
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/zcode-subagent-cli/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 1.89,
+          "observed": {
+            "main-r2": 1.89,
+            "dev-r2": 1.52,
+            "main-r3": 1.14,
+            "dev-r3": 1.32,
+            "main-r4": 1.12,
+            "dev-r4": 1.2
+          },
+          "saturatedReference": {
+            "main-r1": 1.89,
+            "dev-r1": 2.77
+          }
+        }
+      }
+    },
+    "apps/electron/main": {
+      "testSeconds": {
+        "plain": 26.6
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/apps/electron/main/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 21.27,
+          "observed": {
+            "main-r2": 21.27,
+            "dev-r2": 12.53,
+            "main-r3": 9.9,
+            "dev-r3": 10.16,
+            "main-r4": 9.82,
+            "dev-r4": 11.16
+          },
+          "saturatedReference": {
+            "main-r1": 37.13,
+            "dev-r1": 27.3
+          }
+        }
+      }
+    },
+    "packages/subagent-core": {
+      "testSeconds": {
+        "plain": 29.3
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/subagent-core/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 23.44,
+          "observed": {
+            "main-r2": 19.02,
+            "dev-r2": 22.35,
+            "main-r3": 19.13,
+            "dev-r3": 22.1,
+            "main-r4": 23.15,
+            "dev-r4": 23.44
+          },
+          "saturatedReference": {
+            "main-r1": 37.74,
+            "dev-r1": 35.19
+          }
+        }
+      }
+    },
+    "packages/runtime": {
+      "testSeconds": {
+        "plain": 72.6
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/runtime/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 58.01,
+          "observed": {
+            "main-r2": 51.95,
+            "dev-r2": 58.01,
+            "main-r3": 50.57,
+            "dev-r3": 49.64,
+            "main-r4": 47.5,
+            "dev-r4": 49.25
+          },
+          "saturatedReference": {
+            "main-r1": 118.81,
+            "dev-r1": 141.54
+          }
+        }
+      }
+    },
+    "packages/renderer": {
+      "testSeconds": {
+        "plain": 44.5,
+        "coverage": 78.3
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）：r2 main 22 / dev 20，r3 main 18 / dev 7（运行中升至 21），r4 main 16 / dev 5；饱和轮 r1（main 49 / dev 38，遗留进程占约 6 核）不计入包络",
+          "source": ".tmp/test-perf-20261130/runs/{main,dev}-r{2,3,4}/junit/packages/renderer/vitest-junit.xml（TAIJI_SKIP_REAL_PI=1 pnpm test:all，10 核 mac）",
+          "maxObservedSeconds": 35.55,
+          "observed": {
+            "main-r2": 30.71,
+            "dev-r2": 35.55,
+            "main-r3": 21.2,
+            "dev-r3": 25.44,
+            "main-r4": 23.29,
+            "dev-r4": 25.43
+          },
+          "saturatedReference": {
+            "main-r1": 64.02,
+            "dev-r1": 76.4
+          }
+        },
+        "coverage": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）15 与 9；coverage-gate 默认 3 worker",
+          "source": ".tmp/test-perf-20261130/runs/dev-cov-w3/junit/vitest-junit.xml 与 dev-cov-gate-default-after/junit.xml（python3 .agents/skills/pr-cr-fix/scripts/coverage-gate.py --base main --packages packages/renderer）",
+          "maxObservedSeconds": 62.6,
+          "observed": {
+            "dev-cov-w3": 52.24,
+            "dev-cov-gate-default-after": 62.63
+          },
+          "note": "同代码 5 worker 时为 85.67s / 84.94s：本预算以 3 worker 为前提，改 gate 并发度须重标"
+        },
+        "coverageWall": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）12 与 14",
+          "source": ".tmp/test-perf-20261130/runs/dev-cov-r2 与 main-cov-r2 的 meta.txt（wall；vitest 自报 Duration 73.9s / 69.4s）",
+          "maxObservedSeconds": 75.5,
+          "observed": {
+            "dev-cov-r2 (3 worker)": 75.5,
+            "main-cov-r2 (5 worker)": 71.4
+          },
+          "note": "消费方 = gates.coverage-gate 的公式形态预算；运行时读数由 coverage-gate.py 的 timing.packages 节记录"
+        }
+      },
+      "coverageWallSeconds": 94.4
+    }
+  },
+  "gates": {
+    "coverage-gate": {
+      "overheadWallSeconds": 15.0,
+      "evidence": {
+        "measuredAt": "2026-11-30",
+        "load": "背景负载（运行起始 1 分钟均值）8 到 19",
+        "source": ".tmp/test-perf-20261130/runs 下三次 gate 运行墙钟（dev-cov-w3 78.0s、dev-cov-w5-gate-r3 83.1s、dev-cov-gate-default-after 85.4s）减 vitest 墙钟（74 到 76s）",
+        "maxObservedSeconds": 12,
+        "note": "固定开销 = git diff / lcov 解析 / 报告写出；随所跑包数增长的部分由各包 coverageWallSeconds 承担"
+      }
+    }
+  }
+}
