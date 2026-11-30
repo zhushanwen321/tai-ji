@@ -334,7 +334,7 @@ interface DmgBrResult {
 }
 
 // ── quality-gates --json 结果（结构以 scripts/quality-gates.mjs runGates 实装为准：
-//    { verdict: "pass"|"fail"|"error", gates: [{name,status:"PASS"|"FAIL",detail,...}],
+//    { verdict: "pass"|"fail"|"error", gates: [{name,status:"PASS"|"FAIL"|"SKIP"（SKIP = 门跳过并披露，不计 FAIL；现行仅 test-budget：耗时预算未登记或无可对账证据）,detail,...}],
 //    metrics, error: {message, missing?, recover?, detail?} }；exit 0=pass / 1=有 FAIL / 2=用法环境错误） ──
 interface GatesJsonResult {
   verdict?: unknown;

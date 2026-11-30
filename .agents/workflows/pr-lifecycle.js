@@ -616,7 +616,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-2049482c"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-a2bb5906"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -632,7 +632,7 @@ const SKILL_VERSION = "pr-lifecycle-2049482c"; // 构建注入：观测层 skill
 // 缺失兜底起草）：
 //   preflight → static-gate(含条件 skill-yaml 校验) →
 //   pr-meta(changeset 复核+缺失兜底) → pr-submit → constraints → gate-suite(含
-//   PR 规模披露) → cr-fix(条件：默认不派/显式 reviewers 才派) → simplify(条件) → final-gates
+//   PR 规模披露 + 耗时预算对账) → cr-fix(条件：默认不派/显式 reviewers 才派) → simplify(条件) → final-gates
 //
 // cr-fix 维度集判定（与 SKILL.md「审查维度集」节同规则）：
 //   默认不派代码审查维度（与分支名无关）——显式 reviewers 参数（白名单裁剪）是唯一
@@ -850,6 +850,7 @@ const gates = {
     coverage: null,
     metrics: null,
     premerge: null,
+    testBudget: null,
 };
 let prUrl = null;
 let crFixTerminated = null;
@@ -2397,6 +2398,82 @@ async function coverageFixContext(covPassed) {
         "要求：为未覆盖文件补单元测试（测试放对应包的测试目录），或修复失败测试；不修改产品逻辑凑覆盖率、不放松阈值。",
     ].join("\n");
 }
+// ── gate-suite 耗时预算对账（复用本次 coverage 运行的 junit 与墙钟记录，不重跑测试）──
+// 登记处 = scripts/test-budgets.json（登记存在 = 门禁启用；缺失 → 跳过并在终态 skippedSteps
+// 披露）。唯一检查器 = scripts/check-slow-tests.mjs --budgets（与 quality-gates 的 test-budget
+// 门、CI 慢用例门禁同一实现）；--json 输出单一 JSON 对象，判定读结构字段 verdict，不在自由
+// 文本上搜证据。墙钟不取自本脚本计时（world.run 为 journal 重放语义，resume 后计时失真），
+// 只读 gate 产物 timing 节。超预算 = fail，进既有修复子循环；修复任务书带正面修法约束。
+const TEST_BUDGETS_REGISTRY = "scripts/test-budgets.json";
+/** coverage-gate 实际跑过 vitest 的包（coverage.json timing.packages 节的键；无 timing 节 = 空）。 */
+function coverageRanPackages(cov) {
+    return Object.keys(cov?.timing?.packages ?? {}).sort();
+}
+function testBudgetTopSlow(report) {
+    const lines = [];
+    for (const p of report.packages ?? []) {
+        if (p.status !== "fail" || !p.top)
+            continue;
+        const suites = p.top.suites.map((s) => `${s.name} ${s.seconds}s`).join("；");
+        const cases = p.top.cases.map((c) => `${c.classname} > ${c.name} ${c.seconds}s`).join("；");
+        if (suites !== "")
+            lines.push(`- ${p.key} 最慢套件：${suites}`);
+        if (cases !== "")
+            lines.push(`- ${p.key} 最慢用例：${cases}`);
+    }
+    return lines.join("\n");
+}
+async function judgeTestBudget(covJson) {
+    if (!(await existsViaNode(TEST_BUDGETS_REGISTRY))) {
+        return { verdict: "skip", detail: `${TEST_BUDGETS_REGISTRY} 不存在：耗时预算未登记，跳过对账`, topSlow: "" };
+    }
+    const ranPackages = coverageRanPackages(covJson);
+    const covWall = covJson?.timing?.total_wall_seconds ?? null;
+    const metJson = await readJsonViaNode(`${prReviewDir}/metrics.json`, READ_METRICS_SLIM);
+    const metWall = metJson?.timing?.total_wall_seconds ?? null;
+    if (covWall === null && metWall === null) {
+        return { verdict: "skip", detail: "gate 产物缺 timing 节（coverage-gate.py / metrics-gate.py 未写入墙钟记录），无证据可对账", topSlow: "" };
+    }
+    const argv = [TEST_BUDGETS_REGISTRY, "--tier", "coverage", "--json"];
+    for (const p of ranPackages)
+        argv.push("--junit", `${p}/test-results/vitest-junit.xml`);
+    if (covWall !== null) {
+        argv.push("--gate", "coverage-gate", "--wall-seconds", String(covWall));
+        for (const p of ranPackages)
+            argv.push("--ran-package", p);
+    }
+    if (metWall !== null)
+        argv.push("--gate", "metrics-gate", "--wall-seconds", String(metWall));
+    const r = await runNode(["scripts/check-slow-tests.mjs", "--budgets", ...argv]);
+    if (r.exitCode !== 0 && r.exitCode !== 1) {
+        throw new Error(`test-budgets 检查器工具错误（exit ${r.exitCode}，不自动重试）：\n${tailLines(`${r.stderr}\n${r.stdout}`, 10)}\n按脚本输出指引处理（登记文件结构非法时修正 ${TEST_BUDGETS_REGISTRY} 后重新发起）`);
+    }
+    let parsed = null;
+    try {
+        parsed = JSON.parse(r.stdout);
+    }
+    catch {
+        parsed = null;
+    }
+    const verdict = parsed?.verdict;
+    if (verdict !== "pass" && verdict !== "fail" && verdict !== "skip") {
+        throw new Error(`test-budgets 检查器输出不可解析（exit ${r.exitCode}）：\n${tailLines(r.stdout, 5)}\n工具错误，不自动重试`);
+    }
+    const lines = parsed?.reason ? [parsed.reason] : (parsed?.lines ?? []);
+    return { verdict, detail: lines.join("\n"), topSlow: parsed ? testBudgetTopSlow(parsed) : "" };
+}
+/** 修复任务书的耗时预算段：超限明细 + junit 最慢清单 + 正面修法约束（禁止加预算数字）。 */
+function testBudgetFixContext(report) {
+    return [
+        "耗时预算超限（测试耗时门禁；登记处 = scripts/test-budgets.json，判定 = 跑完后读 junit 与 gate 墙钟记录的事后对账）：",
+        report.detail,
+        ...(report.topSlow === "" ? [] : ["junit 最慢套件与用例（超预算包）：", report.topSlow]),
+        "要求（正面修法，缺一不可）：",
+        "1. 让测试本身变快：mock 重组件子树使 import 变轻 / 拆套件 / 消除 setup 泄漏 / 去掉每用例重复装载；先单独复跑可疑文件，区分负载型超时与真实回归。",
+        "2. 禁止抬高任何超时或预算数字：scripts/test-budgets.json、vitest testTimeout / hookTimeout、beforeAll / it 的显式预算一律不改（改预算须用户裁决）。",
+        "3. 禁止删有效测试或放宽断言换速度；用例必须真实执行。",
+    ].join("\n");
+}
 async function metricsFixContext(metPassed) {
     if (metPassed)
         return "metrics-gate 本道已通过（无失败明细，本轮失败在另一道 gate）。";
@@ -2440,12 +2517,19 @@ await step("gate-suite", async () => {
         if (cov.exitCode === 2 || met?.exitCode === 2) {
             throw new Error(`gate-suite exit 2（工具错误，不自动重试）：\n${tailLines(`${cov.stderr}\n${cov.stdout}${met ? `\n${met.stderr}\n${met.stdout}` : ""}`, 15)}\n按脚本输出指引处理（多为配置漂移/记账未完成，需人看）`);
         }
-        if (cov.exitCode === 0 && met !== null && met.exitCode === 0) {
+        // 耗时预算对账：coverage 测试全绿才判（测试本身红时本轮已失败，修复后下轮再判——
+        // 测试红的 junit 不代表真实耗时）。读的是本次 coverage-gate 刚写出的 junit 与 timing，
+        // 不重跑测试。
+        const budget = cov.exitCode === 0 ? await judgeTestBudget(await readCoverageJson()) : { verdict: "skip", detail: "", topSlow: "" };
+        if (cov.exitCode === 0 && met !== null && met.exitCode === 0 && budget.verdict !== "fail") {
             const covJson = await readCoverageJson();
             const pct = coveragePctOf(covJson);
             gates.coverage = covJson?.verdict ?? "pass"; // fallback：final-gates 被 skip 时终态披露仍有初跑读数（final-gates onPass 会覆盖）
             gates.metrics = (await readJsonViaNode(`${prReviewDir}/metrics.json`, READ_METRICS_SLIM))?.verdict ?? "pass";
-            log(`[gate-suite] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics}${round > 1 ? `（第 ${round} 轮收敛）` : "（首轮全绿）"}`);
+            gates.testBudget = budget.verdict;
+            if (budget.verdict === "skip")
+                skippedSteps.push({ step: "gate-suite/test-budget", reason: budget.detail });
+            log(`[gate-suite] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} test-budget=${budget.verdict}${round > 1 ? `（第 ${round} 轮收敛）` : "（首轮全绿）"}${budget.detail === "" ? "" : `\n[gate-suite] 耗时预算对账（插桩口径）：\n${budget.detail}`}`);
             // PR 规模披露（非门禁）：dev 线累积 diff 的体量让用户知情，供 push 授权决策参考
             const stat = await runGateCapped("diffstat", ["git", "diff", "--stat", `${baseHash}...HEAD`]);
             log(`[gate-suite] PR 规模披露（${crFixBranch || "当前分支"} 相对 ${base}）：\n${tailLines(stat.stdout, 12)}`);
@@ -2455,7 +2539,7 @@ await step("gate-suite", async () => {
             break;
         // 链式调用：同 gate-fix（每轮新建单次 ask，无引用复用）
         await wfAgent(`suite-fix-r${round}`, "你是 gate 修复工程师：拿聚合失败清单一次修复（覆盖率缺口与结构度量常同文件同源），只修清单直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。").ask([
-            `gate-suite 第 ${round} 轮验证失败（增量覆盖率 + 结构度量两道 gate，输出摘要末 60 行）：`,
+            `gate-suite 第 ${round} 轮验证失败（增量覆盖率 + 结构度量两道 gate${budget.verdict === "fail" ? " + 耗时预算门禁" : ""}，输出摘要末 60 行）：`,
             tailLines(`${cov.stderr}\n${cov.stdout}${met ? `\n${met.stderr}\n${met.stdout}` : ""}`, 60),
             "",
             "失败明细（两道 gate 聚合，按文件聚类阅读）：",
@@ -2463,6 +2547,7 @@ await step("gate-suite", async () => {
             await coverageFixContext(cov.exitCode === 0),
             "",
             await metricsFixContext(met !== null && met.exitCode === 0),
+            ...(budget.verdict === "fail" ? ["", testBudgetFixContext(budget)] : []),
             "",
             "要求：",
             "1. 修复上述全部问题，只改与失败直接相关的文件；同一文件的多类问题一次修完。",
@@ -2474,7 +2559,7 @@ await step("gate-suite", async () => {
         if (dirt !== "")
             log(`[gate-suite] 修复 agent 返回后存在未提交改动（轻量模式不停机，随终态清扫提交）：\n${dirt}`);
     }
-    throw new Error(`gate-suite（coverage + metrics 聚合）经 ${GATE_SUITE_ROUNDS} 轮修复仍未通过。处置：人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`);
+    throw new Error(`gate-suite（coverage + metrics 聚合${budget.verdict === "fail" ? " + 耗时预算门禁，末轮对账：" + budget.detail : ""}）经 ${GATE_SUITE_ROUNDS} 轮修复仍未通过。处置：人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`);
 });
 phase("条件评审修复循环");
 // step 7：cr-fix（内联 review-fix-loop；代码审查维度默认不派，显式 reviewers 参数
@@ -2687,7 +2772,7 @@ const summaryLines = [
     "",
     fail
         ? `- failedStep: **${fail.step}**${prUrl ? `\n- prUrl: ${prUrl}（PR 已开，处置后重跑 pr-submit 幂等更新）` : ""}`
-        : `- prUrl: ${prUrl ?? "（未知）"}\n- cr-fix: ${crFixTerminated ?? "（未执行）"}\n- simplify: ${simplifySummary ?? "（未执行）"}\n- gates: coverage=${gates.coverage} / metrics=${gates.metrics} / premerge=${gates.premerge}\n- sweptFiles: ${sweptFiles.length > 0 ? `${sweptFiles.length} 项（终态清扫已提交，随 push 推出）` : "无"}`,
+        : `- prUrl: ${prUrl ?? "（未知）"}\n- cr-fix: ${crFixTerminated ?? "（未执行）"}\n- simplify: ${simplifySummary ?? "（未执行）"}\n- gates: coverage=${gates.coverage} / metrics=${gates.metrics} / premerge=${gates.premerge} / test-budget=${gates.testBudget ?? "（未判定）"}\n- sweptFiles: ${sweptFiles.length > 0 ? `${sweptFiles.length} 项（终态清扫已提交，随 push 推出）` : "无"}`,
     skippedSteps.length ? `- skippedSteps:\n${skippedSteps.map((s) => `  - ${s.step}: ${s.reason}`).join("\n")}` : "- skippedSteps: 无",
     reviewModeNote ? `- review 判定: ${reviewModeNote}` : "- review 判定: （cr-fix 无判定披露——step 被 skipSteps 接管或未产出）",
     fail ? `\n> ${fail.error}` : "\n> push 需用户授权：主 agent 披露上述结果并请求授权后执行 `git push github HEAD:<branch> --force-with-lease`",

@@ -292,7 +292,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-9bf0a4bb"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-85a640b6"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -629,7 +629,7 @@ interface DmgBrResult {
 }
 
 // ── quality-gates --json 结果（结构以 scripts/quality-gates.mjs runGates 实装为准：
-//    { verdict: "pass"|"fail"|"error", gates: [{name,status:"PASS"|"FAIL",detail,...}],
+//    { verdict: "pass"|"fail"|"error", gates: [{name,status:"PASS"|"FAIL"|"SKIP"（SKIP = 门跳过并披露，不计 FAIL；现行仅 test-budget：耗时预算未登记或无可对账证据）,detail,...}],
 //    metrics, error: {message, missing?, recover?, detail?} }；exit 0=pass / 1=有 FAIL / 2=用法环境错误） ──
 interface GatesJsonResult {
   verdict?: unknown;
