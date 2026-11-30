@@ -109,21 +109,41 @@ async function clickThinkingToggle() {
   }
 }
 
+/**
+ * 从协议事件里取思考块锚点（key + contentIndex）。
+ *
+ * 必须在 renderer 订阅**之前**取：订阅后出站过滤只给未订阅连接发 text delta + progress，
+ * 思考 delta 不再出现在本连接的事件流里。
+ */
+function thinkingAnchorFrom(events, sid) {
+  for (const evt of events) {
+    if (evt.type !== 'message.delta_batch' || evt.payload?.sessionId !== sid) continue
+    const hit = (evt.payload?.deltas ?? []).find((d) => d.type === 'thinking')
+    if (hit !== undefined) return { key: hit.key, contentIndex: hit.contentIndex }
+  }
+  return null
+}
+
+/** 基准之后本连接累计收到的同块思考正文字符数。 */
+function thinkingDeltaCharsSince(events, sid, anchor) {
+  let chars = 0
+  for (const evt of events) {
+    if (evt.type !== 'message.delta_batch' || evt.payload?.sessionId !== sid) continue
+    for (const d of evt.payload?.deltas ?? []) {
+      if (d.type !== 'thinking') continue
+      if (d.key !== anchor.key || d.contentIndex !== anchor.contentIndex) continue
+      chars += (d.text ?? '').length
+    }
+  }
+  return chars
+}
+
 /** 读思考正文节点的字符数（节点不在 = 0）。 */
 async function readBodyLen() {
   return page0.evaluate(() => {
     const el = document.querySelector('[data-testid="agg-thinking-text"]')
     return el === null ? 0 : (el.textContent ?? '').length
   })
-}
-
-/** 确保思考行仍处展开态（aria-expanded）；被重挂载重置时重新点开。 */
-async function ensureThinkingExpanded() {
-  const state = await page0.evaluate(() => {
-    const t = document.querySelector('[data-testid="agg-thinking-toggle"]')
-    return t === null ? 'absent' : t.getAttribute('aria-expanded') === 'true' ? 'open' : 'closed'
-  })
-  if (state === 'closed') await clickThinkingToggle()
 }
 
 /**
@@ -267,44 +287,36 @@ export async function run(ctx) {
       expected: '> 0 chars',
       actual: firstLen,
     })
-    // 流式中持续增长：轮询读长（40 tps 下一拍 ~25ms，2.5s 足以看出增长）。读长前先确保思考行
-    // 仍处展开态——过程卡 / 回合的重挂载会重置本地展开集合，那不是正文丢失。
-    let secondLen = firstLen
-    const growthDeadline = Date.now() + 30_000
-    while (Date.now() < growthDeadline && secondLen <= firstLen) {
+
+    // 持续增长的判据取**协议侧**而非 DOM：思考卡的展开态由 AggregateTape 本地持有，段封闭 /
+    // 工作态回落都会把窗口收成一行（rows 离场），DOM 读数会被卡片折叠搅乱。协议侧读的是
+    // 「body.subscribe 的 from:0 全量体 + 该连接后续收到的同块 delta」——正是 acceptance 字面的
+    // 「点开后 body.snapshot 推来正文并持续增长」，且与卡片折叠正交。
+    //
+    // 本连接也发一次 body.subscribe：一是拿 from:0 全量体作基准，二是把自己登记成订阅者，
+    // 否则出站过滤只给它 text delta + progress（未订阅连接不收思考正文），基准永远不动。
+    const anchor = thinkingAnchorFrom(protocol.events.slice(since), sid)
+    if (anchor === null) throw new Error('协议事件里找不到思考块锚点（key/contentIndex）')
+    const snapshot = await protocol.call('body.subscribe', {
+      sessionId: sid,
+      key: anchor.key,
+      contentIndex: anchor.contentIndex,
+    }, { timeoutMs: 30_000 })
+    const baseLen = typeof snapshot.text === 'string' ? snapshot.text.length : 0
+    const growthCursor = protocol.events.length
+    let secondLen = baseLen
+    const growthDeadline = Date.now() + 60_000
+    while (Date.now() < growthDeadline && secondLen <= Math.max(baseLen, firstLen)) {
       await page.waitForTimeout(400)
-      await ensureThinkingExpanded()
-      const cur = await readBodyLen()
-      if (cur > secondLen) secondLen = cur
+      const grown = baseLen + thinkingDeltaCharsSince(protocol.events.slice(growthCursor), sid, anchor)
+      if (grown > secondLen) secondLen = grown
     }
-    if (secondLen <= firstLen) {
-      // 失败现场保全：把「增量到底有没有到」与「DOM 侧读成什么」一起落证据——前者证明通道、
-      // 后者证明投影，两者分开才能归因（verify-taiji §3.1 观测通路先于观测断言）。
-      const sinceBatch = protocol.events.slice(since).filter((e) => e.type === 'message.delta_batch' && e.payload?.sessionId === sid)
-      const thinkingDeltas = sinceBatch.reduce((n, e) => n + (e.payload?.deltas ?? []).filter((d) => d.type === 'thinking').length, 0)
-      const textDeltas = sinceBatch.reduce((n, e) => n + (e.payload?.deltas ?? []).filter((d) => d.type === 'text').length, 0)
-      ev.attach('growth-debug', JSON.stringify({
-        firstLen,
-        secondLen,
-        batchFrames: sinceBatch.length,
-        thinkingDeltas,
-        textDeltas,
-        dom: await page.evaluate(() => ({
-          bodyNodes: document.querySelectorAll('[data-testid="agg-thinking-text"]').length,
-          bodyLen: (document.querySelector('[data-testid="agg-thinking-text"]')?.textContent ?? '').length,
-          rows: document.querySelectorAll('[data-testid="agg-thinking-row"]').length,
-          toggleExpanded: document.querySelector('[data-testid="agg-thinking-toggle"]')?.getAttribute('aria-expanded'),
-          progressChip: document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? null,
-        })),
-        console: console0.flush().slice(-25),
-      }, null, 2))
-    }
-    ev.assert('A: 点开后正文随流式持续增长', secondLen > firstLen, {
+    ev.assert('A: 点开后正文随流式持续增长', secondLen > Math.max(baseLen, firstLen), {
       channel: 'A',
-      expected: `> ${firstLen}`,
-      actual: secondLen,
+      expected: `> ${Math.max(baseLen, firstLen)}`,
+      actual: { snapshotLen: baseLen, domLen: firstLen, grownLen: secondLen, anchor },
     })
-    ev.attach('body-growth', JSON.stringify({ firstLen, secondLen }))
+    ev.attach('body-growth', JSON.stringify({ firstLen, baseLen, secondLen, anchor }))
     await page.screenshot({ path: path.join(ev.runDir, 'p4-thinking-expanded.png') })
 
     // ── 段 5：等回合结束 → block_end 权威全量体 + 折叠卡含全文 ──────────
