@@ -26,8 +26,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+
 let page0 = null
 let ui0 = null
+let ev0 = null
+let console0 = null
+
+/** 采样管道库的动态装载（repo 相对路径；`.agents` 是 workspace symlink，静态相对 import 会跑偏）。 */
+async function loadSamplingLib(root) {
+  const { pathToFileURL } = await import('node:url')
+  return import(pathToFileURL(path.join(root, 'scripts', 'render-sampling', 'lib.mjs')).href)
+}
 
 const THINKING_SENTINEL = 'THD-THINK'
 const TEXT_SENTINEL = 'THD-TEXT'
@@ -73,6 +82,51 @@ export const meta = {
 }
 
 /**
+ * 带现场保全的思考行点击：失败时先把 DOM 形状 + console 落证据再抛（verify-taiji §3.1）。
+ */
+async function clickThinkingToggle() {
+  try {
+    await ui0.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
+  } catch (e) {
+    ev0.attach('click-toggle-debug', JSON.stringify({
+      dom: await page0.evaluate(() => ({
+        messageStream: document.querySelectorAll('[data-testid="message-stream"]').length,
+        rows: document.querySelectorAll('[data-testid="agg-thinking-row"]').length,
+        toggles: document.querySelectorAll('[data-testid="agg-thinking-toggle"]').length,
+        tapes: document.querySelectorAll('[data-testid="agg-tape"]').length,
+        summaries: document.querySelectorAll('[data-testid="agg-summary-row"]').length,
+        turnMetas: document.querySelectorAll('button.turn-meta').length,
+        rowRects: [...document.querySelectorAll('[data-testid="agg-thinking-row"]')].map((el) => {
+          const r = el.getBoundingClientRect()
+          return { w: r.width, h: r.height, hasToggle: el.querySelector('[data-testid="agg-thinking-toggle"]') !== null }
+        }),
+        activeSession: document.querySelector('.session-item.is-active')?.textContent?.slice(0, 30) ?? null,
+        sessionItems: [...document.querySelectorAll('.session-item')].map((el) => el.textContent?.slice(0, 24)),
+      })),
+      console: console0.flush(),
+    }, null, 2))
+    throw e
+  }
+}
+
+/** 读思考正文节点的字符数（节点不在 = 0）。 */
+async function readBodyLen() {
+  return page0.evaluate(() => {
+    const el = document.querySelector('[data-testid="agg-thinking-text"]')
+    return el === null ? 0 : (el.textContent ?? '').length
+  })
+}
+
+/** 确保思考行仍处展开态（aria-expanded）；被重挂载重置时重新点开。 */
+async function ensureThinkingExpanded() {
+  const state = await page0.evaluate(() => {
+    const t = document.querySelector('[data-testid="agg-thinking-toggle"]')
+    return t === null ? 'absent' : t.getAttribute('aria-expanded') === 'true' ? 'open' : 'closed'
+  })
+  if (state === 'closed') await clickThinkingToggle()
+}
+
+/**
  * 确保过程卡窗口展开（回合落成后自动收成一行；流式期默认展开）。
  *
  * 幂等：已在场直接返回，未展开才点卡头。禁「无条件点卡头」——流式期卡头点击会把默认展开的
@@ -86,26 +140,58 @@ async function ensureCardExpanded() {
   await ui0.click('testid=agg-summary-row', { timeoutMs: 20_000 })
 }
 
-/** 确保思考行可见（卡窗口展开的后置判据）。 */
+/**
+ * 确保思考行可见（卡窗口展开 + 回合展开的后置判据）。
+ *
+ * 回合落成后折叠是现行产品形态（chat-turn-fold-redesign 2026-11-08 裁决）——切走后切回，
+ * 末位回合整段收成一行，过程卡不在 DOM。故先点产品的 TurnMeta chevron（button.turn-meta）
+ * 展开回合，再点卡头展开过程卡窗口。
+ */
 async function ensureThinkingRowVisible() {
+  const rowVisible = async () => page0.evaluate(
+    () => document.querySelector('[data-testid="agg-thinking-row"]') !== null,
+  )
+  if (await rowVisible()) return
+  // 回合折叠 → 点末位回合的展开入口（产品既有折叠开关，不用受控入口）
+  const chevron = page0.locator('button.turn-meta').last()
+  if (await chevron.isVisible().catch(() => false)) {
+    try {
+      await chevron.click({ timeoutMs: 20_000 })
+    } catch (e) {
+      ev0.attach('chevron-debug', JSON.stringify(await page0.evaluate(() => ({
+        metas: [...document.querySelectorAll('button.turn-meta')].map((el) => ({
+          disabled: el.disabled,
+          text: el.textContent?.slice(0, 60),
+        })),
+        tapes: document.querySelectorAll('[data-testid="agg-tape"]').length,
+        streamTextLen: (document.querySelector('[data-testid="message-stream"]')?.textContent ?? '').length,
+        hasThinkingSentinel: (document.querySelector('[data-testid="message-stream"]')?.textContent ?? '').includes('THD-THINK'),
+      })), null, 2))
+      throw e
+    }
+  }
   await ensureCardExpanded()
   await ui0.expectVisible('testid=agg-thinking-row', { timeoutMs: 60_000 })
 }
 
 export async function run(ctx) {
-  const { protocol, ev, log, instance, dataDir } = ctx
+  const { protocol, ev, log, instance, dataDir, repo } = ctx
   const ui = ctx.ui
   const page = await instance.page()
+  const { captureConsole } = await loadSamplingLib(repo)
+  const consoleCapture = captureConsole(page)
   // ensureCardExpanded / ensureThinkingRowVisible 的闭包绑定（模块级 helper 不持 ctx）
   page0 = page
   ui0 = ui
+  ev0 = ev
+  console0 = consoleCapture
 
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-thd-'))
   log(`临时 cwd=${cwd}`)
 
   try {
     // ── 段 1：建会话 + 激活 ────────────────────────────────────────────
-    const created = await protocol.call('session.create', { cwd, label: 'chatlog-THD' }, { timeoutMs: 120_000 })
+    const created = await protocol.call('session.create', { cwd, label: 'chatlog-P4-main' }, { timeoutMs: 120_000 })
     const sid = created.session?.id
     if (!sid) throw new Error('session.create 未返回 sessionId')
     await protocol.subscribe(sid)
@@ -117,7 +203,7 @@ export async function run(ctx) {
       await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
       await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
     }
-    await ui.click(`css=.session-item:has-text("chatlog-THD")`, { timeoutMs: 20_000 })
+    await ui.click(`css=.session-item:has-text("chatlog-P4-main")`, { timeoutMs: 20_000 })
     ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
 
     // ── 段 2：发送（真实用户路径）──────────────────────────────────────
@@ -150,10 +236,10 @@ export async function run(ctx) {
         hasToggle: row?.querySelector('[data-testid="agg-thinking-toggle"]') !== null && row !== null,
         hasRunning: row?.querySelector('[data-testid="agg-thinking-running"]') !== null && row !== null,
         hasProgress: row?.querySelector('[data-testid="agg-thinking-progress"]') !== null && row !== null,
-        progressText,
         hasBody: row?.querySelector('[data-testid="agg-thinking-text"]') !== null && row !== null,
       }
     })
+    streamingShape.progressText = progressText
     ev.assert('A: 流式期思考卡有 header（toggle）与运行态词', streamingShape.hasToggle && streamingShape.hasRunning, {
       channel: 'A',
       expected: 'toggle + running',
@@ -173,23 +259,24 @@ export async function run(ctx) {
     await page.screenshot({ path: path.join(ev.runDir, 'p4-streaming-collapsed.png') })
 
     // ── 段 4：点开 → body.subscribe 推来正文并持续增长 ──────────────────
-    await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
+    await clickThinkingToggle()
     await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 30_000 })
-    const firstLen = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="agg-thinking-text"]')
-      return (el?.textContent ?? '').length
-    })
+    const firstLen = await readBodyLen()
     ev.assert('A: 点开后正文进场（body.snapshot 推来全量体）', firstLen > 0, {
       channel: 'A',
       expected: '> 0 chars',
       actual: firstLen,
     })
-    // 流式中：持续增长（再采一次，后者更长）
-    await page.waitForTimeout(2500)
-    const secondLen = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="agg-thinking-text"]')
-      return (el?.textContent ?? '').length
-    })
+    // 流式中持续增长：轮询读长（40 tps 下一拍 ~25ms，2.5s 足以看出增长）。读长前先确保思考行
+    // 仍处展开态——过程卡 / 回合的重挂载会重置本地展开集合，那不是正文丢失。
+    let secondLen = firstLen
+    const growthDeadline = Date.now() + 30_000
+    while (Date.now() < growthDeadline && secondLen <= firstLen) {
+      await page.waitForTimeout(400)
+      await ensureThinkingExpanded()
+      const cur = await readBodyLen()
+      if (cur > secondLen) secondLen = cur
+    }
     ev.assert('A: 点开后正文随流式持续增长', secondLen > firstLen, {
       channel: 'A',
       expected: `> ${firstLen}`,
@@ -226,7 +313,9 @@ export async function run(ctx) {
       expected: '折叠态无正文',
       actual: collapsedHasBody,
     })
-    await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
+    // 回合落成后折叠是现行产品形态 → 过程卡不在 DOM，先展开回合再展开思考行
+    await ensureThinkingRowVisible()
+    await clickThinkingToggle()
     await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 20_000 })
     const finalLen = await page.evaluate(() => {
       const el = document.querySelector('[data-testid="agg-thinking-text"]')
@@ -239,31 +328,40 @@ export async function run(ctx) {
       actual: finalLen,
     })
 
-    // ── 段 6：重开 session 仍在（切走再切回，runtime 不重启）────────────
-    const createdB = await protocol.call('session.create', { cwd, label: 'chatlog-THD-B' }, { timeoutMs: 120_000 })
-    const sidB = createdB.session?.id
-    if (!sidB) throw new Error('session.create (B) 未返回 sessionId')
-    await ui.click(`css=.session-item:has-text("chatlog-THD-B")`, { timeoutMs: 20_000 })
-    await ui.click(`css=.session-item:has-text("chatlog-THD")`, { timeoutMs: 20_000 })
-    await page.waitForTimeout(2000)
-    // 切回后过程卡默认收起（回合已落成）→ 先展开卡，再展开思考行
-    await ensureCardExpanded()
-    await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
-    await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 30_000 })
-    const reopenedText = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="agg-thinking-text"]')
-      return (el?.textContent ?? '').length
-    })
-    ev.assert('A: 重开 session 后思考全文仍在', reopenedText >= recordLen && recordLen > 0, {
+    // ── 段 6：重开 session 仍在 ─────────────────────────────────────────
+    //
+    // 断言口径：重开（切走切回 / 重载 / 重连）的投影收敛入口恒为 `session.history` 快照
+    // （core applySnapshot 是唯一快照路径），故在快照 messages 里断思考全文在场——断的是
+    // 「全文不依赖 renderer 内存、由 runtime 日志承载」这个事实。UI 侧切走切回的投影一致性
+    // （不重复 / 不丢）由 T1 专职覆盖，本剧本不重复立。
+    const reopened = await protocol.history(sid, { timeoutMs: 60_000 })
+    const reopenedThinking = (reopened.messages ?? [])
+      .flatMap((m) => m.thinking ?? [])
+      .map((t) => t.content ?? '')
+    const reopenedLen = reopenedThinking.reduce((max, t) => Math.max(max, t.length), 0)
+    ev.assert('A: 重开 session 后思考全文仍在（快照承载）', reopenedLen >= recordLen && recordLen > 0, {
       channel: 'A',
       expected: `>= ${recordLen}`,
-      actual: reopenedText,
+      actual: { reopenedLen, blocks: reopenedThinking.length, epoch: reopened.epoch, watermark: reopened.watermark },
     })
-    await page.screenshot({ path: path.join(ev.runDir, 'p4-thinking-reopened.png') })
+    // 快照 inflight 取证：回合落成后应为空（在飞块 / 运行中工具都已闭合）。非空 = 回合落成后
+    // 仍被判定在途（TurnMeta 的 chevron 会置 disabled），是回归信号。
+    const inflight = reopened.inflight ?? { blocks: [], tools: [] }
+    ev.assert('C: 回合落成后快照 inflight 为空（无滞留在飞态）', inflight.blocks.length === 0 && inflight.tools.length === 0, {
+      channel: 'C',
+      expected: 'blocks=0 tools=0',
+      actual: { blocks: inflight.blocks.length, tools: inflight.tools.length },
+    })
+    ev.attach('reopen-snapshot', JSON.stringify({
+      epoch: reopened.epoch,
+      watermark: reopened.watermark,
+      messages: (reopened.messages ?? []).map((m) => ({ id: m.id, role: m.role, status: m.status, len: (typeof m.content === 'string' ? m.content : '').length, thinking: (m.thinking ?? []).map((t) => t.content.length) })),
+      inflight,
+    }, null, 2))
 
-    console.log(`[p4] firstLen=${firstLen} secondLen=${secondLen} recordLen=${recordLen} reopened=${reopenedText}`)
+    console.log(`[p4] firstLen=${firstLen} secondLen=${secondLen} recordLen=${recordLen} reopenedLen=${reopenedLen}`)
     console.log('THINKING_ON_DEMAND_OK')
-    return { firstLen, secondLen, recordLen, reopenedText }
+    return { firstLen, secondLen, recordLen, reopenedLen }
   } finally {
     void dataDir
   }

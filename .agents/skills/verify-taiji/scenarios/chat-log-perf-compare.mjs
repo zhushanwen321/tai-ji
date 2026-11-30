@@ -99,14 +99,17 @@ export const meta = {
 function countDeltaTraffic(events, sid) {
   let frames = 0
   let deltas = 0
+  const byType = {}
   for (const evt of events) {
     if (evt.payload?.sessionId !== sid) continue
     if (!DELTA_FRAME_TYPES.has(evt.type)) continue
     frames += 1
     const list = evt.payload?.deltas
-    deltas += Array.isArray(list) ? list.length : 1
+    const n = Array.isArray(list) ? list.length : 1
+    deltas += n
+    byType[evt.type] = (byType[evt.type] ?? 0) + 1
   }
-  return { frames, deltas }
+  return { frames, deltas, byType }
 }
 
 /**
@@ -225,6 +228,12 @@ export async function run(ctx) {
     const longTaskSample = await endLongTaskWatch(page, longTask)
     const layerSample = await layerWatch.end()
     const traffic = countDeltaTraffic(protocol.events.slice(since), sid)
+    // 观测通路自检：renderer 侧正文长度（防「帧到了但投影没到」把红灯判成机制缺陷）
+    const streamShape = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="message-stream"]')
+      const text = el?.textContent ?? ''
+      return { len: text.length, hasTextSentinel: text.includes('PC-TEXT'), hasThinkSentinel: text.includes('PC-THINK') }
+    })
 
     const longTaskCount = longTaskSample.longTasks.count
     const metrics = {
@@ -250,7 +259,7 @@ export async function run(ctx) {
     ev.assert('C: delta 流量非零（观测通路完整）', traffic.deltas > 0, {
       channel: 'C',
       expected: '> 0 deltas',
-      actual: { frames: traffic.frames, deltas: traffic.deltas },
+      actual: { frames: traffic.frames, deltas: traffic.deltas, byType: traffic.byType, streamShape },
     })
 
     // ── 段 6：DOM 形态 + 截图取证 ──────────────────────────────────────
