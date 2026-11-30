@@ -55,7 +55,9 @@ const numArg = (v) =>
     : typeof v === "string" && /^\d+$/.test(v.trim())
       ? Number(v.trim())
       : v;
-const args = {};
+// args 对象由 pi worker 预注入（与 $ARGS 同源、可写）——本壳不再重复声明（引擎注入段
+// 已含同名 const，重复声明 = SyntaxError；2026-11-30 引擎兼容修复），下方转换块直接在
+// 预注入对象上覆写规范化值。
 {
   const raw = $ARGS || {};
   if (raw.targetLabel !== undefined) args.targetLabel = strArg(raw.targetLabel);
