@@ -22,6 +22,7 @@ import {
   releaseRules,
   toJsonPayload,
 } from '../select-affected-e2e.mjs'
+import { validate, validateBudget } from '../validate-e2e-map.mjs'
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 
@@ -236,6 +237,45 @@ describe('真实 e2e-map.json 烟测（防 map 与脚本结构漂移无信号）
   })
 })
 
+
+describe('validateBudget：e2e rule 的 budget 字段（可选）形态校验', () => {
+  const evidence = () => ({ measuredAt: '2026-11-30', load: 'fixture 负载', source: 'fixture 来源', maxObservedSeconds: 40 })
+  const errorsOf = (budget) => {
+    const errors = []
+    validateBudget({ budget }, 'E2E-FAKE-01', errors)
+    return errors
+  }
+
+  it('未登记 budget 不产生错误；合法形态（wallSeconds + 依据四字段）通过', () => {
+    expect(errorsOf(undefined)).toEqual([])
+    expect(errorsOf({ wallSeconds: 50, evidence: evidence() })).toEqual([])
+  })
+
+  it('budget 非对象 / wallSeconds 非正数 → 报错', () => {
+    expect(errorsOf(50)).toEqual(['E2E-FAKE-01: budget 须为对象 {wallSeconds, evidence}'])
+    expect(errorsOf({ wallSeconds: 0, evidence: evidence() })).toContain('E2E-FAKE-01: budget.wallSeconds 必须是正数（该 rule run 命令的墙钟预算，单位秒）')
+    expect(errorsOf({ evidence: evidence() })).toContain('E2E-FAKE-01: budget.wallSeconds 必须是正数（该 rule run 命令的墙钟预算，单位秒）')
+  })
+
+  it('evidence 缺失或任一依据字段缺失 → 报错；wallSeconds 低于观测包络 → 报错', () => {
+    expect(errorsOf({ wallSeconds: 50 })).toEqual(['E2E-FAKE-01: budget.evidence 缺失（依据：measuredAt / load / source / maxObservedSeconds）'])
+    const bad = { measuredAt: '2026-11', load: ' ', source: '', maxObservedSeconds: 0 }
+    const errors = errorsOf({ wallSeconds: 50, evidence: bad })
+    expect(errors).toEqual([
+      'E2E-FAKE-01: budget.evidence.measuredAt 必须是 YYYY-MM-DD（测量日期）',
+      'E2E-FAKE-01: budget.evidence.load 缺失（测量窗口的背景负载条件）',
+      'E2E-FAKE-01: budget.evidence.source 缺失（原始数据位置）',
+      'E2E-FAKE-01: budget.evidence.maxObservedSeconds 必须是正数（观测包络最大值）',
+    ])
+    expect(errorsOf({ wallSeconds: 39, evidence: evidence() })).toEqual(['E2E-FAKE-01: budget.wallSeconds 低于观测包络 maxObservedSeconds（预算须覆盖观测值）'])
+  })
+
+  it('真实 e2e-map.json 整体结构校验通过（含 _meta.fields.budget 语义登记）', () => {
+    const realMap = JSON.parse(readFileSync(join(SCRIPT_DIR, '../../docs/testing/e2e-map.json'), 'utf-8'))
+    expect(validate(realMap)).toEqual([])
+    expect(realMap._meta.fields.budget).toContain('wallSeconds')
+  })
+})
 
 describe('toJsonPayload：--json 消费者契约', () => {
   it('字段子集稳定（id/layer/trigger/serial/run/summary）且保序', () => {

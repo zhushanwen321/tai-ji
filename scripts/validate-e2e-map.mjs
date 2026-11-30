@@ -19,6 +19,9 @@
  *   - ci（可选）：对象，runnable 显式 boolean；runnable=false 必须带非空
  *     skipReason（CI 执行消费者据此跳过，跳过不得静默），runnable=true 不得带
  *     skipReason（自相矛盾）
+ *   - budget（可选）：对象 {wallSeconds, evidence}——该 rule `run` 命令的墙钟预算（秒）与
+ *     依据（measuredAt / load / source / maxObservedSeconds，与 scripts/test-budgets.json 的
+ *     依据同形）；wallSeconds 须为正数且不低于观测包络。只做登记与形态校验，消费方接线另行登记
  *
  * 退出码：0 成功 / 2 校验失败（含 JSON 解析失败）
  *
@@ -122,6 +125,37 @@ export function validateAuthority(rule, at, errors) {
   }
 }
 
+export function validateBudget(rule, at, errors) {
+  const budget = rule.budget
+  if (budget === undefined) return
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) {
+    errors.push(`${at}: budget 须为对象 {wallSeconds, evidence}`);
+    return;
+  }
+  const wallOk = typeof budget.wallSeconds === 'number' && Number.isFinite(budget.wallSeconds) && budget.wallSeconds > 0;
+  if (!wallOk) errors.push(`${at}: budget.wallSeconds 必须是正数（该 rule run 命令的墙钟预算，单位秒）`);
+  const evidence = budget.evidence;
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+    errors.push(`${at}: budget.evidence 缺失（依据：measuredAt / load / source / maxObservedSeconds）`);
+    return;
+  }
+  if (typeof evidence.measuredAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(evidence.measuredAt)) {
+    errors.push(`${at}: budget.evidence.measuredAt 必须是 YYYY-MM-DD（测量日期）`);
+  }
+  if (typeof evidence.load !== 'string' || evidence.load.trim() === '') {
+    errors.push(`${at}: budget.evidence.load 缺失（测量窗口的背景负载条件）`);
+  }
+  if (typeof evidence.source !== 'string' || evidence.source.trim() === '') {
+    errors.push(`${at}: budget.evidence.source 缺失（原始数据位置）`);
+  }
+  const observedOk = typeof evidence.maxObservedSeconds === 'number' && evidence.maxObservedSeconds > 0;
+  if (!observedOk) {
+    errors.push(`${at}: budget.evidence.maxObservedSeconds 必须是正数（观测包络最大值）`);
+  } else if (wallOk && budget.wallSeconds < evidence.maxObservedSeconds) {
+    errors.push(`${at}: budget.wallSeconds 低于观测包络 maxObservedSeconds（预算须覆盖观测值）`);
+  }
+}
+
 export function validateCi(rule, at, errors) {
   if (rule.ci === undefined) return;
   const ci = rule.ci;
@@ -161,6 +195,7 @@ export function validate(data) {
     validateAssets(rule, at, errors);
     validateAuthority(rule, at, errors);
     validateCi(rule, at, errors);
+    validateBudget(rule, at, errors);
     if (rule.note !== undefined && typeof rule.note !== "string") errors.push(`${at}: note 须为字符串`);
   }
   return errors;
