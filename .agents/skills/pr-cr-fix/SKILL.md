@@ -162,6 +162,45 @@ python3 .agents/skills/pr-cr-fix/scripts/coverage-gate.py --base "$PR_BASE" --ex
 
 **Gate-1.6 判定**：fail → 派测试专项 subagent 补测试 → 重跑（上限 3 轮）。补测试优先级看 coverage.json 的 uncovered_files 清单（按可执行新增行缺口排序）。
 
+**并行度与耗时记录**：gate 逐包跑 `vitest run --coverage`，默认 `--maxWorkers=3`（全局规则「case 并发度 ≤3」；`TAIJI_VITEST_MAX_WORKERS` 可覆写）。每次运行把墙钟写进 coverage.json 的 `timing` 节（`total_wall_seconds` + 逐包 `wall_seconds` / `retried`），供下方「耗时预算门禁」对账；预算以 3 worker 为前提，改并行度须重标。
+
+**reportsDirectory 竞态自愈**：vitest coverage 的临时目录是 `<包>/coverage/.tmp`；另一个 vitest coverage 实例在同一包目录启动时会清掉整个 coverage 目录，本实例随后写 `.tmp` 报 `Something removed the coverage directory … multiple Vitests with the same "coverage.reportsDirectory"`。gate 命中该特征的失败包会自动清理 `.tmp` 残留并以 `--no-file-parallelism` 串行重跑该包一次（stdout 打 `TIMING <包>: coverage reportsDirectory 竞态自愈…` 行）；重跑仍失败按 FAIL 报出——核对同一 worktree 是否有并行的 coverage 运行（quality-gates 与 pr-lifecycle gate-suite 不要同时跑）。其余失败不重试。
+
+### 耗时预算门禁（测试耗时）[MANDATORY]
+
+**登记处 = `scripts/test-budgets.json`**（独立登记 SSOT；文件存在 = 门禁启用）。每条预算带依据（测量日期 / 测量窗口的背景负载条件 / 原始数据位置 / 观测包络），数字按机器类别标定（现行 = 10 核 mac 本机实测，其他机器类别须另标定）。预算数字只由用户裁决修改——任何 gate 失败都不构成改数字的理由。
+
+**判定口径**（唯一检查器 = `scripts/check-slow-tests.mjs --budgets`；跑完后读 junit 与墙钟记录做事后对账，不做中途终止）：
+
+| 判定 | 判定量 | 证据来源 |
+|------|--------|---------|
+| 包总耗时 | 该包 junit 全部 `<testsuite time>` 之和（套件时间总和，不是墙钟）。两档口径分别取预算：非插桩 = `vitest run`；插桩 = `vitest run --coverage`（gate 默认 3 worker） | 本次运行产出的 junit |
+| gate 自身墙钟 | 固定值预算；或「固定开销 + 所跑各包 coverage 墙钟预算之和」（所跑包未全部登记时不判定并披露） | coverage.json / metrics.json 的 `timing` 节 |
+
+**接线**：
+- 路径 1 / 2（pr-lifecycle workflow）的 gate-suite step：coverage-gate 测试全绿后，复用同一次运行的 junit 与 `timing` 对账（插桩口径），不重跑测试；测试本身红的那轮不对账（测试红的 junit 不代表真实耗时）。
+- dev-merge 边界：`scripts/quality-gates.mjs` 的 `test-budget` 门（见 dev-merge SKILL 第 1.6 步）。
+- 路径 3（手工编排）：主 agent 在 Gate-1.6 通过后自己跑下方手工对账命令。
+
+**FAIL 语义**：超预算 = 失败，不是警告。workflow 内与 coverage / metrics 失败同走 gate-suite 修复子循环（3 轮上限不变），修复任务书带超预算包的 junit 最慢套件与用例清单。
+
+**修复约束 [MANDATORY]**：只做正面修法——mock 重组件子树使 import 变轻 / 拆套件 / 消除 setup 泄漏 / 去掉每用例重复装载；先单独复跑可疑文件，区分负载型超时与真实回归。**禁止**抬高任何超时或预算数字（`scripts/test-budgets.json`、vitest `testTimeout` / `hookTimeout`、`beforeAll` / `it` 的显式预算），禁止删有效测试或放宽断言换速度，用例必须真实执行。
+
+**跳过与工具错误**：分支上没有 `scripts/test-budgets.json` → 跳过对账，终态 `skippedSteps` 披露 `gate-suite/test-budget`（quality-gates 侧为 `test-budget: SKIP` + detail WARN），不阻塞；未登记的包 / gate 不判定、逐项披露。登记文件结构非法 = 工具错误（exit 2），不自动重试，按报错修正登记文件。
+
+**手工对账**：
+
+```bash
+# 非插桩口径：读当前已落盘的全部 junit（跑完 pnpm test:all 之后用）
+node scripts/check-slow-tests.mjs --budgets --tier plain
+# 插桩口径：coverage-gate 跑完后，按其实跑包对账；墙钟取 coverage.json 的 timing.total_wall_seconds
+node scripts/check-slow-tests.mjs --budgets --tier coverage \
+  --junit packages/renderer/test-results/vitest-junit.xml \
+  --gate coverage-gate --wall-seconds <timing.total_wall_seconds> --ran-package packages/renderer
+```
+
+退出码：`0` = 预算内或无可判定项（输出逐行披露未登记 / 陈旧 / 缺失）；`1` = 超预算；`2` = 用法错误或登记文件结构非法。
+
 ### 怎么看覆盖率（人工排查）
 
 - 单包全量 + HTML 报告：`cd <pkg> && npx vitest run --coverage`（renderer 已配 thresholds，跌破 exit 非 0；产物 `<pkg>/coverage/index.html` 浏览器逐行看）
@@ -259,7 +298,7 @@ cr-fix 内联循环的熔断语义与路径 2 完全一致：某 agent `mustFix 
 
 **适用条件**：当前主 agent 是 zcode（有 `CreateWorkflow` 工具）。无需任何插件依赖。
 
-pr-lifecycle（`.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`）把本 skill 的阶段 1（preflight / static gate 含条件 skill-yaml 校验 / pr-meta = changeset 复核 + PR 元数据起草 / pr-submit）→ 阶段 2 前置（constraints）→ 阶段 1.5/1.6（gate-suite：coverage + metrics 聚合门禁 + PR 规模披露）→ 阶段 2（cr-fix：内联循环本体，与全局 saved `review-fix-loop` 同源双份，改任一侧须同步；默认不派，显式 `reviewers` 时执行）→ code-simplify（simplify step，固化契约见 `agents/simplify-apply.md`）→ 阶段 3a（final-gates 三道联动 + 收尾防线 + e2e 影响面披露）全部编排进单一 workflow 脚本（9 step）。**agent 上下文重合度合并约定**：两个会话各自必须加载的工作上下文重合高且无独立性要求的合并为一个 agent 一次处理——changeset 与 pr-meta 输入全同（commits + diff stat + changeset 清单）合为一个会话；coverage 与 metrics 失败常同文件同源，gate-suite 每轮聚合两道明细派单个修复会话（同文件多类问题一次修完）。独立视角要求的会话不合并（显式 reviewers 模式下各维度 reviewer 各自 fresh eyes 读同一份 diff 是 review 的对价）。主 agent 一次发起，只做「等终态 → 披露 → 请求 push 授权」。
+pr-lifecycle（`.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`）把本 skill 的阶段 1（preflight / static gate 含条件 skill-yaml 校验 / pr-meta = changeset 复核 + PR 元数据起草 / pr-submit）→ 阶段 2 前置（constraints）→ 阶段 1.5/1.6（gate-suite：coverage + metrics 聚合门禁 + 耗时预算对账 + PR 规模披露）→ 阶段 2（cr-fix：内联循环本体，与全局 saved `review-fix-loop` 同源双份，改任一侧须同步；默认不派，显式 `reviewers` 时执行）→ code-simplify（simplify step，固化契约见 `agents/simplify-apply.md`）→ 阶段 3a（final-gates 三道联动 + 收尾防线 + e2e 影响面披露）全部编排进单一 workflow 脚本（9 step）。**agent 上下文重合度合并约定**：两个会话各自必须加载的工作上下文重合高且无独立性要求的合并为一个 agent 一次处理——changeset 与 pr-meta 输入全同（commits + diff stat + changeset 清单）合为一个会话；coverage 与 metrics 失败常同文件同源，gate-suite 每轮聚合两道明细派单个修复会话（同文件多类问题一次修完）。独立视角要求的会话不合并（显式 reviewers 模式下各维度 reviewer 各自 fresh eyes 读同一份 diff 是 review 的对价）。主 agent 一次发起，只做「等终态 → 披露 → 请求 push 授权」。
 
 **发起（CreateWorkflow）**：
 
@@ -450,6 +489,7 @@ push 了发布 tag（`v*`/`npm-*`）时必须等 CI 构建完成并验证产物�
 | 反模式 | 后果 |
 |--------|------|
 | 主 agent 自己跑 review 代码 | 越权，review 应委托 |
+| 耗时预算超预算时抬预算 / 抬超时换绿灯（改 `scripts/test-budgets.json` 数字、vitest `testTimeout` / `hookTimeout`、`beforeAll` / `it` 显式预算） | 掩盖真实变慢；预算只由用户裁决修改，正面修法见「耗时预算门禁」节 |
 | pi 环境下阶段 2 手写 review subagent 并行/分批（绕过 workflow） | 复现 review-fix-loop 已有能力，漂移风险 |
 | zcode 环境手工编排 review subagent 分批（应走 pr-lifecycle 单 workflow） | 复现 workflow 已有能力，聚合/轮次/熔断/断点恢复全靠手写，漂移风险 |
 | zcode 环境走完整 PR 生命周期却绕过 pr-lifecycle 直接裸调 saved review-fix-loop | 丢失 PR 阶段门禁 / 断点恢复 / code-simplify 编排；仅 review+fix 循环（不进门禁、不开 PR）单跑 saved 版为合法场景 |
@@ -472,6 +512,7 @@ push 了发布 tag（`v*`/`npm-*`）时必须等 CI 构建完成并验证产物�
 | Gate-1a static gate FAIL | 按失败步骤（typecheck 三处 / lint）派对应工种 worker 修复后重跑 |
 | Gate-1.5 fail 超 3 轮 | 上报用户决策（不自动继续，不进阶段 2） |
 | Gate-1.6 增量覆盖率 <80% | 派测试专项 subagent 按 coverage.json uncovered_files 补测试 → 重跑（上限 3 轮；超限上报用户） |
+| Gate-1.6 耗时预算超预算（test-budget FAIL） | 先核对背景负载（`uptime`）；负载正常则做正面修复（mock 重组件 / 拆套件 / 消除 setup 泄漏）后重跑（workflow 内走 gate-suite 修复子循环，上限同 3 轮）。禁止抬高 `scripts/test-budgets.json` 的预算或任何超时数字，改预算须用户裁决 |
 | Gate-2（只跑循环）`terminated=needs-redesign` | 结构性问题，上报用户决策（不自动重试） |
 | Gate-2（只跑循环）`terminated=needs-human` | fixer 误报申述转人工：按 `result.disputed` 反证逐项裁决——真问题修复后进阶段 3，误报 ack 后进阶段 3；裁决结论逐项披露（disputed 条目格式非法仍会 fix-failure，见 fix-failure 行） |
 | Gate-2（只跑循环）`terminated=stuck` | 看 aggregated.md 判断是 reviewer 误报还是真问题；误报可人工 ack 后进阶段 3，真问题上报用户（两版 pr-lifecycle 全链的 stuck 一律 failed，处置见下行 pr-lifecycle 行——不适用本行 ack 语义） |

@@ -2189,6 +2189,8 @@ const runGateCapped = (label: string, argv: string[]) => {
 const GATE_SUITE_ROUNDS = 3;
 await step("gate-suite", async () => {
   const extra = await sharedSrcArgs();
+  // 末轮的耗时预算对账结果（轮次耗尽抛错时的披露；budget 本身是轮内块作用域）
+  let lastBudget: TestBudgetReport = { verdict: "skip", detail: "", topSlow: "" };
   for (let round = 1; round <= GATE_SUITE_ROUNDS; round++) {
     // 两道都跑完才进修复判定（聚合面完整：coverage 失败不阻塞 metrics 的诊断信息；
     // coverage exit 2 工具错误时跳过 metrics，直接走工具错误分支）
@@ -2203,6 +2205,7 @@ await step("gate-suite", async () => {
     // 测试红的 junit 不代表真实耗时）。读的是本次 coverage-gate 刚写出的 junit 与 timing，
     // 不重跑测试。
     const budget: TestBudgetReport = cov.exitCode === 0 ? await judgeTestBudget(await readCoverageJson()) : { verdict: "skip", detail: "", topSlow: "" };
+    lastBudget = budget;
     if (cov.exitCode === 0 && met !== null && met.exitCode === 0 && budget.verdict !== "fail") {
       const covJson = await readCoverageJson();
       const pct = coveragePctOf(covJson);
@@ -2243,7 +2246,7 @@ await step("gate-suite", async () => {
     const dirt = await dirtyWorktree();
     if (dirt !== "") log(`[gate-suite] 修复 agent 返回后存在未提交改动（轻量模式不停机，随终态清扫提交）：\n${dirt}`);
   }
-  throw new Error(`gate-suite（coverage + metrics 聚合${budget.verdict === "fail" ? " + 耗时预算门禁，末轮对账：" + budget.detail : ""}）经 ${GATE_SUITE_ROUNDS} 轮修复仍未通过。处置：人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`);
+  throw new Error(`gate-suite（coverage + metrics 聚合${lastBudget.verdict === "fail" ? " + 耗时预算门禁，末轮对账：" + lastBudget.detail : ""}）经 ${GATE_SUITE_ROUNDS} 轮修复仍未通过。处置：人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`);
 });
 
 phase("条件评审修复循环");

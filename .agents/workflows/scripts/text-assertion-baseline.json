@@ -258,17 +258,17 @@
    "path-set"
   ],
   [
-   2257,
+   2260,
    "const relReviewers = (await runSh(\"sh\", [\"-c\", shq(nodeAbs) + \" -e \" + shq(\"const fs=require('fs'),d='.agents/skills/dev-merge/agents';try{process.stdout.write(",
    "protocol-parse"
   ],
   [
-   2261,
+   2264,
    "picked = relReviewers.filter((f) => reviewers.some((kw) => f.includes(kw)));",
    "enum-check"
   ],
   [
-   2312,
+   2315,
    "const reportRef = last.aggregatedFile && last.aggregatedFile.startsWith(last.runDir)",
    "path-set"
   ]
