@@ -131,13 +131,26 @@ export async function run(ctx) {
     await ui.expectVisible('testid=agg-tape', { timeoutMs: 60_000 })
     await ensureThinkingRowVisible()
 
+    // 进度 chip 随第一批 thinking delta 到达（40 tps ≈ 25ms 一拍）——轮询而非一次性快照，
+    // 防「行刚可见、首批增量未到」的竞态把红灯判成缺陷。
+    const progressDeadline = Date.now() + 30_000
+    let progressText = ''
+    for (;;) {
+      progressText = await page.evaluate(
+        () => document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
+      )
+      if (progressText !== '') break
+      if (Date.now() >= progressDeadline) break
+      await page.waitForTimeout(200)
+    }
+
     const streamingShape = await page.evaluate(() => {
       const row = document.querySelector('[data-testid="agg-thinking-row"]')
       return {
         hasToggle: row?.querySelector('[data-testid="agg-thinking-toggle"]') !== null && row !== null,
         hasRunning: row?.querySelector('[data-testid="agg-thinking-running"]') !== null && row !== null,
         hasProgress: row?.querySelector('[data-testid="agg-thinking-progress"]') !== null && row !== null,
-        progressText: row?.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
+        progressText,
         hasBody: row?.querySelector('[data-testid="agg-thinking-text"]') !== null && row !== null,
       }
     })
