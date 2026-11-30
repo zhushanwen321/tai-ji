@@ -1,0 +1,233 @@
+/**
+ * chat-log-thinking-on-demand —— 真机 P4（docs/chat-log/acceptance.md P4 行）。
+ *
+ * 场景：低速长思考流式中，思考卡只有 header + 进度 chip（DOM 无思考正文）；点开后
+ * `body.subscribe` 推来正文并持续增长；`block_end{thinking}` 后折叠卡含全文，重开
+ * session 仍在。
+ *
+ * 断言口径（design.md 契约要点 5 / streaming-perf-design §3.1 / api.md body.subscribe 行）：
+ * - 流式期未点开：`agg-thinking-toggle`（header）与 `agg-thinking-progress`（进度 chip）在场，
+ *   `agg-thinking-text`（正文）**不在 DOM**——正文进 DOM 就会进 markdown 管线，那是流式期
+ *   思考链最大的隐性成本；
+ * - 点开（真实用户路径：点卡头活动 chip 或思考行 toggle）→ `body.subscribe` reply 推来
+ *   from:0 全量体，正文进场且随流式持续增长（两次采样后者更长）；
+ * - `block_end{thinking}` 后：折叠卡含全文（展开态断言全文，收起态只断 header——折叠是
+ *   现行产品形态）；
+ * - 重开 session（切走再切回，runtime 不重启）后思考全文仍在（权威体随记录回放）。
+ *
+ * 退出标记（acceptance 预期列）：THINKING_ON_DEMAND_OK。
+ *
+ * 装配与形态依据：
+ * - faux 通道（SKILL.md §1.1）+ `TAIJI_FAUX_TPS` 低速流控（把长思考的流式窗口稳定拉开）；
+ * - 过程卡 / 思考行的展开走真实用户路径（点击 testid），不经内部 setter；
+ * - 协议侧经 `session.logDump` 断言 `block_end{thinking}` 记录带权威全量体。
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const THINKING_SENTINEL = 'THD-THINK'
+const TEXT_SENTINEL = 'THD-TEXT'
+const PROMPT_SENTINEL = 'THD-PROMPT-1'
+
+/** 长思考正文（faux 默认 chunk = 12~20 字符，故 delta 数 ≈ 字符数/16；低速流控拉开窗口）。 */
+function thinkingText() {
+  let out = ''
+  let i = 0
+  while (out.length < 1200) {
+    i += 1
+    out += `${THINKING_SENTINEL}-${i} 逐步核对采样管道的六个环节，确认连接、定位、注入、等待、采样、落盘各自的事实源。`
+  }
+  return out
+}
+
+export const meta = {
+  id: 'chat-log-thinking-on-demand',
+  priority: 'P0',
+  title: 'P4：思考链按需——流式期 DOM 无正文、点开才拉全文、闭合后含全文且重开仍在',
+  covers: ['chat.send', 'chat.stream', 'render.thinking'],
+  requires: ['faux'],
+  estimateSec: 360,
+  env: { TAIJI_FAUX_TPS: '40' },
+  faux: {
+    responses: [
+      {
+        thinking: thinkingText(),
+        text: `${TEXT_SENTINEL} 结论：按需拉取已生效，流式期思考正文不进 DOM，点开后才推送全文。`,
+        stopReason: 'stop',
+      },
+    ],
+  },
+  provable: [
+    '流式期未点开：思考卡 DOM 只有 header + 进度 chip（无 agg-thinking-text 正文节点）',
+    '点开后 body.subscribe reply 推来 from:0 全量体，正文进场且随流式持续增长',
+    'block_end{thinking} 记录带权威全量体（session.logDump）',
+    '重开 session 后思考全文仍在（记录回放）',
+  ],
+  notProvable: [
+    'runtime 出站过滤的逐连接形态（多窗口各开各的思考卡）：本剧本只驱动单一窗口，过滤侧由单测 delta-batch-coalescer.test.ts 覆盖',
+  ],
+}
+
+export async function run(ctx) {
+  const { protocol, ev, log, instance, dataDir } = ctx
+  const ui = ctx.ui
+  const page = await instance.page()
+
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-thd-'))
+  log(`临时 cwd=${cwd}`)
+
+  try {
+    // ── 段 1：建会话 + 激活 ────────────────────────────────────────────
+    const created = await protocol.call('session.create', { cwd, label: 'chatlog-THD' }, { timeoutMs: 120_000 })
+    const sid = created.session?.id
+    if (!sid) throw new Error('session.create 未返回 sessionId')
+    await protocol.subscribe(sid)
+    ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sid, cwd } })
+
+    try {
+      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
+    } catch {
+      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
+      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
+    }
+    await ui.click(`css=.session-item:has-text("chatlog-THD")`, { timeoutMs: 20_000 })
+    ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
+
+    // ── 段 2：发送（真实用户路径）──────────────────────────────────────
+    const since = protocol.events.length
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type(`THD-PROMPT 开始思考链按需验收 ${PROMPT_SENTINEL}`, { delay: 8 })
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
+    ev.step({ step: 'chat.send', channel: 'A', exitCode: 0, stats: { via: 'composer-send-btn' } })
+
+    // ── 段 3：流式期·未点开 —— header + 进度 chip，DOM 无正文 ───────────
+    await ui.expectVisible('testid=agg-tape', { timeoutMs: 60_000 })
+    // 过程卡默认收起（折叠是现行产品形态）→ 先展开窗口才看得到思考行
+    await ui.click('testid=agg-summary-row', { timeoutMs: 20_000 })
+    await ui.expectVisible('testid=agg-thinking-row', { timeoutMs: 60_000 })
+
+    const streamingShape = await page.evaluate(() => {
+      const row = document.querySelector('[data-testid="agg-thinking-row"]')
+      return {
+        hasToggle: row?.querySelector('[data-testid="agg-thinking-toggle"]') !== null && row !== null,
+        hasRunning: row?.querySelector('[data-testid="agg-thinking-running"]') !== null && row !== null,
+        hasProgress: row?.querySelector('[data-testid="agg-thinking-progress"]') !== null && row !== null,
+        progressText: row?.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
+        hasBody: row?.querySelector('[data-testid="agg-thinking-text"]') !== null && row !== null,
+      }
+    })
+    ev.assert('A: 流式期思考卡有 header（toggle）与运行态词', streamingShape.hasToggle && streamingShape.hasRunning, {
+      channel: 'A',
+      expected: 'toggle + running',
+      actual: streamingShape,
+    })
+    ev.assert('A: 流式期思考卡有进度 chip', streamingShape.hasProgress, {
+      channel: 'A',
+      expected: 'agg-thinking-progress 在场',
+      actual: streamingShape,
+    })
+    ev.assert('A: 流式期未点开 → DOM 无思考正文（agg-thinking-text 不在场）', streamingShape.hasBody === false, {
+      channel: 'A',
+      expected: '无正文节点',
+      actual: streamingShape,
+    })
+    ev.attach('streaming-shape', JSON.stringify(streamingShape, null, 2))
+    await page.screenshot({ path: path.join(ev.runDir, 'p4-streaming-collapsed.png') })
+
+    // ── 段 4：点开 → body.subscribe 推来正文并持续增长 ──────────────────
+    await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
+    await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 30_000 })
+    const firstLen = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="agg-thinking-text"]')
+      return (el?.textContent ?? '').length
+    })
+    ev.assert('A: 点开后正文进场（body.snapshot 推来全量体）', firstLen > 0, {
+      channel: 'A',
+      expected: '> 0 chars',
+      actual: firstLen,
+    })
+    // 流式中：持续增长（再采一次，后者更长）
+    await page.waitForTimeout(2500)
+    const secondLen = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="agg-thinking-text"]')
+      return (el?.textContent ?? '').length
+    })
+    ev.assert('A: 点开后正文随流式持续增长', secondLen > firstLen, {
+      channel: 'A',
+      expected: `> ${firstLen}`,
+      actual: secondLen,
+    })
+    ev.attach('body-growth', JSON.stringify({ firstLen, secondLen }))
+    await page.screenshot({ path: path.join(ev.runDir, 'p4-thinking-expanded.png') })
+
+    // ── 段 5：等回合结束 → block_end 权威全量体 + 折叠卡含全文 ──────────
+    const end = await protocol.waitTurnEnd(sid, { since, timeoutMs: 240_000 })
+    ev.assert('A: 回合正常落成（message.complete 非 error）', end.ok === true, {
+      channel: 'A',
+      expected: 'message.complete',
+      actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
+    })
+    await page.waitForTimeout(1500)
+
+    const dump = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
+    const records = Array.isArray(dump.records) ? dump.records : []
+    const blockEnds = records.filter((r) => r.kind === 'block_end' && r.payload?.type === 'thinking')
+    const thinkingTextOnRecord = blockEnds.map((r) => String(r.payload?.text ?? ''))
+    ev.assert('C: block_end{thinking} 记录在场且带权威全量体', blockEnds.length >= 1 && thinkingTextOnRecord[0]?.includes(THINKING_SENTINEL), {
+      channel: 'C',
+      expected: `>= 1 条含 ${THINKING_SENTINEL}`,
+      actual: { count: blockEnds.length, len: thinkingTextOnRecord[0]?.length ?? 0 },
+    })
+
+    // 折叠态：正文不在 DOM（收起 = 现行产品形态）；展开后含全文
+    const collapsedHasBody = await page.evaluate(
+      () => document.querySelector('[data-testid="agg-thinking-text"]') !== null,
+    )
+    ev.assert('A: 回合落成后思考行回到折叠态（无正文节点）', collapsedHasBody === false, {
+      channel: 'A',
+      expected: '折叠态无正文',
+      actual: collapsedHasBody,
+    })
+    await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
+    await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 20_000 })
+    const finalLen = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="agg-thinking-text"]')
+      return (el?.textContent ?? '').length
+    })
+    const recordLen = thinkingTextOnRecord[0]?.length ?? 0
+    ev.assert('A: 折叠卡含全文（展开后正文 = block_end 权威体）', finalLen >= recordLen && recordLen > 0, {
+      channel: 'A',
+      expected: `>= ${recordLen}`,
+      actual: finalLen,
+    })
+
+    // ── 段 6：重开 session 仍在（切走再切回，runtime 不重启）────────────
+    const createdB = await protocol.call('session.create', { cwd, label: 'chatlog-THD-B' }, { timeoutMs: 120_000 })
+    const sidB = createdB.session?.id
+    if (!sidB) throw new Error('session.create (B) 未返回 sessionId')
+    await ui.click(`css=.session-item:has-text("chatlog-THD-B")`, { timeoutMs: 20_000 })
+    await ui.click(`css=.session-item:has-text("chatlog-THD")`, { timeoutMs: 20_000 })
+    await page.waitForTimeout(2000)
+    // 切回后过程卡默认收起 → 展开卡 + 展开思考行
+    await ui.click('testid=agg-summary-row', { timeoutMs: 20_000 })
+    await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
+    await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 30_000 })
+    const reopenedText = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="agg-thinking-text"]')
+      return (el?.textContent ?? '').length
+    })
+    ev.assert('A: 重开 session 后思考全文仍在', reopenedText >= recordLen && recordLen > 0, {
+      channel: 'A',
+      expected: `>= ${recordLen}`,
+      actual: reopenedText,
+    })
+    await page.screenshot({ path: path.join(ev.runDir, 'p4-thinking-reopened.png') })
+
+    console.log(`[p4] firstLen=${firstLen} secondLen=${secondLen} recordLen=${recordLen} reopened=${reopenedText}`)
+    console.log('THINKING_ON_DEMAND_OK')
+    return { firstLen, secondLen, recordLen, reopenedText }
+  } finally {
+    void dataDir
+  }
+}
