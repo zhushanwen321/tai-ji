@@ -26,6 +26,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+let page0 = null
+let ui0 = null
+
 const THINKING_SENTINEL = 'THD-THINK'
 const TEXT_SENTINEL = 'THD-TEXT'
 const PROMPT_SENTINEL = 'THD-PROMPT-1'
@@ -69,10 +72,33 @@ export const meta = {
   ],
 }
 
+/**
+ * 确保过程卡窗口展开（回合落成后自动收成一行；流式期默认展开）。
+ *
+ * 幂等：已在场直接返回，未展开才点卡头。禁「无条件点卡头」——流式期卡头点击会把默认展开的
+ * 窗口收起，思考行随之离场（首跑实测 60s 等不到 agg-thinking-row 的根因）。
+ */
+async function ensureCardExpanded() {
+  const visible = await page0.evaluate(
+    () => document.querySelector('[data-testid="agg-thinking-row"]') !== null,
+  )
+  if (visible) return
+  await ui0.click('testid=agg-summary-row', { timeoutMs: 20_000 })
+}
+
+/** 确保思考行可见（卡窗口展开的后置判据）。 */
+async function ensureThinkingRowVisible() {
+  await ensureCardExpanded()
+  await ui0.expectVisible('testid=agg-thinking-row', { timeoutMs: 60_000 })
+}
+
 export async function run(ctx) {
   const { protocol, ev, log, instance, dataDir } = ctx
   const ui = ctx.ui
   const page = await instance.page()
+  // ensureCardExpanded / ensureThinkingRowVisible 的闭包绑定（模块级 helper 不持 ctx）
+  page0 = page
+  ui0 = ui
 
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-thd-'))
   log(`临时 cwd=${cwd}`)
@@ -103,9 +129,7 @@ export async function run(ctx) {
 
     // ── 段 3：流式期·未点开 —— header + 进度 chip，DOM 无正文 ───────────
     await ui.expectVisible('testid=agg-tape', { timeoutMs: 60_000 })
-    // 过程卡默认收起（折叠是现行产品形态）→ 先展开窗口才看得到思考行
-    await ui.click('testid=agg-summary-row', { timeoutMs: 20_000 })
-    await ui.expectVisible('testid=agg-thinking-row', { timeoutMs: 60_000 })
+    await ensureThinkingRowVisible()
 
     const streamingShape = await page.evaluate(() => {
       const row = document.querySelector('[data-testid="agg-thinking-row"]')
@@ -209,8 +233,8 @@ export async function run(ctx) {
     await ui.click(`css=.session-item:has-text("chatlog-THD-B")`, { timeoutMs: 20_000 })
     await ui.click(`css=.session-item:has-text("chatlog-THD")`, { timeoutMs: 20_000 })
     await page.waitForTimeout(2000)
-    // 切回后过程卡默认收起 → 展开卡 + 展开思考行
-    await ui.click('testid=agg-summary-row', { timeoutMs: 20_000 })
+    // 切回后过程卡默认收起（回合已落成）→ 先展开卡，再展开思考行
+    await ensureCardExpanded()
     await ui.click('testid=agg-thinking-toggle', { timeoutMs: 20_000 })
     await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 30_000 })
     const reopenedText = await page.evaluate(() => {
