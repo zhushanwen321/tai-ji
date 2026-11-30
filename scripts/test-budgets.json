@@ -25,9 +25,8 @@
       ]
     },
     "notRegisteredYet": [
-      "gates.pr-pre-merge / gates.quality-gates / gates.metrics-gate：无实测墙钟，未登记",
-      "packages.<其余包>.testSeconds.coverage 与 coverageWallSeconds：coverage 档只实测了 renderer",
-      "taste-lint / resources/plugins/scheduler-manager / .（scripts-guards 快速守卫族）：无受控实测，未登记"
+      "gates.pr-pre-merge / gates.quality-gates / gates.metrics-gate：墙钟随改动范围变化，未建模未登记（单次观测：metrics-gate 11.0s、quality-gates --only test 8 到 10s，均为 scripts-only 小 diff）",
+      "packages.<其余包>.testSeconds.coverage 与 coverageWallSeconds：coverage 档只实测了 renderer"
     ]
   },
   "packages": {
@@ -504,6 +503,66 @@
         }
       },
       "coverageWallSeconds": 94.4
+    },
+    "taste-lint": {
+      "testSeconds": {
+        "plain": 1.1
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）5 到 12；vitest 默认并行度（仓库根兜底 config / 包级 config）",
+          "source": ".tmp/test-duration-gate-20261130/evidence/qg-only-test-{committed,r1,r2,r3}.json 的 test-budget.budget.plain 读数（node scripts/quality-gates.mjs --only test，10 核 mac）",
+          "maxObservedSeconds": 0.87,
+          "observed": {
+            "committed": 0.7,
+            "r1": 0.87,
+            "r2": 0.76,
+            "r3": 0.79
+          },
+          "note": "junit 落点见 scripts/test-suites.mjs 的 junit 字段；\".\" = 仓库根兜底 config 的落点，由 scripts-guards 族写入"
+        }
+      }
+    },
+    "resources/plugins/scheduler-manager": {
+      "testSeconds": {
+        "plain": 0.5
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）5 到 12；vitest 默认并行度（仓库根兜底 config / 包级 config）",
+          "source": ".tmp/test-duration-gate-20261130/evidence/qg-only-test-{committed,r1,r2,r3}.json 的 test-budget.budget.plain 读数（node scripts/quality-gates.mjs --only test，10 核 mac）",
+          "maxObservedSeconds": 0.17,
+          "observed": {
+            "committed": 0.15,
+            "r1": 0.13,
+            "r2": 0.17,
+            "r3": 0.16
+          },
+          "note": "junit 落点见 scripts/test-suites.mjs 的 junit 字段；\".\" = 仓库根兜底 config 的落点，由 scripts-guards 族写入"
+        }
+      }
+    },
+    ".": {
+      "testSeconds": {
+        "plain": 26.1
+      },
+      "evidence": {
+        "plain": {
+          "measuredAt": "2026-11-30",
+          "load": "背景负载（运行起始 1 分钟均值）5 到 12；vitest 默认并行度（仓库根兜底 config / 包级 config）",
+          "source": ".tmp/test-duration-gate-20261130/evidence/qg-only-test-{committed,r1,r2,r3}.json 的 test-budget.budget.plain 读数（node scripts/quality-gates.mjs --only test，10 核 mac）",
+          "maxObservedSeconds": 20.84,
+          "observed": {
+            "committed": 18.29,
+            "r1": 18.56,
+            "r2": 20.84,
+            "r3": 16.17
+          },
+          "note": "junit 落点见 scripts/test-suites.mjs 的 junit 字段；\".\" = 仓库根兜底 config 的落点，由 scripts-guards 族写入"
+        }
+      }
     }
   },
   "gates": {
