@@ -185,7 +185,8 @@ const toSeconds = (raw) => {
   const n = Number(raw)
   return Number.isFinite(n) ? n : 0
 }
-const fmtSeconds = (n) => String(Number(n.toFixed(1)))
+// 秒数展示：≥1s 保留 1 位小数；<1s 保留 3 位（小包的套件时间总和在毫秒级，1 位小数会显示成 0）
+const fmtSeconds = (n) => String(Number(n < 1 ? n.toFixed(3) : n.toFixed(1)))
 
 /** junit 落点 → 登记键：含 `test-results/` 的目录（仓库相对路径）；仓库根兜底 config 记 "."。 */
 export function junitOwnerKey(root, junitPath) {
@@ -199,6 +200,11 @@ function xmlAttrs(tag) {
   return out
 }
 
+/** junit 属性值里的 XML 预定义实体还原（套件名 / 用例名含 `>` 等字符时以实体形态落盘）。 */
+function xmlUnescape(value) {
+  return value.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+}
+
 /** junit → 套件清单与用例清单（各带秒数）。包总耗时判定量 = 套件 seconds 之和。 */
 export function readJunitTimes(path) {
   const xml = readFileSync(path, 'utf8')
@@ -207,9 +213,9 @@ export function readJunitTimes(path) {
   for (const m of xml.matchAll(/<testsuite\s[^>]*>|<testcase\s[^>]*>/g)) {
     const attrs = xmlAttrs(m[0])
     if (m[0].startsWith('<testsuite')) {
-      suites.push({ name: attrs.name ?? '', seconds: toSeconds(attrs.time), tests: Number(attrs.tests ?? 0) })
+      suites.push({ name: xmlUnescape(attrs.name ?? ''), seconds: toSeconds(attrs.time), tests: Number(attrs.tests ?? 0) })
     } else {
-      cases.push({ classname: attrs.classname ?? '', name: attrs.name ?? '', seconds: toSeconds(attrs.time) })
+      cases.push({ classname: xmlUnescape(attrs.classname ?? ''), name: xmlUnescape(attrs.name ?? ''), seconds: toSeconds(attrs.time) })
     }
   }
   return { suites, cases }
@@ -238,75 +244,83 @@ function validateEvidence(evidence, at, budget, errors) {
   }
 }
 
+function checkUnknownKeys(record, allowed, at, errors) {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) errors.push(`${at}: 未知键 ${key}`)
+  }
+}
+
+function validateBudgetsMeta(meta, errors) {
+  if (!isPlainObject(meta)) {
+    errors.push('_meta 缺失（schemaVersion 与字段语义说明必须登记）')
+    return
+  }
+  if (meta.schemaVersion !== 1) errors.push(`_meta.schemaVersion 不受支持：${JSON.stringify(meta.schemaVersion)}（本检查器只认 1）`)
+  if (!isPlainObject(meta.semantics) || Object.keys(meta.semantics).length === 0) errors.push('_meta.semantics 为空（每个登记字段的语义必须写明）')
+}
+
+/** testSeconds 形态校验（键 = 口径，值 = 正数秒），返回合法口径清单。 */
+function validateTierBudgets(testSeconds, at, errors) {
+  if (testSeconds === undefined) return []
+  if (!isPlainObject(testSeconds)) {
+    errors.push(`${at}.testSeconds 须为对象（键 = plain | coverage）`)
+    return []
+  }
+  const tiers = []
+  for (const [tier, value] of Object.entries(testSeconds)) {
+    if (!BUDGET_TIERS.includes(tier)) errors.push(`${at}.testSeconds: 未知口径 "${tier}"（合法值 ${BUDGET_TIERS.join(' | ')}）`)
+    else if (!isPositiveNumber(value)) errors.push(`${at}.testSeconds.${tier} 须为正数`)
+    else tiers.push(tier)
+  }
+  return tiers
+}
+
+function validatePackageBudget(key, entry, errors) {
+  const at = `packages[${JSON.stringify(key)}]`
+  if (key === '' || key.startsWith('/') || key.endsWith('/')) errors.push(`${at}: 登记键须为仓库相对目录路径（仓库根记 "."）`)
+  if (!isPlainObject(entry)) {
+    errors.push(`${at}: 须为对象`)
+    return
+  }
+  checkUnknownKeys(entry, ['testSeconds', 'coverageWallSeconds', 'evidence', 'note'], at, errors)
+  const hasWall = entry.coverageWallSeconds !== undefined
+  if (hasWall && !isPositiveNumber(entry.coverageWallSeconds)) errors.push(`${at}.coverageWallSeconds 须为正数`)
+  const tiers = validateTierBudgets(entry.testSeconds, at, errors)
+  if (tiers.length === 0 && !hasWall) errors.push(`${at}: 未登记任何预算（testSeconds 或 coverageWallSeconds 至少一项）`)
+  const evidence = isPlainObject(entry.evidence) ? entry.evidence : {}
+  for (const tier of tiers) validateEvidence(evidence[tier], `${at}.evidence.${tier}`, entry.testSeconds[tier], errors)
+  if (hasWall) validateEvidence(evidence.coverageWall, `${at}.evidence.coverageWall`, entry.coverageWallSeconds, errors)
+}
+
+function validateGateBudget(id, entry, errors) {
+  const at = `gates[${JSON.stringify(id)}]`
+  if (!isPlainObject(entry)) {
+    errors.push(`${at}: 须为对象`)
+    return
+  }
+  checkUnknownKeys(entry, ['wallSeconds', 'overheadWallSeconds', 'evidence', 'note'], at, errors)
+  const fixed = entry.wallSeconds !== undefined
+  const formula = entry.overheadWallSeconds !== undefined
+  if (fixed === formula) errors.push(`${at}: wallSeconds 与 overheadWallSeconds 必须且只能登记一个`)
+  const budget = fixed ? entry.wallSeconds : entry.overheadWallSeconds
+  if (!isPositiveNumber(budget)) errors.push(`${at}: 预算须为正数`)
+  else validateEvidence(entry.evidence, `${at}.evidence`, budget, errors)
+}
+
 /** 登记文件结构校验，返回错误清单（空数组 = 通过）。字段语义以文件内 `_meta.semantics` 为准。 */
 export function validateTestBudgets(data) {
   const errors = []
   if (!isPlainObject(data)) return ['登记文件须为 JSON 对象']
-  const meta = data._meta
-  if (!isPlainObject(meta)) {
-    errors.push('_meta 缺失（schemaVersion 与字段语义说明必须登记）')
-  } else {
-    if (meta.schemaVersion !== 1) errors.push(`_meta.schemaVersion 不受支持：${JSON.stringify(meta.schemaVersion)}（本检查器只认 1）`)
-    if (!isPlainObject(meta.semantics) || Object.keys(meta.semantics).length === 0) errors.push('_meta.semantics 为空（每个登记字段的语义必须写明）')
-  }
   for (const key of Object.keys(data)) {
     if (!['_meta', 'packages', 'gates'].includes(key)) errors.push(`未知顶层键：${key}`)
   }
+  validateBudgetsMeta(data._meta, errors)
   const packages = data.packages ?? {}
-  if (!isPlainObject(packages)) {
-    errors.push('packages 须为对象')
-  } else {
-    for (const [key, entry] of Object.entries(packages)) {
-      const at = `packages[${JSON.stringify(key)}]`
-      if (key === '' || key.startsWith('/') || key.endsWith('/')) errors.push(`${at}: 登记键须为仓库相对目录路径（仓库根记 "."）`)
-      if (!isPlainObject(entry)) {
-        errors.push(`${at}: 须为对象`)
-        continue
-      }
-      for (const k of Object.keys(entry)) {
-        if (!['testSeconds', 'coverageWallSeconds', 'evidence', 'note'].includes(k)) errors.push(`${at}: 未知键 ${k}`)
-      }
-      const hasWall = entry.coverageWallSeconds !== undefined
-      if (hasWall && !isPositiveNumber(entry.coverageWallSeconds)) errors.push(`${at}.coverageWallSeconds 须为正数`)
-      const tiers = []
-      if (entry.testSeconds !== undefined) {
-        if (!isPlainObject(entry.testSeconds)) {
-          errors.push(`${at}.testSeconds 须为对象（键 = plain | coverage）`)
-        } else {
-          for (const [tier, value] of Object.entries(entry.testSeconds)) {
-            if (!BUDGET_TIERS.includes(tier)) errors.push(`${at}.testSeconds: 未知口径 "${tier}"（合法值 ${BUDGET_TIERS.join(' | ')}）`)
-            else if (!isPositiveNumber(value)) errors.push(`${at}.testSeconds.${tier} 须为正数`)
-            else tiers.push(tier)
-          }
-        }
-      }
-      if (tiers.length === 0 && !hasWall) errors.push(`${at}: 未登记任何预算（testSeconds 或 coverageWallSeconds 至少一项）`)
-      const evidence = isPlainObject(entry.evidence) ? entry.evidence : {}
-      for (const tier of tiers) validateEvidence(evidence[tier], `${at}.evidence.${tier}`, entry.testSeconds[tier], errors)
-      if (hasWall) validateEvidence(evidence.coverageWall, `${at}.evidence.coverageWall`, entry.coverageWallSeconds, errors)
-    }
-  }
+  if (!isPlainObject(packages)) errors.push('packages 须为对象')
+  else for (const [key, entry] of Object.entries(packages)) validatePackageBudget(key, entry, errors)
   const gates = data.gates ?? {}
-  if (!isPlainObject(gates)) {
-    errors.push('gates 须为对象')
-  } else {
-    for (const [id, entry] of Object.entries(gates)) {
-      const at = `gates[${JSON.stringify(id)}]`
-      if (!isPlainObject(entry)) {
-        errors.push(`${at}: 须为对象`)
-        continue
-      }
-      for (const k of Object.keys(entry)) {
-        if (!['wallSeconds', 'overheadWallSeconds', 'evidence', 'note'].includes(k)) errors.push(`${at}: 未知键 ${k}`)
-      }
-      const fixed = entry.wallSeconds !== undefined
-      const formula = entry.overheadWallSeconds !== undefined
-      if (fixed === formula) errors.push(`${at}: wallSeconds 与 overheadWallSeconds 必须且只能登记一个`)
-      const budget = fixed ? entry.wallSeconds : entry.overheadWallSeconds
-      if (!isPositiveNumber(budget)) errors.push(`${at}: 预算须为正数`)
-      else validateEvidence(entry.evidence, `${at}.evidence`, budget, errors)
-    }
-  }
+  if (!isPlainObject(gates)) errors.push('gates 须为对象')
+  else for (const [id, entry] of Object.entries(gates)) validateGateBudget(id, entry, errors)
   return errors
 }
 
@@ -377,37 +391,46 @@ function renderBudgetLines(packages, gates) {
  * 返回 { verdict: pass|fail|skip, packages, gates, lines }：有任一超预算 = fail；一项都没判上
  * （全部未登记 / 陈旧 / 缺失）= skip。
  */
-export function judgeTestBudgets({ budgets, root = ROOT, tier = 'plain', junitFiles = [], gates = [], freshSinceMs = null, mtimeMs = defaultMtimeMs }) {
-  if (!BUDGET_TIERS.includes(tier)) throw new Error(`未知口径 "${tier}"（合法值：${BUDGET_TIERS.join(' | ')}）`)
-  const packages = []
-  for (const file of junitFiles) {
-    const key = junitOwnerKey(root, file)
-    if (!existsSync(file)) {
-      packages.push({ key, tier, status: 'missing' })
-      continue
-    }
-    const mtime = mtimeMs(file)
-    if (freshSinceMs !== null && mtime < freshSinceMs) {
-      packages.push({ key, tier, status: 'stale', mtimeMs: mtime })
-      continue
-    }
-    const { suites, cases } = readJunitTimes(file)
-    const seconds = suites.reduce((acc, s) => acc + s.seconds, 0)
-    const budget = budgets.packages?.[key]?.testSeconds?.[tier]
-    if (!isPositiveNumber(budget)) {
-      packages.push({ key, tier, status: 'unregistered', seconds, suites: suites.length })
-      continue
-    }
-    const status = seconds <= budget ? 'pass' : 'fail'
-    packages.push({ key, tier, status, seconds, budget, suites: suites.length, ...(status === 'fail' ? { top: topSlow(suites, cases) } : {}) })
+/** 单个 junit 落点的对账条目：{ key, tier, status: pass|fail|unregistered|stale|missing, … }。 */
+function judgePackageJunit(budgets, root, tier, file, freshSinceMs, mtimeMs) {
+  const key = junitOwnerKey(root, file)
+  if (!existsSync(file)) return { key, tier, status: 'missing' }
+  const mtime = mtimeMs(file)
+  if (freshSinceMs !== null && mtime < freshSinceMs) return { key, tier, status: 'stale', mtimeMs: mtime }
+  const { suites, cases } = readJunitTimes(file)
+  const seconds = suites.reduce((acc, s) => acc + s.seconds, 0)
+  const budget = budgets.packages?.[key]?.testSeconds?.[tier]
+  if (!isPositiveNumber(budget)) return { key, tier, status: 'unregistered', seconds, suites: suites.length }
+  const status = seconds <= budget ? 'pass' : 'fail'
+  return {
+    key, tier, status, seconds, budget, suites: suites.length,
+    ...(status === 'fail' ? { top: topSlow(suites, cases) } : {}),
   }
-  const gateResults = gates.map((g) => {
+}
+
+/** gate 墙钟对账条目：{ gate, status: pass|fail|unregistered|skip, wallSeconds, budget?, shape?, reason? }。 */
+function judgeGateWalls(budgets, gates) {
+  return gates.map((g) => {
     const wallSeconds = isPositiveNumber(g.wallSeconds) ? g.wallSeconds : null
     const resolved = resolveGateBudget(budgets, g.gate, g.ranPackages ?? [])
     if (resolved.status !== 'ok') return { gate: g.gate, status: resolved.status, wallSeconds, ...(resolved.reason ? { reason: resolved.reason } : {}) }
     if (wallSeconds === null) return { gate: g.gate, status: 'skip', wallSeconds, reason: '未提供墙钟（gate 产物缺 timing 节），不判定' }
     return { gate: g.gate, status: wallSeconds <= resolved.budget ? 'pass' : 'fail', wallSeconds, budget: resolved.budget, shape: resolved.shape }
   })
+}
+
+/**
+ * 对账主函数（纯判定，不读登记文件）。
+ * - junitFiles：本次运行产出的 junit（junitFiles 省略 = 不判包）；freshSinceMs 给定时只采信
+ *   mtime ≥ 它的 junit（防把上一次运行的陈旧 junit 当本次结果）
+ * - gates：[{ gate, wallSeconds, ranPackages }]——墙钟由调用方从 gate 产物 timing 节读出
+ * 返回 { verdict: pass|fail|skip, packages, gates, lines }：有任一超预算 = fail；一项都没判上
+ * （全部未登记 / 陈旧 / 缺失）= skip。
+ */
+export function judgeTestBudgets({ budgets, root = ROOT, tier = 'plain', junitFiles = [], gates = [], freshSinceMs = null, mtimeMs = defaultMtimeMs }) {
+  if (!BUDGET_TIERS.includes(tier)) throw new Error(`未知口径 "${tier}"（合法值：${BUDGET_TIERS.join(' | ')}）`)
+  const packages = junitFiles.map((file) => judgePackageJunit(budgets, root, tier, file, freshSinceMs, mtimeMs))
+  const gateResults = judgeGateWalls(budgets, gates)
   const judged = [...packages, ...gateResults].filter((x) => x.status === 'pass' || x.status === 'fail')
   const verdict = judged.some((x) => x.status === 'fail') ? 'fail' : judged.length === 0 ? 'skip' : 'pass'
   return { verdict, tier, packages, gates: gateResults, lines: renderBudgetLines(packages, gateResults) }
@@ -434,43 +457,49 @@ export function runTestBudgetCheck({ root = ROOT, budgetsPath = join(root, TEST_
   return judgeTestBudgets({ budgets: loaded.data, root, ...rest })
 }
 
+/** --wall-seconds / --ran-package 的写入目标：最近一个 --gate。 */
+function currentBudgetGate(out) {
+  const gate = out.gates[out.gates.length - 1]
+  if (!gate) throw new Error('该参数须紧跟在 --gate <id> 之后')
+  return gate
+}
+
+/** 预算模式参数规格：value = 取值方式（required 必跟 / optional 可省 / none 无值），apply 写入解析结果。 */
+const BUDGET_FLAG_SPECS = {
+  '--budgets': {
+    value: 'optional',
+    apply: (out, value) => {
+      if (value !== null) out.budgetsPath = resolve(value)
+    },
+  },
+  '--root': { value: 'required', apply: (out, value) => { out.root = resolve(value) } },
+  '--tier': { value: 'required', apply: (out, value) => { out.tier = value } },
+  '--junit': { value: 'required', apply: (out, value) => { out.junit.push(resolve(value)) } },
+  '--gate': { value: 'required', apply: (out, value) => { out.gates.push({ gate: value, wallSeconds: null, ranPackages: [] }) } },
+  '--wall-seconds': { value: 'required', apply: (out, value) => { currentBudgetGate(out).wallSeconds = Number(value) } },
+  '--ran-package': { value: 'required', apply: (out, value) => { currentBudgetGate(out).ranPackages.push(value) } },
+  '--json': { value: 'none', apply: (out) => { out.json = true } },
+}
+
 function parseBudgetArgs(argv) {
   const out = { root: ROOT, budgetsPath: join(ROOT, TEST_BUDGETS_REL), tier: 'plain', junit: [], gates: [], json: false }
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
-    const value = () => {
-      if (i + 1 >= argv.length) throw new Error(`${a} 缺少参数值`)
-      return argv[++i]
-    }
-    if (a === '--budgets') {
-      // 值可省略（省略 = 仓库内默认登记位置）；跟值时消费掉，不留给下一轮当未知参数
-      const v = argv[i + 1]
-      if (v !== undefined && !v.startsWith('--')) out.budgetsPath = resolve(argv[++i])
-    } else if (a === '--root') {
-      // 登记键按该根解析（缺省 = 本脚本所在仓库根；测试夹具用）
-      out.root = resolve(value())
-    } else if (a === '--tier') {
-      out.tier = value()
-    } else if (a === '--junit') {
-      out.junit.push(resolve(value()))
-    } else if (a === '--gate') {
-      out.gates.push({ gate: value(), wallSeconds: null, ranPackages: [] })
-    } else if (a === '--wall-seconds') {
-      const gate = out.gates[out.gates.length - 1]
-      if (!gate) throw new Error('--wall-seconds 须紧跟在 --gate <id> 之后')
-      gate.wallSeconds = Number(value())
-    } else if (a === '--ran-package') {
-      const gate = out.gates[out.gates.length - 1]
-      if (!gate) throw new Error('--ran-package 须紧跟在 --gate <id> 之后')
-      gate.ranPackages.push(value())
-    } else if (a === '--json') {
-      out.json = true
+    const spec = BUDGET_FLAG_SPECS[argv[i]]
+    if (!spec) throw new Error(`未知参数：${argv[i]}`)
+    const next = argv[i + 1]
+    if (spec.value === 'none') {
+      spec.apply(out)
+    } else if (spec.value === 'optional') {
+      // 值可省略（省略 = 默认登记位置）；跟值时消费掉，不留给下一轮当未知参数
+      const hasValue = next !== undefined && !next.startsWith('--')
+      spec.apply(out, hasValue ? argv[++i] : null)
     } else {
-      throw new Error(`未知参数：${a}`)
+      if (next === undefined) throw new Error(`${argv[i]} 缺少参数值`)
+      spec.apply(out, argv[++i])
     }
   }
   for (const g of out.gates) {
-    if (!Number.isFinite(g.wallSeconds) && g.wallSeconds !== null) throw new Error(`gate ${g.gate} 的 --wall-seconds 非数字`)
+    if (g.wallSeconds !== null && !Number.isFinite(g.wallSeconds)) throw new Error(`gate ${g.gate} 的 --wall-seconds 非数字`)
   }
   return out
 }

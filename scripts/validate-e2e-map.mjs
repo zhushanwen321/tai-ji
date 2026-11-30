@@ -125,16 +125,11 @@ export function validateAuthority(rule, at, errors) {
   }
 }
 
-export function validateBudget(rule, at, errors) {
-  const budget = rule.budget
-  if (budget === undefined) return
-  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) {
-    errors.push(`${at}: budget 须为对象 {wallSeconds, evidence}`);
-    return;
-  }
-  const wallOk = typeof budget.wallSeconds === 'number' && Number.isFinite(budget.wallSeconds) && budget.wallSeconds > 0;
-  if (!wallOk) errors.push(`${at}: budget.wallSeconds 必须是正数（该 rule run 命令的墙钟预算，单位秒）`);
-  const evidence = budget.evidence;
+/** budget.evidence 的文本依据字段 → 缺失时的说明。 */
+const BUDGET_EVIDENCE_TEXT_FIELDS = { load: '测量窗口的背景负载条件', source: '原始数据位置' }
+
+/** budget.evidence 形态校验；wall = 已通过形态检查的 wallSeconds（null = 未通过，跳过交叉检查）。 */
+function validateBudgetEvidence(evidence, at, errors, wall) {
   if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
     errors.push(`${at}: budget.evidence 缺失（依据：measuredAt / load / source / maxObservedSeconds）`);
     return;
@@ -142,18 +137,29 @@ export function validateBudget(rule, at, errors) {
   if (typeof evidence.measuredAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(evidence.measuredAt)) {
     errors.push(`${at}: budget.evidence.measuredAt 必须是 YYYY-MM-DD（测量日期）`);
   }
-  if (typeof evidence.load !== 'string' || evidence.load.trim() === '') {
-    errors.push(`${at}: budget.evidence.load 缺失（测量窗口的背景负载条件）`);
-  }
-  if (typeof evidence.source !== 'string' || evidence.source.trim() === '') {
-    errors.push(`${at}: budget.evidence.source 缺失（原始数据位置）`);
+  for (const [field, missing] of Object.entries(BUDGET_EVIDENCE_TEXT_FIELDS)) {
+    if (typeof evidence[field] !== 'string' || evidence[field].trim() === '') {
+      errors.push(`${at}: budget.evidence.${field} 缺失（${missing}）`);
+    }
   }
   const observedOk = typeof evidence.maxObservedSeconds === 'number' && evidence.maxObservedSeconds > 0;
   if (!observedOk) {
     errors.push(`${at}: budget.evidence.maxObservedSeconds 必须是正数（观测包络最大值）`);
-  } else if (wallOk && budget.wallSeconds < evidence.maxObservedSeconds) {
+  } else if (wall !== null && wall < evidence.maxObservedSeconds) {
     errors.push(`${at}: budget.wallSeconds 低于观测包络 maxObservedSeconds（预算须覆盖观测值）`);
   }
+}
+
+export function validateBudget(rule, at, errors) {
+  const budget = rule.budget;
+  if (budget === undefined) return;
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) {
+    errors.push(`${at}: budget 须为对象 {wallSeconds, evidence}`);
+    return;
+  }
+  const wallOk = typeof budget.wallSeconds === 'number' && Number.isFinite(budget.wallSeconds) && budget.wallSeconds > 0;
+  if (!wallOk) errors.push(`${at}: budget.wallSeconds 必须是正数（该 rule run 命令的墙钟预算，单位秒）`);
+  validateBudgetEvidence(budget.evidence, at, errors, wallOk ? budget.wallSeconds : null);
 }
 
 export function validateCi(rule, at, errors) {
