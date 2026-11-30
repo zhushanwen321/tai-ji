@@ -7,9 +7,11 @@
  *
  * 三项判读口径（design.md 未决点 U6；「JSON 解析行数」指标已随 L13a 虚构处置删除）：
  *   ① renderer 每秒长任务数      —— after ≤ before（U6 的 50% 改进目标；before=0 时
- *      faux 环境无 >50ms 任务，记 0/0 并由 CPU 侧差分承载实质信号，一并判不回归）
+ *      faux 环境无 >50ms 任务，记 0/0 并由 CPU 侧差分（ScriptDuration/TaskDuration）承载
+ *      实质信号，一并判不回归）
  *   ② 每百条 delta 的分区 ref 赋值次数 —— after ≤ before × 0.1（U6 原阈值）
- *   ③ GPU 合成层数（峰值）      —— after ≤ before
+ *   ③ GPU 合成层数（峰值）      —— after ≤ before（U6 原口径；同域另记合成提交次数
+ *      layerCommits 作支撑证据，不作门——合批减少重铺使提交次数下降是预期方向）
  *
  * 指标②的实机口径：分区 ref 赋值次数在真机不可直接插桩（禁改生产代码），取其在 wire 上
  * 的驱动因子——「入站 delta 帧数」。轻量探针 P2（batch-offset.mts）已在进程内用 Proxy
@@ -38,18 +40,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-
-/**
- * 采样管道库的动态装载（repo 相对路径）。
- *
- * 为什么不是顶层静态 import：`.agents` 是 workspace 级 symlink，Node 按**真实路径**解析相对
- * import——静态写 `../../../../scripts/render-sampling/lib.mjs` 会解析到 workspace 根而找不到
- * 本 worktree 的仓内资产。ctx.repo 是 runner 解析出的权威仓根，故在 run() 内按它动态装载。
- */
-async function loadSamplingLib(repo) {
-  const href = pathToFileURL(path.join(repo, 'scripts', 'render-sampling', 'lib.mjs')).href
-  return import(href)
-}
 
 /** 采样剧本的正文字符量（faux 默认 chunk = 12~20 字符，故 delta 数 ≈ 字符数/16）。 */
 const THINKING_CHARS = 1600
@@ -97,7 +87,7 @@ export const meta = {
   provable: [
     'renderer 每秒长任务数（PerformanceObserver longtask + CDP Performance 差分）',
     '每百条 delta 的分区 ref 赋值次数（入站 delta 帧数 / delta 数 ×100；P2 探针证明一批=一次赋值）',
-    'GPU 合成层数峰值（CDP LayerTree.layerTreeDidChange）',
+    'GPU 合成层数峰值（CDP LayerTree.layerTreeDidChange 的 layers 清单）',
   ],
   notProvable: [
     'renderer 内部 ref 赋值次数直接插桩（禁改生产代码）——经 P2 进程内 Proxy 探针证明帧→赋值的 1:1 映射后按 wire 驱动因子测量',
@@ -119,6 +109,49 @@ function countDeltaTraffic(events, sid) {
   return { frames, deltas }
 }
 
+/**
+ * 采样管道库的动态装载（repo 相对路径）。
+ *
+ * 为什么不是顶层静态 import：`.agents` 是 workspace 级 symlink，Node 按**真实路径**解析相对
+ * import——静态写 `../../../../scripts/render-sampling/lib.mjs` 会解析到 workspace 根而找不到
+ * 本 worktree 的仓内资产。ctx.repo 是 runner 解析出的权威仓根，故在 run() 内按它动态装载。
+ */
+async function loadSamplingLib(repo) {
+  const href = pathToFileURL(path.join(repo, 'scripts', 'render-sampling', 'lib.mjs')).href
+  return import(href)
+}
+
+/**
+ * 基线聚合：同一路径重复采集时并入 `samples`（封顶 3 次），并把「越小越好」的噪声指标取
+ * 各次最大值作基线。
+ *
+ * 为什么需要聚合：合成层数 / 合成提交次数受合成器启发式影响有固有抖动（实测 layerPeak 三次
+ * 采样 = 25/25/26、layerCommits = 53/57/65）。取单次作基线会让 `after ≤ before` 变成掷硬币；
+ * 取最差次作基线是「抗噪」而不是「放宽判据」——判据仍是 after ≤ before，只是 before 表征为
+ * 观测区间的最差值。三次封顶：再多不能进一步收窄抖动，只拉长采集时间。
+ */
+function aggregateBaseline(target, sample) {
+  let previous = null
+  try {
+    previous = JSON.parse(fs.readFileSync(target, 'utf8'))
+  } catch {
+    previous = null
+  }
+  if (previous === null || previous.schema !== sample.schema) return sample
+  const samples = [...(Array.isArray(previous.samples) ? previous.samples : []), sample.metrics].slice(-3)
+  const maxOf = (key) => samples.reduce((m, s) => Math.max(m, s[key] ?? 0), 0)
+  return {
+    ...sample,
+    metrics: {
+      ...sample.metrics,
+      layerCommits: maxOf('layerCommits'),
+      layerPeak: maxOf('layerPeak'),
+      layerLast: maxOf('layerLast'),
+    },
+    samples,
+  }
+}
+
 export async function run(ctx) {
   const { protocol, ev, log, instance, dataDir, repo } = ctx
   const ui = ctx.ui
@@ -129,8 +162,10 @@ export async function run(ctx) {
     beginLongTaskWatch,
     captureConsole,
     endLongTaskWatch,
+    forceCompositingCommit,
     sampleDomShape,
     saveArtifacts,
+    waitForRenderSettled,
   } = await loadSamplingLib(repo)
 
   const baselinePath = process.env.TAIJI_VERIFY_PERF_BASELINE
@@ -178,11 +213,15 @@ export async function run(ctx) {
       expected: 'message.complete',
       actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
     })
-    // 渲染收敛（尾块增量 markdown 的 rAF 节流尾巴）
-    await page.waitForTimeout(1500)
+    // 渲染收敛（尾块增量 markdown 的 rAF 节流尾巴）。用管道的判稳信号而非固定 sleep：
+    // 布局静默 + 图片加载完成才是「层结构已定型」的时刻，层数采样点必须落在它之后
+    // （否则合成器还在铺图层，层数带抖动）。
+    await waitForRenderSettled(page, { timeout: 20000, settleMs: 600 })
     const streamSeconds = Number(((Date.now() - startedAt) / 1000).toFixed(3))
 
     // ── 段 5：收通道 + 统计 ────────────────────────────────────────────
+    // LayerTree 末端确定性提交（静态窗口两侧恒 0 会让指标退化为恒真）
+    await forceCompositingCommit(page)
     const longTaskSample = await endLongTaskWatch(page, longTask)
     const layerSample = await layerWatch.end()
     const traffic = countDeltaTraffic(protocol.events.slice(since), sid)
@@ -197,9 +236,15 @@ export async function run(ctx) {
       refAssignmentFrames: traffic.frames,
       deltaCount: traffic.deltas,
       refAssignmentsPer100Deltas: traffic.deltas === 0 ? 0 : Number(((traffic.frames / traffic.deltas) * 100).toFixed(4)),
+      // 指标③（U6 原口径 = GPU 合成层数）：末端强制提交拿到的全量层清单峰值。
+      // layerCommits（合成提交次数）是同域的支撑证据，一并记录不作门（合批减少重铺，
+      // 提交次数下降是预期方向而非硬约束）。
+      layerCommits: layerSample.commits,
       layerPeak: layerSample.peak,
       layerLast: layerSample.last,
-      layerFrames: layerSample.frames,
+      scriptDurationMs: longTaskSample.metricsDelta.ScriptDuration ?? 0,
+      taskDurationMs: longTaskSample.metricsDelta.TaskDuration ?? 0,
+      layoutCount: longTaskSample.metricsDelta.LayoutCount ?? 0,
     }
 
     ev.assert('C: delta 流量非零（观测通路完整）', traffic.deltas > 0, {
@@ -237,7 +282,7 @@ export async function run(ctx) {
     if (collectMode) {
       const target = process.env.TAIJI_VERIFY_PERF_OUT ?? path.join(os.tmpdir(), 'perf-before.json')
       fs.mkdirSync(path.dirname(path.resolve(target)), { recursive: true })
-      fs.writeFileSync(target, `${JSON.stringify(sample, null, 2)}\n`)
+      fs.writeFileSync(target, `${JSON.stringify(aggregateBaseline(target, sample), null, 2)}\n`)
       ev.attach('perf-sample', JSON.stringify(sample, null, 2))
       console.log(`PERF_BASELINE_COLLECTED ${target}`)
       console.log(`PERF_SAMPLE ${JSON.stringify(metrics)}`)
