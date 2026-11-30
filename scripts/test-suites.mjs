@@ -79,6 +79,8 @@ const SCRIPTS_GUARD_FILES = [
  *   id        族标识；cmd  执行命令（= ci.yml 对应步骤 run 文本的精确一致基准）
  *   files     族内测试文件（对账断言②的引用来源）
  *   needs     前置命令（quality-gates 在 dev 边界执行前先跑；CI 侧由既有步骤承载）
+ *   junit     该族 junit 落点（仓库相对；quality-gates 的耗时预算对账以此取该族的套件时间总和）。
+ *             不登记 = 无独立落点（builtin-ext-bundle 与 scripts-guards 同写仓库根兜底 config 的落点且被后者覆盖）
  *   devGate   true = quality-gates 在 dev 合入边界执行该族
  *   ci        CI 挂载锚点 { step: ci.yml 步骤名 }（对账器按步骤名找 run 值比对）
  */
@@ -88,6 +90,7 @@ export const SUITES = [
     cmd: 'pnpm run test:taste-lint',
     files: [],
     needs: [],
+    junit: 'taste-lint/test-results/vitest-junit.xml',
     devGate: true,
     ci: { step: 'Test - taste-lint rules' },
   },
@@ -96,6 +99,7 @@ export const SUITES = [
     cmd: 'pnpm test:resources-plugins',
     files: [],
     needs: [],
+    junit: 'resources/plugins/scheduler-manager/test-results/vitest-junit.xml',
     devGate: true,
     ci: { step: 'Test - builtin plugins (resources)' },
   },
@@ -112,6 +116,7 @@ export const SUITES = [
     cmd: `pnpm exec vitest run ${SCRIPTS_GUARD_FILES.join(' ')}`,
     files: SCRIPTS_GUARD_FILES,
     needs: [],
+    junit: 'test-results/vitest-junit.xml',
     devGate: true,
     ci: { step: 'Test - scripts guards' },
   },

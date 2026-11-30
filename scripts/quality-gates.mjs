@@ -32,11 +32,16 @@
  *   --side pr-cr-fix  → base = main（--base 可覆盖）——累积
  *
  * 用法：node scripts/quality-gates.mjs [--side dev-merge|pr-cr-fix] [--base <ref>] [--json]
- * 退出码：0 = 全绿；1 = 有 FAIL（typecheck / coverage / 盲区判定 / metrics fail 档）；
- *         2 = 用法/环境错误（py 实体缺失、base 无法解析、py 工具错误）
+ * 退出码：0 = 全绿（SKIP 门不计 FAIL）；1 = 有 FAIL（typecheck / coverage / 盲区判定 / metrics fail 档 /
+ *         耗时预算超限）；2 = 用法/环境错误（py 实体缺失、base 无法解析、py 工具错误、
+ *         耗时预算登记文件结构非法）
+ * 门状态：PASS | FAIL | SKIP（仅 test-budget：耗时预算未登记或本次无可对账证据）
  *
  * 门清单：1 typecheck×4 / 2 coverage-gate / 3 机器盲区 / 4 metrics-gate /
- * 5 test-suite（快速守卫测试族，scripts/test-suites.mjs 单一登记，恒跑不分 side）
+ * 5 test-suite（快速守卫测试族，scripts/test-suites.mjs 单一登记，恒跑不分 side） /
+ * 6 test-budget（耗时预算对账，恒跑：登记 = scripts/test-budgets.json，唯一检查器 =
+ * scripts/check-slow-tests.mjs；读本次运行产出的 junit 与 gate 产物 timing 节做事后对账。
+ * 登记文件不存在 = SKIP 并披露 WARN，不阻塞；超预算 = FAIL）
  *
  * --only <组,组>：只跑指定门组（typecheck / coverage / metrics / test；缺省全跑）。
  * 排除 coverage+metrics 时不做 py 实体检查、不解析 base（merge 阶段 1 的 pre-merge-check
@@ -51,6 +56,7 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { skillDataDir } from './skill-data-dir.mjs'
 import { SUITES } from './test-suites.mjs'
+import { runTestBudgetCheck, TEST_BUDGETS_REL } from './check-slow-tests.mjs'
 
 const PY_REL_DIR = join('.agents', 'skills', 'pr-cr-fix', 'scripts')
 const COVERAGE_PY = 'coverage-gate.py'
@@ -81,6 +87,8 @@ function usageError(msg) {
 }
 
 const ONLY_GROUPS = ['typecheck', 'coverage', 'metrics', 'test']
+/** gate 6 耗时预算对账的 verdict → 门状态（SKIP 不计入 FAIL）。 */
+const BUDGET_GATE_STATUS = { pass: 'PASS', fail: 'FAIL', skip: 'SKIP' }
 
 export function parseGateArgs(argv) {
   const out = { side: 'pr-cr-fix', base: null, json: false, only: null }
@@ -630,6 +638,9 @@ export function createDefaultDeps(cwd = process.cwd()) {
     },
     // worktree 级互斥锁（并发 quality-gates 串行化，根因见 acquireGateLock 头注释）
     acquireGateLock: () => acquireGateLock(gateLockPath(root)),
+    // 时钟与文件 mtime（gate 6 耗时预算对账用：本脚本自身墙钟 + junit 新鲜度判定）
+    now: () => Date.now(),
+    mtimeMs: (file) => statSync(file).mtimeMs,
   }
 }
 
@@ -708,6 +719,8 @@ export async function runGates(deps, args) {
   const gates = []
   const groups = args.only ?? null
   const on = (g) => groups === null || groups.includes(g)
+  // 本脚本自身墙钟起点（gate 6 的 quality-gates 墙钟读数；同时作为 junit 新鲜度下界）
+  const startedAt = (deps.now ?? Date.now)()
 
   const prep = prepareRun(deps, args)
   if (prep.abort) return prep.abort
@@ -736,6 +749,10 @@ export async function runGates(deps, args) {
     //    dev 合入边界当天红，不再等终局 PR 第一次跑，v0.11.16 两连红的根因修复）
     if (on('test')) runTestSuiteGate(deps, gates)
 
+    // 6. 耗时预算对账（事后读本次运行产出的 junit 与 gate 墙钟记录；登记缺失 = SKIP 并披露）
+    const budgetError = runTestBudgetGate(deps, gates, { startedAt, withTest: on('test'), withCoverage: on('coverage'), withMetrics: on('metrics') })
+    if (budgetError) return finish(deps, base, source, gates, budgetError)
+
     const hasFail = gates.some((g) => g.status === 'FAIL')
     return { exitCode: hasFail ? 1 : 0, result: { verdict: hasFail ? 'fail' : 'pass', base, baseSource: source, gates, metrics: buildMetricsBrief(deps) } }
   } finally {
@@ -763,7 +780,9 @@ function runTypecheckGates(deps, gates) {
   }
 }
 
-/** gate 5 的执行计划（devGate 族 + 前置 needs），导出供单测锁定。 */
+/** gate 5 的执行计划（devGate 族 + 前置 needs），导出供单测锁定。
+ *  junit = 该族 junit 落点（仓库相对；gate 6 耗时预算对账的证据来源）；null = 无独立落点
+ *  （builtin-ext-bundle 与 scripts-guards 同写仓库根兜底 config 的落点且被后者覆盖，不可归因）。 */
 export function buildSuiteSteps() {
   return SUITES
     .filter((s) => s.devGate)
@@ -771,6 +790,7 @@ export function buildSuiteSteps() {
       name: `test-suite:${s.id}`,
       needs: s.needs.map((n) => n.split(/\s+/)),
       args: s.cmd.split(/\s+/),
+      junit: s.junit ?? null,
     }))
 }
 
@@ -861,6 +881,108 @@ function runBlindspotGate(deps, gates) {
       : (blindspot.exempt.length > 0 ? `${blindspot.exempt.length} 个文件走豁免通道（可见登记，不静默）` : ''),
     exempt: blindspot.exempt,
     violations: blindspot.violations,
+  })
+  return null
+}
+
+/**
+ * [runGates 拆分] gate 6：耗时预算对账。返回中止 error 对象（登记文件结构非法 = 工具错误）或 null。
+ *
+ * 唯一检查器 = scripts/check-slow-tests.mjs（与 CI 慢用例门禁、pr-lifecycle gate-suite 同一实现，
+ * 经 runTestBudgetCheck 进程内调用，不起子进程）。证据全部来自本次运行，不重跑测试：
+ * - 非插桩口径：快速守卫族里有独立 junit 落点的族（test-suites.mjs 的 junit 字段）
+ * - 插桩口径：coverage-gate 实跑包的 junit（包清单取 coverage.json 的 timing.packages 节）
+ * - gate 墙钟：coverage.json / metrics.json 的 timing 节 + 本脚本自身墙钟
+ * junit 新鲜度：只采信 mtime ≥ 本次运行起点的文件（防把上一次运行的陈旧 junit 当本次结果）。
+ * 登记文件不存在 → 门状态 SKIP + detail 带 WARN（披露不阻塞）；超预算 → FAIL。
+ */
+function collectBudgetEvidence(deps, { startedAt, withTest, withCoverage, withMetrics }) {
+  const covReport = withCoverage ? deps.readReviewJson('coverage.json') : null
+  const metReport = withMetrics ? deps.readReviewJson('metrics.json') : null
+  const ranPackages = Object.keys(covReport?.timing?.packages ?? {}).sort()
+  const gateWalls = []
+  if (covReport?.timing) {
+    gateWalls.push({ gate: 'coverage-gate', wallSeconds: covReport.timing.total_wall_seconds ?? null, ranPackages })
+  }
+  if (metReport?.timing) {
+    gateWalls.push({ gate: 'metrics-gate', wallSeconds: metReport.timing.total_wall_seconds ?? null })
+  }
+  return {
+    // 两次口径调用共用：登记路径、junit 新鲜度下界（起点前 1s 容差）、mtime 读取
+    common: {
+      root: deps.root,
+      budgetsPath: join(deps.root, TEST_BUDGETS_REL),
+      freshSinceMs: startedAt - 1000,
+      mtimeMs: deps.mtimeMs ?? ((file) => statSync(file).mtimeMs),
+    },
+    plainJunit: withTest
+      ? buildSuiteSteps().filter((s) => s.junit !== null).map((s) => join(deps.root, s.junit))
+      : [],
+    coverageJunit: ranPackages.map((p) => join(deps.root, p, 'test-results', 'vitest-junit.xml')),
+    gateWalls,
+  }
+}
+
+function budgetToolError(e) {
+  return {
+    exitCode: 2,
+    error: {
+      message: '耗时预算登记文件结构非法（scripts/test-budgets.json；test-budget 工具错误，不自动重试）',
+      detail: tailLines(String(e?.message ?? e), 30),
+    },
+  }
+}
+
+/** 两次口径调用的结果归并：任一 fail = FAIL；全部 skip = SKIP；否则 PASS。lines = 披露行。 */
+function mergeBudgetResults(results) {
+  const verdict = results.some((r) => r.verdict === 'fail')
+    ? 'fail'
+    : results.every((r) => r.verdict === 'skip')
+      ? 'skip'
+      : 'pass'
+  const lines = []
+  for (const r of results) {
+    if (r.reason) {
+      // 登记文件不存在：两次调用同一原因，只披露一次
+      const warn = `WARN: ${r.reason}`
+      if (!lines.some((l) => l === warn)) lines.push(warn)
+      continue
+    }
+    lines.push(...r.lines)
+  }
+  if (verdict === 'skip' && lines.every((l) => !l.startsWith('WARN:'))) {
+    lines.push('WARN: 本次运行无可判定的耗时预算（全部未登记 / 陈旧 / 缺失）')
+  }
+  if (verdict === 'fail') {
+    lines.push('处置：先核对背景负载（uptime）；负载正常则做正面修复（mock 重组件 / 拆套件 / 消除 setup 泄漏），禁止抬高 scripts/test-budgets.json 的预算数字')
+  }
+  return { verdict, lines }
+}
+
+function runTestBudgetGate(deps, gates, ctx) {
+  const evidence = collectBudgetEvidence(deps, ctx)
+  const now = deps.now ?? Date.now
+  evidence.gateWalls.push({ gate: 'quality-gates', wallSeconds: Math.round((now() - ctx.startedAt) / 100) / 10 })
+  let results
+  try {
+    const check = deps.runTestBudgetCheck ?? runTestBudgetCheck
+    results = [
+      check({ ...evidence.common, tier: 'plain', junitFiles: evidence.plainJunit }),
+      check({ ...evidence.common, tier: 'coverage', junitFiles: evidence.coverageJunit, gates: evidence.gateWalls }),
+    ]
+  } catch (e) {
+    return budgetToolError(e)
+  }
+  const merged = mergeBudgetResults(results)
+  gates.push({
+    name: 'test-budget',
+    status: BUDGET_GATE_STATUS[merged.verdict],
+    detail: merged.lines.join('\n'),
+    budget: {
+      plain: results[0].packages ?? [],
+      coverage: results[1].packages ?? [],
+      gates: results[1].gates ?? [],
+    },
   })
   return null
 }

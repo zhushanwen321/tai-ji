@@ -78,6 +78,10 @@ function makeDeps(overrides = {}) {
     readReviewJson: jsonStub,
     // worktree 级互斥锁：单测注入直通（真锁走 acquireGateLock 单测覆盖）
     acquireGateLock: () => () => {},
+    // 时钟（gate 6 的 quality-gates 自身墙钟 = now - startedAt = 12s）与耗时预算检查 stub
+    //（检查器本体在 check-slow-tests.test.mjs 覆盖；这里只锁编排：证据组装与门状态映射）
+    now: (() => { let tick = 0; return () => (tick++ === 0 ? 1_000_000 : 1_012_000) })(),
+    runTestBudgetCheck: () => ({ verdict: 'pass', packages: [], gates: [], lines: ['  PASS  (stub)'] }),
     ...overrides,
   }
 }
@@ -189,6 +193,7 @@ describe('runGates 聚合编排（fake 子进程，不真跑重型命令）', ()
       'test-suite:resources-plugins',
       'test-suite:builtin-ext-bundle',
       'test-suite:scripts-guards',
+      'test-budget',
     ])
     expect(result.gates.every((g) => g.status === 'PASS')).toBe(true)
   })
@@ -207,6 +212,7 @@ describe('runGates 聚合编排（fake 子进程，不真跑重型命令）', ()
       'test-suite:resources-plugins',
       'test-suite:builtin-ext-bundle',
       'test-suite:scripts-guards',
+      'test-budget',
     ])
   })
 
@@ -257,6 +263,114 @@ describe('runGates 聚合编排（fake 子进程，不真跑重型命令）', ()
     expect(exitCode).toBe(2)
     expect(result.error.detail).toContain('git 异常')
   })
+  it('gate 6 耗时预算：证据组装 = 守卫族 junit（非插桩）+ coverage 实跑包 junit 与三道 gate 墙钟（插桩侧调用）', async () => {
+    const calls = []
+    const jsonStub = (rel) =>
+      rel.endsWith('coverage.json')
+        ? { verdict: 'pass', packages: { 'packages/b': { status: 'OK' } }, timing: { total_wall_seconds: 80.5, packages: { 'packages/b': { wall_seconds: 70 } } } }
+        : rel.endsWith('metrics.json')
+          ? { verdict: 'pass', warn: [], targets: { high_crap: [] }, timing: { total_wall_seconds: 33.25 } }
+          : null
+    const deps = makeDeps({
+      readJson: jsonStub,
+      readReviewJson: jsonStub,
+      runTestBudgetCheck: (opts) => {
+        calls.push(opts)
+        return { verdict: 'pass', packages: [], gates: [], lines: [] }
+      },
+    })
+    const { exitCode, result } = await runGates(deps, { side: 'pr-cr-fix', base: null })
+    expect(exitCode).toBe(0)
+    expect(calls.map((c) => c.tier)).toEqual(['plain', 'coverage'])
+    // 两次调用共用：登记路径、新鲜度下界（起点前 1s 容差）
+    for (const c of calls) {
+      expect(c.budgetsPath).toBe('/fake-root/scripts/test-budgets.json')
+      expect(c.freshSinceMs).toBe(1_000_000 - 1000)
+    }
+    // 非插桩口径：只有登记了独立 junit 落点的守卫族（builtin-ext-bundle 无独立落点，不参与）
+    expect(calls[0].junitFiles).toEqual([
+      '/fake-root/taste-lint/test-results/vitest-junit.xml',
+      '/fake-root/resources/plugins/scheduler-manager/test-results/vitest-junit.xml',
+      '/fake-root/test-results/vitest-junit.xml',
+    ])
+    // 插桩口径：实跑包取 coverage.json 的 timing.packages；三道 gate 墙钟随调用传入
+    expect(calls[1].junitFiles).toEqual(['/fake-root/packages/b/test-results/vitest-junit.xml'])
+    expect(calls[1].gates).toEqual([
+      { gate: 'coverage-gate', wallSeconds: 80.5, ranPackages: ['packages/b'] },
+      { gate: 'metrics-gate', wallSeconds: 33.25 },
+      { gate: 'quality-gates', wallSeconds: 12 },
+    ])
+    expect(result.gates.at(-1)).toMatchObject({ name: 'test-budget', status: 'PASS' })
+  })
+
+  it('gate 6 耗时预算：--only typecheck,test 时没有 coverage / metrics 证据，只传本脚本墙钟', async () => {
+    const calls = []
+    const deps = makeDeps({
+      runTestBudgetCheck: (opts) => {
+        calls.push(opts)
+        return { verdict: 'pass', packages: [], gates: [], lines: [] }
+      },
+    })
+    await runGates(deps, { side: 'pr-cr-fix', base: null, only: ['typecheck', 'test'] })
+    expect(calls[1].junitFiles).toEqual([])
+    expect(calls[1].gates).toEqual([{ gate: 'quality-gates', wallSeconds: 12 }])
+  })
+
+  it('gate 6 耗时预算：登记文件不存在 → 门 SKIP + detail 带 WARN，exitCode 0（披露不阻塞）', async () => {
+    const skip = { verdict: 'skip', reason: 'scripts/test-budgets.json 不存在：耗时预算未登记，跳过对账（WARN，不阻塞；登记后自动启用）', packages: [], gates: [], lines: [] }
+    const { exitCode, result } = await runGates(makeDeps({ runTestBudgetCheck: () => skip }), { side: 'pr-cr-fix', base: null })
+    expect(exitCode).toBe(0)
+    expect(result.verdict).toBe('pass')
+    const budget = result.gates.find((g) => g.name === 'test-budget')
+    expect(budget.status).toBe('SKIP')
+    // 两次调用同一原因只披露一次
+    expect(budget.detail.split('\n')).toEqual([`WARN: ${skip.reason}`])
+  })
+
+  it('gate 6 耗时预算：全部未登记 → SKIP 并披露；任一超预算 → FAIL（exitCode 1），detail 带处置约束', async () => {
+    const unregistered = {
+      verdict: 'skip', packages: [{ key: 'taste-lint', tier: 'plain', status: 'unregistered' }], gates: [],
+      lines: ['  未登记 taste-lint（plain 口径无预算，未判定）'],
+    }
+    const skipped = await runGates(makeDeps({ runTestBudgetCheck: () => unregistered }), { side: 'pr-cr-fix', base: null })
+    expect(skipped.exitCode).toBe(0)
+    expect(skipped.result.gates.at(-1)).toMatchObject({ name: 'test-budget', status: 'SKIP' })
+    expect(skipped.result.gates.at(-1).detail).toContain('WARN: 本次运行无可判定的耗时预算')
+
+    const over = {
+      verdict: 'fail', packages: [{ key: 'packages/b', tier: 'coverage', status: 'fail', seconds: 99, budget: 78.3 }], gates: [],
+      lines: ['  FAIL  packages/b  99s / 预算 78.3s（超出 26%；判定量 = junit 套件时间总和）'],
+    }
+    const failed = await runGates(
+      makeDeps({ runTestBudgetCheck: (opts) => (opts.tier === 'coverage' ? over : { verdict: 'pass', packages: [], gates: [], lines: [] }) }),
+      { side: 'pr-cr-fix', base: null },
+    )
+    expect(failed.exitCode).toBe(1)
+    expect(failed.result.verdict).toBe('fail')
+    const budget = failed.result.gates.at(-1)
+    expect(budget.status).toBe('FAIL')
+    expect(budget.detail).toContain('FAIL  packages/b  99s / 预算 78.3s')
+    expect(budget.detail).toContain('禁止抬高 scripts/test-budgets.json 的预算数字')
+    // 结构化明细随门条目落 --json 结果（供修复方定位包与 gate）
+    expect(budget.budget.coverage).toEqual([{ key: 'packages/b', tier: 'coverage', status: 'fail', seconds: 99, budget: 78.3 }])
+  })
+
+  it('gate 6 耗时预算：登记文件结构非法 → exitCode 2（工具错误，不冒充 gate FAIL）', async () => {
+    const deps = makeDeps({
+      runTestBudgetCheck: () => {
+        const err = new Error('耗时预算登记文件结构非法：\n  - packages["x"]: 未登记任何预算')
+        err.exitCode = 2
+        throw err
+      },
+    })
+    const { exitCode, result } = await runGates(deps, { side: 'pr-cr-fix', base: null })
+    expect(exitCode).toBe(2)
+    expect(result.verdict).toBe('error')
+    expect(result.error.message).toContain('耗时预算登记文件结构非法')
+    expect(result.error.detail).toContain('未登记任何预算')
+    expect(result.gates.at(-1)?.name).not.toBe('test-budget')
+  })
+
   it('metrics-gate.py FAIL（exit 1）→ exitCode 1', async () => {
     const deps = makeDeps({
       runPython: (args) =>
