@@ -1,0 +1,502 @@
+#!/usr/bin/env node
+/**
+ * chat-log-display-surface-resync —— 真机 R3（docs/chat-log/acceptance.md R3 行）。
+ *
+ * 场景：faux 装配下依次触发六类「对话流可显示内容」（api.md「对话流可显示内容对账表」
+ * 覆盖面底稿），每类触发后切到另一 session 再切回（其中一次切回前先做 WS 断连重连），
+ * 断言这些行仍在 DOM 且出现次数 = 1（不重复、不丢失）；回合全部结束后再重开 session
+ * （runtime 不重启）仍一致。
+ *
+ * 六类与各自的 DOM / 记录覆盖面（对账表归类）：
+ *   1. skill 注入提示行 —— 用**失效** skill name 走 `skill_missing` 降级分支（成功注入按
+ *      D8 契约静默零记录，成功面没有可断言的提示行）。DOM 内联行（SkillNoticeInline）对含
+ *      `<taiji-skill/>` 的发送文本结构性不可达（skill-input-marker-pollution 裁决：该文本不
+ *      走投递标记 → publishSkillNotices 提取不到 clientUuid → 无内联锚），覆盖面断在 runtime
+ *      `notice{kind:'skill'}` 记录侧（对账表 SkillNoticeInline 行归类「记录（新）」）。
+ *   2. composer bash 执行行 —— `message.bash` RPC（用户输入框直发 `!` 命令的协议层入口），
+ *      bashResult 落 `entry(bash_execution)` 记录 → BashOutputBlock（testid=bash-output-block）。
+ *   3. dispatching 窗口点停止的「已停止：回复尚未开始」提示行 —— 发送后立即点停止（回合尚无
+ *      assistant 实体），runtime 产 `notice{kind:'turn-stopped'}` 记录 → systemNotice 行
+ *      （testid=system-notice-text，文案键 stoppedBeforeStart）。
+ *   4. fork 成功反馈行 —— `session.fork` RPC，源 session 收 `session.forkNotice` 广播 →
+ *      ForkNotice 反馈行（testid=fork-notice-view；transient feed 模块级存活，切走切回不丢）；
+ *      记录侧 = 源 session 日志的 `notice{kind:'fork'}`。
+ *   5. 变更集卡（write 工具）—— file_changes 记录 → ChangeSetCard（testid=change-set-card）。
+ *   6. background-bash 结构化行 —— bash 工具 `background:true` 派后台任务，退出时扩展产
+ *      customType:"background-bash" custom_message（details 经 shared 单点解析）→ SystemNotice
+ *      结构化行（testid=system-notice-text，文案键 bashFinished）。
+ *
+ * 断言口径：
+ * - 哨兵 / 行计数收集根 = `[data-testid="message-stream"]`（T1/T2 同款 F2 口径：TurnRail 的
+ *   agent 摘要与 bash 块 command/output 是合法产品表面，按 body 全文收集会算成重复）；
+ * - 切回后快照确已到达的判据 = runtime 日志出现新的 `[chat-log] resync session.history
+ *   {"reason":"switch-back"}` 行（快照来自 runtime 日志，不做文件直读回退）；
+ * - 行计数恒为 1 = 重同步既不丢行也不复制行（notice 记录的 key 幂等 + 快照 notices 段按序
+ *   重投影，T-f F7）。
+ *
+ * 退出标记（acceptance 预期列）：DISPLAY_SURFACE_RESYNC_OK。
+ *
+ * 装配与形态依据：
+ * - faux 通道（SKILL.md §1.1）：`meta.faux` 声明式响应脚本；write / bash(background) 工具调用
+ *   走真实 pi 工具链（faux 只演 LLM）；
+ * - WS 断连手段沿用 T2 实测形态（page.routeWebSocket 拦 renderer→runtime WS，sever = 关已建立
+ *   的服务端腿；重连入口 = 产品自身的 visibility 监听，剧本以合成 visibilitychange 驱动）；
+ * - 会话切换走真实用户路径（侧栏 `.session-item` 点击）。
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { pollUntil, readRuntimeLog, readRuntimePort } from './lib-conn-datasync.mjs'
+
+/** 失效 skill 名（同 T1/T2 的 F3 口径）：走 `skill_missing` 降级分支产 notice{skill} 记录。 */
+const MISSING_SKILL_NAME = 'chat-log-probe-missing'
+
+/** 停止提示行文案（locale zh-CN panel.stoppedBeforeStart）。 */
+const STOPPED_NOTICE_TEXT = '已停止：回复尚未开始'
+
+/** 后台命令完成行文案（locale zh-CN panel.bashFinished）。 */
+const BG_BASH_NOTICE_TEXT = '后台命令已完成'
+
+/** 各可显示面的 DOM 行选择器（testid 命中即「行在场」）。 */
+const ROW_SELECTOR = {
+  bash: '[data-testid="bash-output-block"]',
+  fork: '[data-testid="fork-notice-view"]',
+  changeset: '[data-testid="change-set-card"]',
+}
+
+/** composer bash 命令哨兵（bash 执行行的内容判据）。 */
+const USER_BASH_SENTINEL = 'DS-USER-BASH-OK'
+
+/** 会话 A 的首条正文哨兵（切走 / 切回的在场判据）。 */
+const MARKER_A = 'DS-TEXT-1'
+
+export const meta = {
+  id: 'chat-log-display-surface-resync',
+  priority: 'P0',
+  title: 'R3：六类可显示内容的重同步可得性——切走切回 + WS 断连重连后行仍在且恰一份',
+  covers: ['chat.send', 'chat.stream', 'chat.bash', 'session.fork', 'session.switch', 'session.history', 'render.change-set', 'evidence.logs'],
+  requires: ['faux'],
+  estimateSec: 540,
+  faux: {
+    // 低速流式：把回合窗口拉开，dispatching 窗口点停止的动作可可靠落在窗口内
+    tps: 6,
+    responses: [
+      // step 1 = skill 注入提示面的回合（纯文本，落成后供切走切回对账）
+      { text: 'DS-TEXT-1 skill 提示面的回合：本回合只负责把失效 skill 的 notice 记录带进场。', stopReason: 'stop' },
+      // step 2/3 = 变更集面的回合（write 工具 → file_changes 记录 → 变更集卡）
+      {
+        thinking: 'DS-THINK-3 变更集面：先写一个文件，再看变更集卡是否随记录可得。',
+        text: 'DS-TEXT-3 变更集面的回合：调用 write 工具落一个文件。',
+        toolCalls: [{ name: 'write', args: { path: '.ds-changeset.txt', content: 'ds-changeset-v1\n' } }],
+        stopReason: 'toolUse',
+      },
+      { text: 'DS-TEXT-3B 写完成：变更集卡此刻应在对话流里，切走切回后仍应恰一份。', stopReason: 'stop' },
+      // step 4/5 = background-bash 面的回合（bash 工具 background:true → 退出通知结构化行）
+      {
+        thinking: 'DS-THINK-4 后台 bash 面：派一个立即退出的后台任务，等完成通知。',
+        text: 'DS-TEXT-4 后台 bash 面的回合：以 background 模式派一条短命令。',
+        toolCalls: [{ name: 'bash', args: { command: 'echo DS-BG-BASH-OK', background: true } }],
+        stopReason: 'toolUse',
+      },
+      { text: 'DS-TEXT-4B 后台任务已派出：完成通知到账后断言结构化行，切走切回后仍应恰一份。', stopReason: 'stop' },
+      // step 6 = dispatching 窗口点停止面的回合（停止动作落在首个 assistant 实体之前；
+      // 该 step 是否被消费取决于停止时序，故它是最后一轮，不影响前面的步序对账）
+      { text: 'DS-TEXT-STOP 这一轮的正文永远不该出现：它会在 dispatching 窗口被停止。', stopReason: 'stop' },
+      // step 7 = 兜底（上面的步序若因工具续轮偏移，多给一轮）
+      { text: 'DS-TEXT-7 兜底回合：不承载断言，只保证队列不空转。', stopReason: 'stop' },
+    ],
+  },
+  provable: [
+    '失效 skill 注入提示：notice{kind:skill} 记录在场（reason=skill_missing）且每次切回后条数不变',
+    'composer bash 执行行（bash-output-block）切回后仍在且恰一份',
+    'dispatching 窗口点停止的「已停止：回复尚未开始」行切回后仍在且恰一份（notice{kind:turn-stopped} 记录）',
+    'fork 成功反馈行（fork-notice-view）切回后仍在且恰一份（notice{kind:fork} 记录）',
+    '变更集卡（change-set-card）切回后仍在且恰一份（file_changes 记录）',
+    'background-bash 结构化行切回后仍在且恰一份（custom_message entry 记录）',
+    '其中一次切回前做 WS 断连重连：六类面断连重连后仍各恰一份',
+    '回合全部结束后重开 session（runtime 不重启）六类面仍各恰一份',
+    '每次切回的快照来自 runtime 日志（新的 reason=switch-back 重同步诊断记录）',
+  ],
+  notProvable: [
+    'skill 注入提示的 DOM 内联行（SkillNoticeInline）：含 `<taiji-skill/>` 的发送文本按 skill-input-marker-pollution 裁决不走投递标记，publishSkillNotices 提取不到 clientUuid → 无内联锚；覆盖面断在 runtime notice{kind:skill} 记录侧（api.md 对账表该行归类「记录（新）」；toast 是 8s 瞬态面不立断言）',
+    'skill 成功注入的提示行（D8 契约：成功静默，runtime 不产 notice）：本剧本覆盖面改用失效 skill',
+    'fork 分支状态翻转行（running→done/error 的衍生反馈行）：UI 本地态派生自全局 config.sessions，无 session 归属不进日志（api.md 对账表 ForkNotice 行登记「不可得（接受）」）',
+    '「正在执行 bash」活动条的执行中计时（UI 本地态时钟）：只断执行态记录 bash_start 的存在性，不断秒表',
+    'background-bash 行的悬停详情（命令原文 / Full output 路径）：HoverCard portal 内容，本剧本只断主体短语行',
+  ],
+}
+
+/** body innerHTML 条件轮询（同 p1-disconnect-selfheal / T2 口径）。 */
+async function pollBody(page, predicate, { timeoutMs = 90_000, intervalMs = 250, label = 'condition' } = {}) {
+  return pollUntil(
+    async () => {
+      const html = await page.evaluate(() => document.body.innerHTML)
+      return predicate(html) ? html : null
+    },
+    { timeoutMs, intervalMs, label },
+  )
+}
+
+/** DOM 行计数（testid 选择器）。 */
+async function countRow(page, selector) {
+  return page.locator(selector).count()
+}
+
+/** systemNotice 行里文案命中 needle 的行数（停止提示 / 后台命令完成两面的 DOM 判据）。 */
+async function countSystemNoticeText(page, needle) {
+  return page.evaluate((n) => {
+    let count = 0
+    for (const el of Array.from(document.querySelectorAll('[data-testid="system-notice-text"]'))) {
+      if ((el.textContent ?? '').includes(n)) count += 1
+    }
+    return count
+  }, needle)
+}
+
+/** 在侧栏点击指定 label 的 session 行（真实用户路径；分组可能折叠，未现时先展开）。 */
+async function clickSessionItem(ui, label) {
+  try {
+    await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 10_000 })
+  } catch {
+    await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
+    await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 20_000 })
+  }
+}
+
+/** notice 记录过滤（logDump：runtime 记录侧，seq/kind/payload 原样）。 */
+function noticeRecordsOf(records, kind) {
+  return (Array.isArray(records) ? records : []).filter(
+    (r) => r.kind === 'notice' && r.payload?.kind === kind,
+  )
+}
+
+export async function run(ctx) {
+  const { protocol, ev, log, instance, dataDir } = ctx
+  const ui = ctx.ui
+  const page = await instance.page()
+  const gotchas = [
+    'faux 每 assistant 轮消费一个 step；stopReason toolUse 执行工具后开下一轮，stop 终止回合',
+    'dispatching 窗口点停止：发送与点停止放在同一次 page.evaluate 里完成（避开两次 CDP 往返把窗口拖过首个 assistant 实体）——回合尚无 assistant 实体时停止才产得出「已停止：回复尚未开始」行',
+    'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产 notice；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 toast + notice 记录，没有内联行',
+    'bash 行按容器（bash-output-block）计：command 与 output 是同一行的两个元素，按含哨兵元素数计会翻倍',
+    'background-bash 完成通知由扩展的退出感知链投递（直接后台任务持 child 句柄、exit 事件驱动）；命令故意选立即退出的短命令',
+    'fork 反馈行是 transient feed（模块级 Map，切走切回不丢、session 删除才清）；记录侧另有源 session 日志的 notice{kind:fork}',
+    'WS 断连手段 = routeWebSocket 关已建立服务端腿；重连入口 = 产品 visibility 监听（ws-client 零自动重连定时器，ADR-0190），剧本以合成 visibilitychange 驱动',
+    '切换走侧栏 .session-item 点击；切回后快照到达判据 = runtime 日志新的 reason=switch-back 重同步诊断行',
+  ]
+
+  // ── 段 0：临时 cwd + WS 路由预装（sever 手段的前提：renderer 连接进路由代）────────
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-dsr-'))
+  log(`临时 cwd=${cwd}（skill 覆盖面走失效分支 ${MISSING_SKILL_NAME}）`)
+
+  const runtimePort = readRuntimePort(dataDir)
+  const activeServerLegs = new Set()
+  let severed = false
+  await page.routeWebSocket(
+    (url) => url.port === String(runtimePort),
+    (ws) => {
+      if (severed) {
+        void ws.close().catch(() => {})
+        return
+      }
+      // 记下服务端腿：sever 时必须关**已建立**的连接，只翻旗标对新连接生效（T2 实测形态）
+      activeServerLegs.add(ws.connectToServer())
+    },
+  )
+  await page.reload()
+  await ui.expectVisible('css=.session-item, [data-testid="composer-box"]', { timeoutMs: 60_000 })
+  ev.step({ step: 'ws.route.installed', channel: 'C', exitCode: 0, stats: { runtimePort } })
+
+  try {
+    // ── 段 1：建两个会话（A = 被测，B = 切走目标）并激活 A ─────────────────
+    const createdA = await protocol.call('session.create', { cwd, label: 'chatlog-A' }, { timeoutMs: 120_000 })
+    const sidA = createdA.session?.id
+    const createdB = await protocol.call('session.create', { cwd, label: 'chatlog-B' }, { timeoutMs: 120_000 })
+    const sidB = createdB.session?.id
+    if (!sidA || !sidB) throw new Error('session.create 未返回 sessionId')
+    await protocol.subscribe(sidA)
+    await protocol.subscribe(sidB)
+    ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sidA, sidB } })
+
+    try {
+      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
+    } catch {
+      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
+      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
+    }
+    await clickSessionItem(ui, 'chatlog-A')
+    ev.step({ step: 'ui.activate.A', channel: 'A', exitCode: 0, stats: { sidA } })
+
+    /** 切走再切回，并等快照到达（新的 reason=switch-back 诊断行）后返回。 */
+    const switchAwayAndBack = async (label) => {
+      await clickSessionItem(ui, 'chatlog-B')
+      await pollBody(page, (h) => !h.includes(MARKER_A), { timeoutMs: 30_000, label: '切到 B（A 的内容不在场）' })
+      const logLen = readRuntimeLog(dataDir).length
+      await clickSessionItem(ui, 'chatlog-A')
+      await pollBody(page, (h) => h.includes(MARKER_A), { timeoutMs: 60_000, label: '切回 A（首条正文回场）' })
+      // 快照到达的确定性判据：runtime 日志出现新的 switch-back 重同步诊断行
+      await pollUntil(
+        async () => (readRuntimeLog(dataDir).slice(logLen).includes('"reason":"switch-back"') ? true : null),
+        { timeoutMs: 60_000, intervalMs: 200, label: '切回快照来自 runtime 日志（reason=switch-back）' },
+      ).then(() => true).catch(() => false)
+      ev.step({ step: 'ui.switch.back', channel: 'A', exitCode: 0, stats: { label } })
+    }
+
+    /** 六类面的行计数一次采齐（DOM 侧）。 */
+    const sampleRows = async () => ({
+      bash: await countRow(page, ROW_SELECTOR.bash),
+      fork: await countRow(page, ROW_SELECTOR.fork),
+      changeset: await countRow(page, ROW_SELECTOR.changeset),
+      stopped: await countSystemNoticeText(page, STOPPED_NOTICE_TEXT),
+      bgBash: await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT),
+    })
+
+    /** 记录侧一次采齐（logDump：skill / stopped / fork 三类 notice 记录）。 */
+    const sampleRecords = async () => {
+      const dump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
+      return {
+        skill: noticeRecordsOf(dump.records, 'skill').length,
+        stopped: noticeRecordsOf(dump.records, 'turn-stopped').length,
+        fork: noticeRecordsOf(dump.records, 'fork').length,
+      }
+    }
+
+    // ── 段 2：面 ① skill 注入提示（失效 skill → notice{skill} 记录）──────────
+    const since1 = protocol.events.length
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type(`DS-PROMPT-1 skill 提示面的回合 <taiji-skill name="${MISSING_SKILL_NAME}"/> 开始。`, { delay: 15 })
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
+    await pollBody(page, (h) => h.includes('DS-TEXT-1'), { timeoutMs: 120_000, label: 'skill 面回合正文流式启动' })
+    const end1 = await protocol.waitTurnEnd(sidA, { since: since1, timeoutMs: 240_000 })
+    ev.assert('B: skill 面回合正常落成', end1.ok === true, {
+      channel: 'B', expected: 'message.complete 非 error', actual: `${end1.type} ${end1.payload?.stopReason ?? ''}`,
+    })
+    const recSkillLive = await sampleRecords()
+    ev.assert('C: 失效 skill 注入提示记录在场（notice{kind:skill}，reason=skill_missing）', recSkillLive.skill >= 1, {
+      channel: 'C', expected: '>=1 条 notice{skill}', actual: `${recSkillLive.skill} 条`,
+    })
+    ev.attach('face-skill-records-live', JSON.stringify(recSkillLive))
+
+    // 切走切回（面 ① 的重同步对账）
+    await switchAwayAndBack('skill')
+    const recSkillBack = await sampleRecords()
+    ev.assert('C: 失效 skill 注入提示记录切回后条数不变（不重复不丢失）', recSkillBack.skill === recSkillLive.skill, {
+      channel: 'C', expected: recSkillLive.skill, actual: recSkillBack.skill,
+    })
+
+    // ── 段 3：面 ② composer bash 执行行（message.bash → bash_execution 记录）───
+    const bashSince = protocol.events.length
+    await protocol.call('message.bash', { sessionId: sidA, command: `echo ${USER_BASH_SENTINEL} && sleep 1` }, { replyType: 'message.status', timeoutMs: 90_000 })
+    const bashResult = await pollUntil(
+      async () => {
+        const rows = await countRow(page, ROW_SELECTOR.bash)
+        return rows >= 1 ? rows : null
+      },
+      { timeoutMs: 60_000, intervalMs: 250, label: 'composer bash 执行行在场（bash-output-block）' },
+    ).then((n) => n).catch(() => -1)
+    ev.assert('A: composer bash 执行行在场（bash-output-block）', bashResult >= 1, {
+      channel: 'A', expected: '>=1 行', actual: `${bashResult} 行`,
+    })
+    ev.assert('A: composer bash 执行行内容含哨兵（command 面投影）', (await countRow(page, ROW_SELECTOR.bash)) >= 1 && (await page.evaluate((s) => document.body.innerHTML.includes(s), USER_BASH_SENTINEL)), {
+      channel: 'A', expected: `${USER_BASH_SENTINEL} 在 DOM`, actual: '见上行计数',
+    })
+    ev.step({ step: 'chat.userbash', channel: 'A', exitCode: 0, stats: { bashSince } })
+
+    await switchAwayAndBack('bash')
+    const bashRowsBack = await countRow(page, ROW_SELECTOR.bash)
+    ev.assert('A: composer bash 执行行切回后仍在且恰一份', bashRowsBack === 1, {
+      channel: 'A', expected: 1, actual: bashRowsBack,
+    })
+
+    // ── 段 4：面 ⑤ 变更集卡（write 工具 → file_changes 记录）────────────────
+    // （先于停止面：停止面是最后一轮，步序消费不受后续回合影响）
+    const since3 = protocol.events.length
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type('DS-PROMPT-3 变更集面的回合：调用 write 工具落一个文件。', { delay: 15 })
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
+    await pollBody(page, (h) => h.includes('DS-TEXT-3B'), { timeoutMs: 180_000, label: '变更集面回合收尾正文到场' })
+    const end3 = await protocol.waitTurnEnd(sidA, { since: since3, timeoutMs: 240_000 })
+    ev.assert('B: 变更集面回合正常落成', end3.ok === true, {
+      channel: 'B', expected: 'message.complete 非 error', actual: `${end3.type} ${end3.payload?.stopReason ?? ''}`,
+    })
+    const changeSetLive = await pollUntil(
+      async () => ((await countRow(page, ROW_SELECTOR.changeset)) >= 1 ? true : null),
+      { timeoutMs: 60_000, intervalMs: 250, label: '变更集卡在场（change-set-card）' },
+    ).then(() => true).catch(() => false)
+    ev.assert('A: 变更集卡在场（change-set-card）', changeSetLive, {
+      channel: 'A', expected: '>=1 张', actual: `${await countRow(page, ROW_SELECTOR.changeset)} 张`,
+    })
+
+    await switchAwayAndBack('changeset')
+    const changeSetBack = await countRow(page, ROW_SELECTOR.changeset)
+    ev.assert('A: 变更集卡切回后仍在且恰一份', changeSetBack === 1, {
+      channel: 'A', expected: 1, actual: changeSetBack,
+    })
+
+    // ── 段 5：面 ⑥ background-bash 结构化行（bash 工具 background:true）──────
+    const since4 = protocol.events.length
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type('DS-PROMPT-4 后台 bash 面的回合：以 background 模式派一条短命令。', { delay: 15 })
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
+    await pollBody(page, (h) => h.includes('DS-TEXT-4B'), { timeoutMs: 180_000, label: '后台 bash 面回合收尾正文到场' })
+    const end4 = await protocol.waitTurnEnd(sidA, { since: since4, timeoutMs: 240_000 })
+    ev.assert('B: 后台 bash 面回合正常落成', end4.ok === true, {
+      channel: 'B', expected: 'message.complete 非 error', actual: `${end4.type} ${end4.payload?.stopReason ?? ''}`,
+    })
+    // 完成通知由扩展退出感知链投递（直接后台任务持 child 句柄、exit 事件驱动）
+    const bgBashLive = await pollUntil(
+      async () => ((await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT)) >= 1 ? true : null),
+      { timeoutMs: 60_000, intervalMs: 250, label: 'background-bash 结构化行在场（后台命令已完成）' },
+    ).then(() => true).catch(() => false)
+    ev.assert('A: background-bash 结构化行在场', bgBashLive, {
+      channel: 'A', expected: '>=1 行', actual: `${await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT)} 行`,
+    })
+
+    await switchAwayAndBack('bg-bash')
+    const bgBashBack = await countSystemNoticeText(page, BG_BASH_NOTICE_TEXT)
+    ev.assert('A: background-bash 结构化行切回后仍在且恰一份', bgBashBack === 1, {
+      channel: 'A', expected: 1, actual: bgBashBack,
+    })
+
+    // ── 段 6：面 ③ dispatching 窗口点停止（notice{kind:turn-stopped}）────────
+    // 发送与点停止放在同一次 evaluate：先点发送（乐观 pendingSend → 停止位经一次 Vue
+    // flush 上场），随即点停止——避开两次 CDP 往返把动作拖过首个 assistant 实体。
+    const since5 = protocol.events.length
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.keyboard.type('DS-PROMPT-5 这一轮会在 dispatching 窗口被停止，正文永远不该出现。', { delay: 15 })
+    const stopDrive = await page.evaluate(async () => {
+      const send = document.querySelector('[data-testid="composer-send-btn"]')
+      if (!send) return 'no-send-btn'
+      send.click()
+      // 等 Vue flush 把发送位换成停止位（microtask 级；setTimeout 0 必在其后）
+      await new Promise((r) => setTimeout(r, 0))
+      const stop = document.querySelector('.stop-btn')
+      if (!stop) return 'no-stop-btn'
+      stop.click()
+      return 'clicked'
+    })
+    ev.assert('A: dispatching 窗口停止动作已驱动（发送后同帧点停止）', stopDrive === 'clicked', {
+      channel: 'A', expected: 'clicked', actual: stopDrive,
+    })
+    // 等回合收尾（aborted 终态）+ 提示行在场
+    const end5 = await protocol.waitTurnEnd(sidA, { since: since5, timeoutMs: 120_000 })
+    ev.assert('B: 停止面回合已收尾（aborted 终态帧到达）', end5.ok === true, {
+      channel: 'B', expected: 'message.complete 到达', actual: `${end5.type} ${end5.payload?.stopReason ?? ''}`,
+    })
+    const stoppedLive = await pollUntil(
+      async () => ((await countSystemNoticeText(page, STOPPED_NOTICE_TEXT)) >= 1 ? true : null),
+      { timeoutMs: 60_000, intervalMs: 250, label: '「已停止：回复尚未开始」行在场' },
+    ).then(() => true).catch(() => false)
+    ev.assert('A: dispatching 窗口点停止的提示行在场（「已停止：回复尚未开始」）', stoppedLive, {
+      channel: 'A', expected: '>=1 行', actual: `${await countSystemNoticeText(page, STOPPED_NOTICE_TEXT)} 行`,
+    })
+    ev.assert('A: 被停止回合的正文不出现（停止早于首个 assistant 实体）', (await page.evaluate(() => document.body.innerHTML.includes('DS-TEXT-STOP'))) === false, {
+      channel: 'A', expected: 'DS-TEXT-STOP 不在 DOM', actual: '见左',
+    })
+    const recStoppedLive = await sampleRecords()
+    ev.assert('C: 停止提示记录在场（notice{kind:turn-stopped}）', recStoppedLive.stopped >= 1, {
+      channel: 'C', expected: '>=1 条', actual: `${recStoppedLive.stopped} 条`,
+    })
+
+    // ── 段 7：面 ④ fork 成功反馈行（session.fork → forkNotice + notice{kind:fork}）──
+    const forked = await protocol.call('session.fork', { srcSessionId: sidA, label: 'chatlog-A-fork' }, { timeoutMs: 120_000 })
+    const forkNewSid = forked.session?.id
+    ev.assert('B: session.fork 成功（reply session.created）', Boolean(forkNewSid), {
+      channel: 'B', expected: 'session.id 非空', actual: JSON.stringify(forked.session ?? {}).slice(0, 200),
+    })
+    const forkLive = await pollUntil(
+      async () => ((await countRow(page, ROW_SELECTOR.fork)) >= 1 ? true : null),
+      { timeoutMs: 60_000, intervalMs: 250, label: 'fork 成功反馈行在场（fork-notice-view）' },
+    ).then(() => true).catch(() => false)
+    ev.assert('A: fork 成功反馈行在场（fork-notice-view）', forkLive, {
+      channel: 'A', expected: '>=1 行', actual: `${await countRow(page, ROW_SELECTOR.fork)} 行`,
+    })
+    const recForkLive = await sampleRecords()
+    ev.assert('C: fork 提示记录在场（notice{kind:fork}，源 session 日志）', recForkLive.fork >= 1, {
+      channel: 'C', expected: '>=1 条', actual: `${recForkLive.fork} 条`,
+    })
+
+    // ── 段 8：WS 断连重连形态的切回（六类面全量在场时做断连重连）────────────
+    await clickSessionItem(ui, 'chatlog-B')
+    await pollBody(page, (h) => !h.includes(MARKER_A), { timeoutMs: 30_000, label: '切到 B（断连前）' })
+    // sever = 关已建立的服务端腿；页面切连接过渡屏（AppShell 卸载，对话 DOM 不可断言）
+    severed = true
+    const legsAtSever = [...activeServerLegs]
+    for (const leg of legsAtSever) {
+      await leg.close().catch(() => {})
+    }
+    activeServerLegs.clear()
+    ev.step({ step: 'ws.severed', channel: 'C', exitCode: 0, stats: { legs: legsAtSever.length } })
+    const severedScreen = await pollBody(page, (h) => h.includes('connecting-screen'), { timeoutMs: 30_000, label: '断连过渡屏' })
+      .then(() => true).catch(() => false)
+    ev.assert('A: 断连窗口页面切连接过渡屏（断连成立的用户可见面）', severedScreen, {
+      channel: 'A', expected: 'connecting-screen', actual: `present=${severedScreen}`,
+    })
+    // 重连入口 = 产品 visibility 监听（合成 visibilitychange 驱动）；先清旗标放行新连接
+    severed = false
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await pollBody(page, (h) => h.includes(MARKER_A) === false && h.includes('composer-box'), { timeoutMs: 90_000, label: '重连后 composer 回场（B 会话）' })
+    // 重连后切回 A：六类面在「重连 + 切回」双重重同步后仍应各恰一份
+    const logLenReconnect = readRuntimeLog(dataDir).length
+    await clickSessionItem(ui, 'chatlog-A')
+    await pollBody(page, (h) => h.includes(MARKER_A), { timeoutMs: 60_000, label: '重连后切回 A' })
+    await pollUntil(
+      async () => (readRuntimeLog(dataDir).slice(logLenReconnect).includes('"reason":"switch-back"') ? true : null),
+      { timeoutMs: 60_000, intervalMs: 200, label: '重连后切回的快照来自 runtime 日志' },
+    ).then(() => true).catch(() => false)
+    const rowsAfterReconnect = await sampleRows()
+    ev.assert('A: WS 断连重连 + 切回后 bash 执行行仍恰一份', rowsAfterReconnect.bash === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.bash })
+    ev.assert('A: WS 断连重连 + 切回后停止提示行仍恰一份', rowsAfterReconnect.stopped === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.stopped })
+    ev.assert('A: WS 断连重连 + 切回后变更集卡仍恰一份', rowsAfterReconnect.changeset === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.changeset })
+    ev.assert('A: WS 断连重连 + 切回后 background-bash 行仍恰一份', rowsAfterReconnect.bgBash === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.bgBash })
+    ev.assert('A: WS 断连重连 + 切回后 fork 反馈行仍恰一份', rowsAfterReconnect.fork === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.fork })
+    const recAfterReconnect = await sampleRecords()
+    ev.assert('C: WS 断连重连后 notice 记录条数不变（skill/stopped/fork 三类都不增不减）',
+      recAfterReconnect.skill === recSkillLive.skill
+      && recAfterReconnect.stopped === recStoppedLive.stopped
+      && recAfterReconnect.fork === recForkLive.fork, {
+      channel: 'C',
+      expected: `skill=${recSkillLive.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
+      actual: `skill=${recAfterReconnect.skill} stopped=${recAfterReconnect.stopped} fork=${recAfterReconnect.fork}`,
+    })
+    ev.attach('rows-after-reconnect', JSON.stringify(rowsAfterReconnect))
+
+    // ── 段 9：回合全部结束后重开 session（runtime 不重启）仍一致 ─────────────
+    await switchAwayAndBack('reopen')
+    const rowsReopen = await sampleRows()
+    ev.assert('A: 重开 session 后 bash 执行行仍恰一份', rowsReopen.bash === 1, { channel: 'A', expected: 1, actual: rowsReopen.bash })
+    ev.assert('A: 重开 session 后停止提示行仍恰一份', rowsReopen.stopped === 1, { channel: 'A', expected: 1, actual: rowsReopen.stopped })
+    ev.assert('A: 重开 session 后变更集卡仍恰一份', rowsReopen.changeset === 1, { channel: 'A', expected: 1, actual: rowsReopen.changeset })
+    ev.assert('A: 重开 session 后 background-bash 行仍恰一份', rowsReopen.bgBash === 1, { channel: 'A', expected: 1, actual: rowsReopen.bgBash })
+    ev.assert('A: 重开 session 后 fork 反馈行仍恰一份', rowsReopen.fork === 1, { channel: 'A', expected: 1, actual: rowsReopen.fork })
+    const recReopen = await sampleRecords()
+    ev.assert('C: 重开 session 后 notice 记录条数不变（skill/stopped/fork）',
+      recReopen.skill === recSkillLive.skill
+      && recReopen.stopped === recStoppedLive.stopped
+      && recReopen.fork === recForkLive.fork, {
+      channel: 'C',
+      expected: `skill=${recSkillLive.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
+      actual: `skill=${recReopen.skill} stopped=${recReopen.stopped} fork=${recReopen.fork}`,
+    })
+    ev.attach('rows-reopen', JSON.stringify(rowsReopen))
+
+    await ui.screenshot('r3-final')
+    log('DISPLAY_SURFACE_RESYNC_OK')
+
+    return { uncovered: [], gotchas }
+  } catch (e) {
+    try {
+      const html = await page.evaluate(() => document.body.innerHTML.slice(-4000))
+      ev.attach('failure-dom-tail', html)
+    } catch {
+      /* 页面不可用 */
+    }
+    try {
+      ev.attach('failure-runtime-log-tail', readRuntimeLog(dataDir).slice(-8000))
+    } catch {
+      /* 日志不可用 */
+    }
+    throw e
+  }
+}

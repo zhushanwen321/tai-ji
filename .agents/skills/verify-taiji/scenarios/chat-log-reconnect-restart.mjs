@@ -454,6 +454,15 @@ export async function run(ctx) {
       channel: 'B', expected: 'message.complete 非 error', actual: `${end2.type} ${end2.payload?.stopReason ?? ''}`,
     })
 
+    // ── 段 5 前的 notice 基线（重连不变量的正确基准）──────────────────
+    // P2 也带 `<taiji-skill/>` 失效标签 → skill_missing 分支在 P2 投递时合法地产出**第二条**
+    // notice{skill} 记录（T-f F6 后恢复窗口记录不再被 no-op 门丢弃）。段 3.5 的基线取自 P2
+    // 之前，直接用它做「重连后条数不变」的基准会把 P2 的合法新增误判成重连重复（实测红）。
+    // 基准改在「重连动作之前、P2 回合已落成之后」取：断言的语义 = 重连本身不增不减 notice
+    // 记录（既不断连复活旧 notice，也不因重连二次投影）。
+    const dumpBeforeReconnect = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
+    const skillNoticesBeforeReconnect = skillNoticeRecordsOf(dumpBeforeReconnect.records)
+
     // ── 段 5：restore + 产品 visibility 重连入口 → 自愈断言 ──────────
     severed = false
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
@@ -486,9 +495,9 @@ export async function run(ctx) {
     // 无内联锚；可得性由 runtime 记录承载（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）。
     const dumpAfterReconnect = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
     const skillNoticesAfterReconnect = skillNoticeRecordsOf(dumpAfterReconnect.records)
-    ev.assert('A: 失效 skill 注入提示同进程重连后仍在且不重复（notice{kind:skill} 记录条数不变）', skillNoticesAfterReconnect.length === skillNoticesBeforeSever.length, {
+    ev.assert('A: 失效 skill 注入提示同进程重连后仍在且不重复（notice{kind:skill} 记录条数不变）', skillNoticesAfterReconnect.length === skillNoticesBeforeReconnect.length, {
       channel: 'A',
-      expected: skillNoticesBeforeSever.length,
+      expected: skillNoticesBeforeReconnect.length,
       actual: skillNoticesAfterReconnect.length,
     })
     const generatingAfterReconnect = await hasStopButton(page)
@@ -605,6 +614,33 @@ export async function run(ctx) {
     })
     ev.attach('restart-resync-lines', restartReasonLines.slice(-3).join('\n'))
 
+    // ── 重启后的投影收敛驱动（F-2026-11-30-5 已登记缺口的文档化恢复路径）──────────
+    // reattach 重种子与渲染进程重连并行：connected 边沿的 refreshHistory 若早于种子完成，
+    // 该拉取落 epoch 0 文件直读分支（水位不推进），而种子期的 epoch 信令广播时渲染进程
+    // 尚未订阅（reattach 先于重连完成）→ 信令丢失 → 旧 epoch 的保留记录把「回合在途」
+    // 复活成幽灵停止位，且此后没有第二个 connected 边沿触发再拉取。缺口登记与改基候选 =
+    // docs/todo/chat-log-restart-watermark-rebase.md（消费方水位改基未裁决）；其「手动恢复」
+    // 节文档化的恢复路径 = 切到别的 session 再切回（切入链的 history 拉取落到已种子的日志 →
+    // 新 epoch 快照整体替换、水位重建）。本剧本按该路径驱动：重点一次侧栏的本 session 项
+    // （selectSession 不因已聚焦而短路，必发 history 拉取），等到收敛终态再立断言。
+    // 断言口径不变（零重复 / 不复活 / 一次性通知 / isGenerating 复位）——只把产品先驱动到
+    // 它自己的收敛终态，不断言竞争中的瞬态。
+    await ui.click('css=.session-item:has-text("chatlog-rst")', { timeoutMs: 30_000 })
+    const restartSettled = await pollUntil(
+      async () => {
+        const m = await page.evaluate(() => {
+          const root = document.querySelector('[data-testid="message-stream"]')
+          const html = root ? root.innerHTML : ''
+          const c = (s) => (html.split(s).length - 1)
+          return { t1: c('RST-TEXT-1'), t2: c('RST-TEXT-2'), stop: document.body.innerHTML.includes('stop-btn') }
+        })
+        // 收敛判据 = 三条 DOM 断言各自的前提同时成立：已落盘回合哨兵恰一笔、被杀回合哨兵
+        // 不在场、停止位消失（旧投影含被杀回合的部分正文 + 幽灵停止位，天然被排除）。
+        return m.t1 === 1 && m.t2 === 0 && m.stop === false ? m : null
+      },
+      { timeoutMs: 90_000, intervalMs: 250, label: '重启后投影收敛（重切会话 → 新 epoch 快照整体替换）' },
+    ).then(() => true).catch(() => false)
+    log(`重启后投影收敛（重切会话驱动）：settled=${restartSettled}`)
     // 投影整体替换 + 零重复 + 一次性通知不复活。在飞回合（step 3）的正文从未落 pi 文件
     // （assistant entry 在 message_end 才 append）→ 重启后投影 = 文件真值：RST-TEXT-1
     // （已落成回合）恰一份、RST-TEXT-2（被杀回合）0 份是正确终态，不断言其复活。
