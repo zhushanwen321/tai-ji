@@ -35,6 +35,9 @@ import tempfile
 import time
 from pathlib import Path
 
+# 进程起点（metrics.json timing.total_wall_seconds 的起算点；耗时预算对账的墙钟证据）
+_T0 = time.monotonic()
+
 DEFAULTS = {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 30.0}
 
 # fallow audit 基线快照自清参数（fallow 工具跑完不自清，包装层收尾兜底）。
@@ -359,6 +362,8 @@ def main_inner() -> None:
     report = run_audit(repo_root, base)
     result = judge(report, thresholds, real_cov)
     result["base"] = base
+    # 耗时记录：本脚本进程启动到报告写出前的墙钟（不含 finally 里的 fallow 快照清理）
+    result["timing"] = {"total_wall_seconds": round(time.monotonic() - _T0, 1)}
     # head 锚（design.md §7 风险 3，与 coverage.json 同款对称处理）；解析失败写空串
     result["headCommit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root,
                                           capture_output=True, text=True).stdout.strip()

@@ -60,6 +60,18 @@ node 解析，原因见上 [HISTORICAL] #3）。未声明的包记 SKIP 并给�
       探针模式不自动传播。报告包条目带 downstream_of 字段标明联动来源。
 退出码：0 = pass；1 = fail（增量不足或测试失败）；2 = 工具错误（git 异常 / 记账不闭合 /
       all-SKIP 配置错误 / argv 参数错误 / HEAD==base 跑错位置且未显式传 --allow-same-commit）
+耗时记录：coverage.json 的 timing 节（total_wall_seconds + 逐包 wall_seconds / retried）
+是耗时预算对账（scripts/check-slow-tests.mjs --budgets）的墙钟证据来源；总墙钟从本
+脚本进程启动计到报告写出，不含调用方包装层。
+
+reportsDirectory 竞态自愈：vitest 的 coverage 临时目录是 <包>/coverage/.tmp；另一个
+vitest coverage 实例在同一包目录启动时会 rm -rf 整个 coverage 目录，本实例随后写
+.tmp 即 ENOENT（vitest 归一文案 "Something removed the coverage directory … multiple
+Vitests with the same coverage.reportsDirectory"）。命中该特征的失败包：清理 .tmp 残留
+后以 --no-file-parallelism 串行重跑一次（coverage-gate 内各包本就串行，冲突来自并行的
+另一入口，如 quality-gates 与 pr-lifecycle gate-suite 同时在同一 worktree 跑）；重跑仍
+失败按 FAIL 报出并指明核对并行 coverage 运行。只重跑这一类特征，其余失败不重试。
+
 产出：coverage.json（packages 增量口径 + files 全文件级真实覆盖率，后者供
       metrics-gate.py 替换 fallow 静态估算消费）。产物目录迁移过渡期（design.md §7
       风险 2）双写：新根 `~/.agents/skill-data/pr-review/<project-slug>/`（经
@@ -81,6 +93,15 @@ import time
 from pathlib import Path
 
 MIN_INCREMENTAL_DEFAULT = 80.0
+# 进程起点（coverage.json timing.total_wall_seconds 的起算点）
+_T0 = time.monotonic()
+# coverage reportsDirectory 竞态的错误特征：vitest 4.1.9 coverage 基类 normalizeCoverageFileError
+# 的归一文案，以及写 <reportsDirectory>/.tmp/coverage-N.json 时的原始 ENOENT
+COVERAGE_DIR_RACE_SIGNATURES = (
+    'multiple Vitests with the same "coverage.reportsDirectory"',
+    "Something removed the coverage directory",
+)
+COVERAGE_TMP_ENOENT_RE = re.compile(r"ENOENT[^\n]{0,200}?[\\/]\.tmp[\\/]coverage-\d+\.json")
 # S4 文件级增量门槛默认值（防单文件盲区被包百分比稀释，见 main() 内注释）
 MIN_FILE_INCREMENTAL_DEFAULT = 60.0
 FILE_GATE_MIN_LINES_DEFAULT = 8
@@ -387,8 +408,21 @@ def resolve_npx() -> str:
     sys.exit(2)
 
 
-def run_coverage(pkg_dir: Path, npx_cmd: str, flat_layout: bool = False) -> tuple[bool, str]:
-    """包内跑 vitest --coverage 产 lcov。返回 (ok, 说明)。
+def looks_like_coverage_dir_race(output: str) -> bool:
+    """vitest 输出是否命中 coverage reportsDirectory 竞态特征（见文件头「竞态自愈」段）。"""
+    return any(sig in output for sig in COVERAGE_DIR_RACE_SIGNATURES) or COVERAGE_TMP_ENOENT_RE.search(output) is not None
+
+
+def resolve_max_workers() -> int:
+    """vitest 并行度（run_coverage 注释的同名规则；timing 节登记实际取值）。"""
+    return int((os.environ.get("TAIJI_VITEST_MAX_WORKERS") or "3").strip() or "3")
+
+
+def run_coverage(pkg_dir: Path, npx_cmd: str, flat_layout: bool = False) -> tuple[bool, str, dict]:
+    """包内跑 vitest --coverage 产 lcov。返回 (ok, 说明, timing)。
+
+    timing = {wall_seconds, retried, race_detected}：本包 vitest 子进程墙钟（含竞态自愈
+    重跑的一次）与是否触发过自愈，写进 coverage.json 的 timing.packages 节。
 
     TAIJI_SKIP_REAL_PI=1 与 CI 同口径（TEST-STRATEGY §4 双轨设计）：真实 pi 子进程用例
     不在覆盖率测量目标内（慢且环境敏感，插桩开销下必超时），走 mock 双轨即可。
@@ -403,7 +437,7 @@ def run_coverage(pkg_dir: Path, npx_cmd: str, flat_layout: bool = False) -> tupl
     # 全部 worktree（含 main）共享，改这里即全局生效；coverage 门禁是降载场景不追求极限速度。
     # 同窗实测（renderer 全量 coverage）3 与 5 worker 墙钟持平，3 worker 下单文件套件耗时约低
     # 四成，vitest 默认 5s / 10s 预算余量更大。可用 TAIJI_VITEST_MAX_WORKERS 覆盖。
-    max_workers = (os.environ.get("TAIJI_VITEST_MAX_WORKERS") or "3").strip() or "3"
+    max_workers = str(resolve_max_workers())
     cmd = [
         npx_cmd, "vitest", "run", "--coverage",
         f"--maxWorkers={max_workers}",
@@ -424,12 +458,33 @@ def run_coverage(pkg_dir: Path, npx_cmd: str, flat_layout: bool = False) -> tupl
     # 工具链，避免 PATH 里残存的异版本 node 与解析出的 npx 版本错配
     env["PATH"] = f"{Path(npx_cmd).resolve().parent}:{env.get('PATH', '')}"
     debug(f"run_coverage: {' '.join(cmd)}  (cwd={pkg_dir})")
+    started = time.monotonic()
     proc = subprocess.run(cmd, cwd=pkg_dir, capture_output=True, text=True, env=env)
+    wall = time.monotonic() - started
+    timing = {"wall_seconds": round(wall, 1), "retried": False, "race_detected": False}
+    output = proc.stdout + proc.stderr
+    if proc.returncode != 0 and looks_like_coverage_dir_race(output):
+        # 竞态自愈（文件头「竞态自愈」段）：只对这一类特征清残留 + 串行重跑一次
+        timing["race_detected"] = True
+        print(f"WARN: {pkg_dir.name} 的 coverage 运行命中 reportsDirectory 竞态特征——"
+              f"清理 coverage/.tmp 残留后串行重跑一次（重跑仍失败 = 同 worktree 存在并行的 coverage 运行）",
+              file=sys.stderr)
+        shutil.rmtree(pkg_dir / "coverage" / ".tmp", ignore_errors=True)
+        started = time.monotonic()
+        proc = subprocess.run(cmd + ["--no-file-parallelism"], cwd=pkg_dir,
+                              capture_output=True, text=True, env=env)
+        wall += time.monotonic() - started
+        timing["retried"] = True
+        timing["wall_seconds"] = round(wall, 1)
+        if proc.returncode != 0:
+            return False, (f"测试失败（exit={proc.returncode}；reportsDirectory 竞态自愈重跑后仍失败——"
+                           f"确认同 worktree 没有并行的 coverage 运行，如 quality-gates 与 pr-lifecycle "
+                           f"gate-suite 同时跑）：\n{(proc.stdout + proc.stderr)[-800:]}"), timing
     if proc.returncode != 0:
-        return False, f"测试失败（exit={proc.returncode}）：\n{(proc.stdout + proc.stderr)[-800:]}"
+        return False, f"测试失败（exit={proc.returncode}）：\n{(proc.stdout + proc.stderr)[-800:]}", timing
     if not lcov.is_file():
-        return False, f"未产出 {lcov.relative_to(pkg_dir.parent)}"
-    return True, ""
+        return False, f"未产出 {lcov.relative_to(pkg_dir.parent)}", timing
+    return True, "", timing
 
 
 def parse_lcov(lcov_path: Path) -> dict[str, dict[int, int]]:
@@ -655,6 +710,8 @@ def main() -> None:
     report: dict[str, dict] = {}
     verdict = "pass"
     npx_cmd = resolve_npx()
+    # 耗时记录（coverage.json timing 节）：逐包 vitest 墙钟与是否触发过竞态自愈
+    pkg_timing: dict[str, dict] = {}
     # 全文件级真实覆盖率（repo 相对路径 → executable/hit/pct），供 Gate-1.5 metrics-gate
     # 替换 fallow 静态估算消费；仅 OK 包贡献（SKIP/FAIL 包无 lcov）
     file_cov: dict[str, dict] = {}
@@ -677,7 +734,10 @@ def main() -> None:
             report[pkg] = entry
             print(f"  SKIP {pkg}: {entry['note']}")
             continue
-        ok, err = run_coverage(pkg_dir, npx_cmd, flat_layout=pkg.startswith("resources/plugins/"))
+        ok, err, pkg_timing[pkg] = run_coverage(pkg_dir, npx_cmd, flat_layout=pkg.startswith("resources/plugins/"))
+        if pkg_timing[pkg]["race_detected"]:
+            print(f"TIMING {pkg}: coverage reportsDirectory 竞态自愈（{'重跑通过' if ok else '重跑仍失败'}），"
+                  f"墙钟 {pkg_timing[pkg]['wall_seconds']}s")
         if not ok:
             entry.update({"status": "FAIL", "reason": err})
             report[pkg] = entry
@@ -769,7 +829,10 @@ def main() -> None:
     out = {"verdict": verdict, "base": base, "headCommit": head_commit,
            "min_incremental": min_pct,
            "min_file_incremental": min_file_pct, "file_gate_min_lines": min_file_lines,
-           "packages": report, "files": file_cov, "unmeasured": unmeasured}
+           "packages": report, "files": file_cov, "unmeasured": unmeasured,
+           "timing": {"max_workers": resolve_max_workers(),
+                      "total_wall_seconds": round(time.monotonic() - _T0, 1),
+                      "packages": pkg_timing}}
     write_coverage_json(review_dirs, out)
     print(f"Gate-1.6 verdict={verdict}  min_incremental={min_pct}%  (base={base}, pkgs={len(report)})")
     for pkg, e in report.items():
