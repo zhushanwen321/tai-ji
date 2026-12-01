@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { deflateSync } from 'node:zlib'
+import { pathToFileURL } from 'node:url'
 
 import { pollUntil, readRuntimeLog } from './lib-conn-datasync.mjs'
 
@@ -86,7 +87,7 @@ function runtimeSamples(text) {
 }
 
 function isEventSample(sample) {
-  return sample.trigger === 'event' || sample.trigger === 'message-end'
+  return (sample.trigger === 'event' || sample.trigger === 'message-end') && sample.initMs === 0
 }
 
 export const meta = {
@@ -124,6 +125,9 @@ export const meta = {
 
 export async function run(ctx) {
   const { repo, protocol, instance, dataDir, ev, log } = ctx
+  const { tailReadSampleSegmentsConsistent, TAIL_READ_SAMPLE_ROUNDING_TOLERANCE_MS } = await import(
+    pathToFileURL(path.join(repo, 'e2e', 'chat-log', 'tail-read-sample.mjs')).href
+  )
   const baselineOut = process.env.TAIJI_VERIFY_TAIL_READ_BASELINE_OUT
   const baselineMode = baselineOut !== undefined
   const baselinePath = process.env.TAIJI_VERIFY_TAIL_READ_BASELINE ?? path.join(repo, 'docs', 'chat-log-filelog', 'baseline', 'resync-before.json')
@@ -270,11 +274,19 @@ export async function run(ctx) {
     }
 
     const allTailSamples = runtimeSamples(readRuntimeLog(dataDir))
-    const samples = allTailSamples.slice(tailSamplesBeforePrompt, tailSamplesAfterTurn).filter(isEventSample)
+    const eventWindowSamples = allTailSamples.slice(tailSamplesBeforePrompt, tailSamplesAfterTurn)
+    const samples = eventWindowSamples.filter(isEventSample)
+    const initSamples = eventWindowSamples.filter((sample) => sample.initMs > 0)
     const historyIdentitySamples = allTailSamples.slice(tailSamplesBeforeHistory, tailSamplesAfterHistory)
       .filter((sample) => sample.trigger === 'snapshot-identity' && sample.identityRequested === true)
     const historyIdentityLatency = summarizeSamples(historyIdentitySamples.map((sample) => sample.identityMs))
     ev.attach('tail-read-sample-window', JSON.stringify({ beforePrompt: tailSamplesBeforePrompt, afterTurn: tailSamplesAfterTurn, streaming: samples.length }))
+    ev.attach('tail-read-init-samples', JSON.stringify(initSamples, null, 2))
+    ev.assert('C: 初始化样本单列且不进入事件拍预算', samples.every((sample) => sample.initMs === 0), {
+      channel: 'C',
+      expected: '事件拍样本 initMs=0；首次全量扫描只记 initMs',
+      actual: `initSamples=${initSamples.length} eventInitSamples=${samples.filter((sample) => sample.initMs > 0).length}`,
+    })
     ev.attach('tail-read-top-samples', JSON.stringify([...samples].sort((a, b) => b.ms - a.ms).slice(0, 20), null, 2))
     ev.attach('history-identity-summary', JSON.stringify({
       count: historyIdentitySamples.length,
@@ -302,12 +314,10 @@ export async function run(ctx) {
       expected: `${HISTORY_SAMPLE_COUNT} 次 snapshot-identity 且 bytes>0`,
       actual: `samples=${historyIdentitySamples.length}`,
     })
-    ev.assert('C: 尾读 ms 仅累加 stat/identity/read/parse 分段', samples.every((sample) =>
-      ['statMs', 'identityMs', 'readMs', 'parseMs'].every((field) => Number.isFinite(sample[field]))
-      && Math.abs(sample.ms - (sample.statMs + sample.identityMs + sample.readMs + sample.parseMs)) < 0.002), {
+    ev.assert('C: 尾读 ms 仅累加 stat/identity/read/parse 分段', samples.every(tailReadSampleSegmentsConsistent), {
       channel: 'C',
-      expected: 'ms = statMs + identityMs + readMs + parseMs',
-      actual: '分段字段缺失或总和不一致',
+      expected: `ms 与四分段均在 3 位小数舍入容差 ${TAIL_READ_SAMPLE_ROUNDING_TOLERANCE_MS}ms 内`,
+      actual: '分段字段缺失或超出舍入容差',
     })
     ev.assert('C: 事件拍尾读 p99 < 2ms', tailBudget.p99Ms < 2, {
       channel: 'C', expected: '<2ms', actual: `${tailBudget.p99Ms.toFixed(3)}ms（samples=${samples.length}）`,
