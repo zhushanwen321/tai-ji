@@ -85,6 +85,10 @@ function runtimeSamples(text) {
   return samples
 }
 
+function isEventSample(sample) {
+  return sample.trigger === 'event' || sample.trigger === 'message-end'
+}
+
 export const meta = {
   id: 'chat-log-tail-read-budget',
   priority: 'P0',
@@ -106,7 +110,8 @@ export const meta = {
   provable: [
     '大于 256KB 的单行 toolResult 不进入尾读 JSON.parse，确认帧省略 entry',
     '尾读采样行区分 oversize 拍并记录 stat/read 耗时与读字节数',
-    '流式期尾读采样 p99 < 2ms',
+    '事件拍尾读采样 p99 < 2ms，空闲事件拍 bytes=0 且不重读 identity',
+    '显式 session.history 的 identity 核对单独采样',
     '含图工具结果仍在对话流显示',
     'session.history 往返 p95 不超过基线 p95 × 1.5',
   ],
@@ -247,11 +252,13 @@ export async function run(ctx) {
     })
 
     const historySamples = []
+    const tailSamplesBeforeHistory = runtimeSamples(readRuntimeLog(dataDir)).length
     for (let index = 0; index < HISTORY_SAMPLE_COUNT; index += 1) {
       const started = performance.now()
       await protocol.call('session.history', { sessionId }, { timeoutMs: 60_000 })
       historySamples.push(performance.now() - started)
     }
+    const tailSamplesAfterHistory = runtimeSamples(readRuntimeLog(dataDir)).length
     const latency = summarizeSamples(historySamples)
     writeJson(outPath, { scenario: meta.id, collectedAt: new Date().toISOString(), samplesMs: historySamples, ...latency })
     ev.attach('resync-latency', JSON.stringify(latency, null, 2))
@@ -263,9 +270,17 @@ export async function run(ctx) {
     }
 
     const allTailSamples = runtimeSamples(readRuntimeLog(dataDir))
-    const samples = allTailSamples.slice(tailSamplesBeforePrompt, tailSamplesAfterTurn)
+    const samples = allTailSamples.slice(tailSamplesBeforePrompt, tailSamplesAfterTurn).filter(isEventSample)
+    const historyIdentitySamples = allTailSamples.slice(tailSamplesBeforeHistory, tailSamplesAfterHistory)
+      .filter((sample) => sample.trigger === 'snapshot-identity' && sample.identityRequested === true)
+    const historyIdentityLatency = summarizeSamples(historyIdentitySamples.map((sample) => sample.identityMs))
     ev.attach('tail-read-sample-window', JSON.stringify({ beforePrompt: tailSamplesBeforePrompt, afterTurn: tailSamplesAfterTurn, streaming: samples.length }))
     ev.attach('tail-read-top-samples', JSON.stringify([...samples].sort((a, b) => b.ms - a.ms).slice(0, 20), null, 2))
+    ev.attach('history-identity-summary', JSON.stringify({
+      count: historyIdentitySamples.length,
+      bytes: historyIdentitySamples.reduce((sum, sample) => sum + sample.bytes, 0),
+      ...historyIdentityLatency,
+    }, null, 2))
     ev.attach('session-snapshot-count', String(protocol.events.filter((event) => event.type === 'session.snapshot').length))
     const oversizeSamples = samples.filter((sample) => sample.oversize === true)
     const tailBudget = summarizeSamples(samples.map((sample) => sample.ms))
@@ -275,10 +290,17 @@ export async function run(ctx) {
       actual: `samples=${samples.length} oversize=${oversizeSamples.length} maxOversizeBytes=${Math.max(0, ...oversizeSamples.map((sample) => sample.bytes))}`,
     })
     const idleSamples = samples.filter((sample) => sample.bytes === 0)
-    ev.assert('C: 空闲流式拍读 0 字节且不重读 identity', idleSamples.length > 0 && idleSamples.every((sample) => sample.identityMs === 0 && sample.readMs === 0), {
+    ev.assert('C: 空闲事件拍读 0 字节且不重读 identity', idleSamples.length > 0 && idleSamples.every((sample) =>
+      sample.identityRequested === false && sample.identityMs === 0 && sample.readMs === 0), {
       channel: 'C',
-      expected: 'bytes=0 的采样 identityMs=0、readMs=0',
+      expected: 'bytes=0 的事件拍 identityRequested=false、identityMs=0、readMs=0',
       actual: `idle=${idleSamples.length} identityReads=${idleSamples.filter((sample) => sample.identityMs > 0).length}`,
+    })
+    ev.assert('C: 显式 history identity 核对单独采样', historyIdentitySamples.length === HISTORY_SAMPLE_COUNT
+      && historyIdentitySamples.every((sample) => sample.bytes > 0 && Number.isFinite(sample.identityMs)), {
+      channel: 'C',
+      expected: `${HISTORY_SAMPLE_COUNT} 次 snapshot-identity 且 bytes>0`,
+      actual: `samples=${historyIdentitySamples.length}`,
     })
     ev.assert('C: 尾读 ms 仅累加 stat/identity/read/parse 分段', samples.every((sample) =>
       ['statMs', 'identityMs', 'readMs', 'parseMs'].every((field) => Number.isFinite(sample[field]))
@@ -287,7 +309,7 @@ export async function run(ctx) {
       expected: 'ms = statMs + identityMs + readMs + parseMs',
       actual: '分段字段缺失或总和不一致',
     })
-    ev.assert('C: 尾读采样 p99 < 2ms', tailBudget.p99Ms < 2, {
+    ev.assert('C: 事件拍尾读 p99 < 2ms', tailBudget.p99Ms < 2, {
       channel: 'C', expected: '<2ms', actual: `${tailBudget.p99Ms.toFixed(3)}ms（samples=${samples.length}）`,
     })
 
