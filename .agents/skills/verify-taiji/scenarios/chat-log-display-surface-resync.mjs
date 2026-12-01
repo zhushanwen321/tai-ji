@@ -15,10 +15,8 @@
  *
  * 六类与各自的 DOM / 记录覆盖面（对账表归类）：
  *   1. skill 注入提示行 —— 用**失效** skill name 走 `skill_missing` 降级分支（成功注入按
- *      D8 契约静默零记录，成功面没有可断言的提示行）。DOM 内联行（SkillNoticeInline）对含
- *      `<taiji-skill/>` 的发送文本结构性不可达（skill-input-marker-pollution 裁决：该文本不
- *      走投递标记 → publishSkillNotices 提取不到 clientUuid → 无内联锚），覆盖面断在 runtime
- *      `notice{kind:'skill'}` 记录侧（对账表 SkillNoticeInline 行归类「记录（新）」）。
+ *      D8 契约静默零记录）。两次发送分别覆盖原始 <taiji-skill/> 文本与可见文本无标记的
+ *      skill chip；两条 notice 均断言 afterOrdinal、DOM 内联行与切回后的位置。
  *   2. composer bash 执行行 —— `message.bash` RPC（用户输入框直发 `!` 命令的协议层入口），
  *      bashResult 落 `entry(bash_execution)` 记录 → BashOutputBlock（testid=bash-output-block）。
  *   3. dispatching 窗口点停止的「已停止：回复尚未开始」提示行 —— 发送后立即点停止（回合尚无
@@ -101,6 +99,7 @@ export const meta = {
     responses: [
       // step 1 = skill 注入提示面的回合（纯文本，落成后供切走切回对账）
       { text: 'DS-TEXT-1 skill 提示面的回合：本回合只负责把失效 skill 的 notice 记录带进场。', stopReason: 'stop' },
+      { text: 'DS-TEXT-2 skill chip 提示面的回合：可见 prompt 无标记，发送序列化仍走 skill_missing。', stopReason: 'stop' },
       // step 2/3 = 变更集面的回合（write 工具 → file_changes 记录 → 变更集卡）
       {
         thinking: 'DS-THINK-3 变更集面：先写一个文件，再看变更集卡是否随记录可得。',
@@ -140,7 +139,6 @@ export const meta = {
     '每次切回的快照来自 runtime 日志（新的 reason=switch-back 重同步诊断记录）',
   ],
   notProvable: [
-    'skill 注入提示的 DOM 内联行（SkillNoticeInline）：含 `<taiji-skill/>` 的发送文本按 skill-input-marker-pollution 裁决不走投递标记，publishSkillNotices 提取不到 clientUuid → 无内联锚；覆盖面断在 runtime notice{kind:skill} 记录侧（api.md 对账表该行归类「记录（新）」；toast 是 8s 瞬态面不立断言）',
     'skill 成功注入的提示行（D8 契约：成功静默，runtime 不产 notice）：本剧本覆盖面改用失效 skill',
     'fork 分支状态翻转行（running→done/error 的衍生反馈行）：UI 本地态派生自全局 config.sessions，无 session 归属不进日志（api.md 对账表 ForkNotice 行登记「不可得（接受）」）',
     '「正在执行 bash」活动条的执行中计时（UI 本地态时钟）：只断执行态记录 bash_start 的存在性，不断秒表',
@@ -331,12 +329,31 @@ export async function run(ctx) {
         stopped: noticeRecordsOf(dump.notices, 'turn-stopped').length,
         fork: noticeRecordsOf(dump.notices, 'fork').length,
         skillAfterOrdinal: skillNotices[0]?.afterOrdinal,
+        skillAfterOrdinals: skillNotices.map((notice) => notice.afterOrdinal),
         skillKeys: skillNotices.map((notice) => notice.key),
         skillUserOrdinal: skillUserConfirm?.ordinal,
         fileChanges: (dump.fileChanges ?? []).length,
         watermark: dump.watermark,
       }
     }
+
+    // notice.append：已建立尾读状态时回执带 sessionId/afterOrdinal；未知会话拒绝且不产记录。
+    const appendWatermark = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
+    const appendReceipt = await protocol.call('notice.append', {
+      sessionId: sidA, kind: 'mobile-action', text: 'DS mobile action receipt',
+    }, { timeoutMs: 60_000 })
+    ev.assert('C: notice.append reply 带 sessionId 与当前水位', appendReceipt?.sessionId === sidA
+      && appendReceipt?.afterOrdinal === appendWatermark && typeof appendReceipt?.key === 'string', {
+      channel: 'C', expected: `sessionId=${sidA} afterOrdinal=${appendWatermark}`, actual: JSON.stringify(appendReceipt),
+    })
+    const unknownSid = '00000000-0000-4000-8000-000000000000'
+    const appendError = await protocol.call('notice.append', {
+      sessionId: unknownSid, kind: 'mobile-action', text: 'must not be recorded',
+    }, { timeoutMs: 60_000 }).then(() => null).catch((error) => error)
+    ev.assert('C: 尾读未建立时 notice.append 返回错误且不产记录', appendError?.code === 'notice_append_log_unavailable'
+      && appendError?.evidence?.errorPayload?.sessionId === unknownSid, {
+      channel: 'C', expected: 'NOTICE_APPEND_LOG_UNAVAILABLE + sessionId', actual: JSON.stringify(appendError?.evidence ?? null),
+    })
 
     // ── 段 2：面 ① skill 注入提示（失效 skill → notice{skill} 记录）──────────
     const skillWatermarkBefore = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
@@ -374,6 +391,63 @@ export async function run(ctx) {
       expected: `afterOrdinal < userOrdinal(${recSkillBack.skillUserOrdinal})`,
       actual: `afterOrdinal=${recSkillLive.skillAfterOrdinal}`,
     })
+
+    // 第二次发送走 skill chip：可见 prompt 不含 <taiji-skill/> 字面量，序列化后仍是同一
+    // skill_missing 分支。失效 skill 不在真实候选列表，故只注入 chip DOM，发送仍走产品路径。
+    const skillChipWatermark = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
+    const since2 = protocol.events.length
+    await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
+    await page.evaluate((name) => {
+      const editor = document.querySelector('[data-testid="composer-box"] [contenteditable="true"]')
+      if (editor === null) throw new Error('composer editor missing')
+      const chip = document.createElement('span')
+      chip.className = 'slash-chip'
+      chip.contentEditable = 'false'
+      chip.dataset.chipType = 'skill'
+      chip.dataset.chipName = name
+      const label = document.createElement('span')
+      label.className = 'chip-label'
+      label.textContent = name
+      chip.appendChild(label)
+      editor.appendChild(chip)
+      editor.appendChild(document.createTextNode(' '))
+    }, MISSING_SKILL_NAME)
+    await page.keyboard.type('DS-PROMPT-2 skill chip 提示面的回合。', { delay: 15 })
+    const visiblePromptHasMarker = await page.evaluate(() =>
+      document.querySelector('[data-testid="composer-box"] [contenteditable="true"]')?.textContent?.includes('<taiji-skill') ?? false,
+    )
+    ev.assert('A: 第二次 skill 提示的可见 prompt 不带 <taiji-skill/> 标记', !visiblePromptHasMarker, {
+      channel: 'A', expected: '可见文本无 skill 标记', actual: visiblePromptHasMarker,
+    })
+    await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
+    await pollBody(page, (h) => h.includes('DS-TEXT-2'), { timeoutMs: 120_000, label: 'skill chip 回合正文流式启动' })
+    const end2 = await protocol.waitTurnEnd(sidA, { since: since2, timeoutMs: 240_000 })
+    ev.assert('B: skill chip 回合正常落成', end2.ok === true, {
+      channel: 'B', expected: 'message.complete 非 error', actual: `${end2.type}`,
+    })
+    const recSkillChip = await sampleRecords()
+    ev.assert('C: 第二次发送同样产 skill_missing 记录且 afterOrdinal 取发送前水位', recSkillChip.skill === 2
+      && recSkillChip.skillAfterOrdinals[1] === skillChipWatermark, {
+      channel: 'C', expected: `skill=2 afterOrdinal=${skillChipWatermark}`, actual: JSON.stringify(recSkillChip),
+    })
+    await scrollMessageStream(page, 'top')
+    const skillInlineCount = await pollUntil(
+      async () => {
+        const count = await countSystemNoticeText(page, MISSING_SKILL_NAME)
+        return count === 2 ? count : null
+      },
+      { timeoutMs: 60_000, intervalMs: 250, label: '两条 skill 提示 DOM 内联行恰在场' },
+    ).then((count) => count).catch(() => -1)
+    ev.assert('A: 两条 skill_missing 提示均有 DOM 内联行且各恰一条', skillInlineCount === 2, {
+      channel: 'A', expected: 2, actual: skillInlineCount,
+    })
+    await switchAwayAndBack('skill-chip')
+    const recSkillChipBack = await sampleRecords()
+    ev.assert('C: skill chip 提示切回后仍两条且不重定位', recSkillChipBack.skill === 2
+      && recSkillChipBack.skillAfterOrdinals[1] === skillChipWatermark, {
+      channel: 'C', expected: `skill=2 afterOrdinal=${skillChipWatermark}`, actual: JSON.stringify(recSkillChipBack),
+    })
+    log('SKILL_NOTICE_DOM_OK')
 
     // ── 段 3：面 ② composer bash 执行行（message.bash → bash_execution 记录）───
     const bashSince = protocol.events.length

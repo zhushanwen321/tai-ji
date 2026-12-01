@@ -729,13 +729,13 @@ export async function run(ctx) {
       'model_change（model_select 路径）',
       `model.switch faux-1 → faux-1-reasoning（文件侧 ${branchEntries.filter((e) => e.type === 'model_change').length} 条；日志侧 ${dump.confirms.filter((r) => (entryBodyOf(r))?.type === 'model_change').length} 条）`,
       '参与（真实变化 → 模型切换 system 行）',
-      '不排除（_recordSelection 路径才排除；本剧本非 virtual model 会话，切换必经 model_select）',
+      '不排除（model_change 全部进入确认与重放）',
     )
     push(
       'custom_message 通知族（background-bash）',
       `bash 工具 background:true → 退出通知（customType=${BG_BASH_CUSTOM_TYPE}）`,
       '参与（custom_message entry → system 消息）',
-      '不排除（custom_message 与 custom 是两种 entry 类型，排除清单只列 custom）',
+      '不排除（custom_message 与 custom 均进入确认与重放）',
     )
     push(
       'bash_execution',

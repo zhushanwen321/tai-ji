@@ -25,6 +25,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pollUntil } from './lib-conn-datasync.mjs'
 
 
 let page0 = null
@@ -239,16 +240,15 @@ export async function run(ctx) {
 
     // 进度 chip 随第一批 thinking delta 到达（40 tps ≈ 25ms 一拍）——轮询而非一次性快照，
     // 防「行刚可见、首批增量未到」的竞态把红灯判成缺陷。
-    const progressDeadline = Date.now() + 30_000
-    let progressText = ''
-    for (;;) {
-      progressText = await page.evaluate(
-        () => document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
-      )
-      if (progressText !== '') break
-      if (Date.now() >= progressDeadline) break
-      await page.waitForTimeout(200)
-    }
+    const progressText = await pollUntil(
+      async () => {
+        const text = await page.evaluate(
+          () => document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
+        )
+        return text !== '' ? text : null
+      },
+      { timeoutMs: 30_000, intervalMs: 200, label: '思考进度 chip 文本到场' },
+    ).then((text) => text).catch(() => '')
 
     const progressEvents = protocol.events.slice(since)
       .filter((event) => event.type === 'message.delta_batch' && event.payload?.sessionId === sid)

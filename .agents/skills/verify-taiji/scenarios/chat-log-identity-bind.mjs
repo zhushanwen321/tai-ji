@@ -148,7 +148,7 @@ export async function run(ctx) {
   const page = await instance.page()
   const gotchas = [
     'faux 每 assistant 轮消费一个 step；stopReason toolUse 执行工具后开下一轮，stop 终止回合',
-    'u- 形态标记只由 renderer 的 needsBackfill 分支追加（消息含非 text/slash segment 时）——纯文本 prompt 只有内核裸标记，live user key 退化为 m-<uuid>；故本剧本用 `$` 文件引用 chip 造出 file segment',
+    'live user key 由 delivery 提交侧按剥离标记后的内容摘要登记，重载 key 由 taiji.client-msg-id custom entry 提供；`$` 文件引用 chip 覆盖多段内容',
     'pi 会话文件按「文件名含 sessionId」递归查找（pi 文件名带毫秒时间戳前缀，不按精确名）',
     'DOM 不暴露消息 id：用户气泡 key 同值判定走 segments.json sidecar 的 clientUuid',
   ]
