@@ -47,9 +47,10 @@ usage: |
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 本层只做承载形态转换；白名单校验与类型 fail-fast 全部由公共体参数段接管（单一权威，
 // 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 args。
-// args 对象由 pi worker 预注入（与 $ARGS 同源、可写）——本壳不再重复声明（引擎注入段
-// 已含同名 const，重复声明 = SyntaxError；2026-11-30 引擎兼容修复），下方转换块直接
-// 在预注入对象上覆写规范化值。
+// args 绑定（2026-12-01 修复）：引擎 2026-11-30 起已删除 args 宿主别名（$ARGS 是唯一参数
+// 契约，见 subagent-core worker-script-builder），本壳自行从 $ARGS 建立绑定——模板段与
+// 公共体均经 `args.xxx` 消费参数；别名已删，顶层 const args 不再有重声明冲突。
+const args = {}; // 不透传 $ARGS 本体：引擎在其上附带 _runId 内部字段，透传撞公共体参数白名单；下方转换块只拷已知键
 const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
