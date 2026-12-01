@@ -3,9 +3,9 @@
  *
  * 场景：faux 实例低速流式（TAIJI_FAUX_TPS 固定）长回合生成中切到另一 session 再切回；
  * 断言对话流不重复、轮头 outputTokens = 各 step 之和（非 2 倍）、在飞消息仍在且流继续；
- * 回合结束后重开 session 对话流一致（live ≡ reload）；runtime 日志侧证明快照来自 runtime
- * 日志（切回期间无 get_entries、无 epoch 0 文件直读回退、有 reason=switch-back 的重同步
- * 诊断记录）。覆盖面含 bash 执行行与 skill 注入提示行。
+ * 回合结束后重开 session 对话流一致（live ≡ reload）；runtime 日志侧证明快照来自 pi
+ * 会话文件（切回期间无 get_entries、快照 watermark 等于文件行号减一、有 reason=switch-back
+ * 的重同步诊断记录）。覆盖面含 bash 执行行与 skill 注入提示行。
  *
  * 断言口径（宿主裁决 2026-11-29，docs/chat-log/t1-rootcause.md §4 F1/F2/F3）：
  * - F1 折叠形态按**折叠态 + 展开态两步**立：折叠是现行产品形态（chat-turn-fold-redesign
@@ -17,7 +17,7 @@
  * - F3 skill 覆盖面改用**失效 skill**（不存在的 name → `skill_missing` 降级分支）：成功注入
  *   按 D8 契约静默不产提示行，成功面没有可断言的 DOM 行。
  *
- * 退出标记（acceptance 预期列）：SWITCH_BACK_NO_DUPLICATE / SNAPSHOT_FROM_LOG。
+ * 退出标记（acceptance 预期列）：SWITCH_BACK_NO_DUPLICATE / SNAPSHOT_FROM_FILE / ALIAS_STABLE。
  *
  * 装配与形态依据：
  * - faux 通道（SKILL.md §1.1）：`meta.faux` 声明式响应脚本 + tps 流控；
@@ -91,13 +91,13 @@ export const meta = {
     '轮头已生成 tokens = 日志侧各 assistant usage.outputTokens 之和（非 2 倍）',
     '切回瞬间在飞消息仍在且正文继续增长（流未重启）',
     '回合结束后切走再切回，对话流哨兵序与 session.history 快照一致（live ≡ reload）',
-    '切回期间 runtime 无 get_entries 调用、无 epoch 0 文件直读回退、有 reason=switch-back 重同步诊断记录',
+    '切回期间 runtime 无 get_entries 调用、快照 watermark 等于文件行号减一、pathVersion.n 不变、有 reason=switch-back 重同步诊断记录',
     'bash 执行行切回后仍在且容器级计数 = 1（command/output 双元素不计为两份）',
     '失效 skill 注入提示在场（skill_missing 降级分支 → notice{kind:skill} 记录，成功注入按 D8 静默零记录）',
     '失效 skill 注入的 notice{kind:skill} 记录切回后仍在且恰一条（不重复）',
   ],
   notProvable: [
-    '「切回期间无会话文件读取」的文件系统级证明（无文件读审计点）：本剧本以「无 get_entries + 诊断记录 epoch≥1/watermark>0 + logDump 非空」三证据反证快照来自 runtime 日志，不做 strace 级取证',
+    '「切回期间无会话文件读取」的文件系统级证明（无文件读审计点）：本剧本以「无 get_entries + 快照 watermark 与文件行号对拍 + pathVersion/leafEntryId 诊断字段」反证快照来自文件，不做 strace 级取证',
     'skill 成功注入的提示行（D8 契约：成功静默，runtime 不产 notice）：本剧本覆盖面改用失效 skill，成功面无 DOM 行可断',
     'skill 注入提示的 DOM 面（toast / skill-notice-inline 内联行）：含 `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚；本剧本的 skill 覆盖面断在 runtime notice{kind:skill} 记录上（api.md 对账表 SkillNoticeInline 行归类「记录（新）」），toast 是 8s 瞬态面不立断言（会为等它吃掉流式窗口）',
     'turn 展开态跨快照保持（回合稳定键随首条消息身份重算）：展开态由剧本在每次断言前重新点开，不把「展开态自己记住」当契约',
@@ -285,8 +285,30 @@ export async function run(ctx) {
 
     // ── 段 4：切回（窗口起点 = 点击前的 runtime 日志长度）────────────────
     const logLenBeforeSwitchBack = readRuntimeLog(dataDir).length
+    const sessionFile = createdA.session?.sessionFile
+    if (typeof sessionFile !== 'string' || !fs.existsSync(sessionFile)) {
+      throw new Error(`session.create 未返回可读 sessionFile，无法对拍文件行号：${String(sessionFile)}`)
+    }
+    const fileLineCount = () => fs.readFileSync(sessionFile, 'utf8').split('\n').filter((line) => line.trim() !== '').length
+    const beforeSwitchHistory = await protocol.call('session.history', { sessionId: sidA, reason: 'switch-back' }, { timeoutMs: 60_000 })
     await clickSessionItem(ui, 'chatlog-A')
     await pollBody(page, (h) => h.includes('SWB-TEXT-1'), { timeoutMs: 60_000, label: '切回后 A 的正文回场' })
+    const afterSwitchHistory = await protocol.call('session.history', { sessionId: sidA, reason: 'switch-back' }, { timeoutMs: 60_000 })
+    const linesAtSnapshot = fileLineCount()
+    ev.assert('C: 切回快照 watermark = 文件行数 - 1', Number(afterSwitchHistory.watermark) === linesAtSnapshot - 1, {
+      channel: 'C', expected: linesAtSnapshot - 1, actual: `${afterSwitchHistory.watermark}（文件行数=${linesAtSnapshot}）`,
+    })
+    ev.assert('C: 切回前后 pathVersion.n 不变', afterSwitchHistory.pathVersion?.n === beforeSwitchHistory.pathVersion?.n, {
+      channel: 'C', expected: beforeSwitchHistory.pathVersion?.n, actual: afterSwitchHistory.pathVersion?.n,
+    })
+    ev.assert('C: 切回快照 inflight.state = known-present', afterSwitchHistory.inflight?.state === 'known-present', {
+      channel: 'C', expected: 'known-present', actual: afterSwitchHistory.inflight?.state,
+    })
+    const idsBefore = (beforeSwitchHistory.messages ?? []).map((message) => message.id)
+    const idsAfter = (afterSwitchHistory.messages ?? []).map((message) => message.id)
+    ev.assert('C: 切回前后消息 id 列表一致（键别名稳定）', JSON.stringify(idsAfter) === JSON.stringify(idsBefore), {
+      channel: 'C', expected: `${idsBefore.length} 个稳定 id`, actual: `${idsAfter.length} 个 id`,
+    })
     ev.step({ step: 'ui.switch.back', channel: 'A', exitCode: 0, stats: { logLenBeforeSwitchBack } })
 
     // 在飞消息仍在：切回瞬间应能看到流式中的正文（活动条 / 进行中标记）
@@ -327,8 +349,7 @@ export async function run(ctx) {
     const getEntriesInWindow = [...windowLog.matchAll(/\[rpc\] send: type=get_entries/g)].length
     const resyncLines = [...windowLog.matchAll(/\[chat-log\] resync session\.history \{[\s\S]*?\n/g)].map((m) => m[0])
     const historyLines = resyncLines.length
-    const switchBackLine = resyncLines.find((l) => l.includes('"reason":"switch-back"'))
-    const epochZeroLine = resyncLines.find((l) => /"epoch":0[,\s}]/.test(l))
+    const switchBackLine = resyncLines.find((l) => /(?:"reason"|reason):\s*"switch-back"/.test(l))
     ev.assert('C: 切回期间无 get_entries 调用（不拉 pi entry 树）', getEntriesInWindow === 0, {
       channel: 'C', expected: 0, actual: getEntriesInWindow,
     })
@@ -337,18 +358,27 @@ export async function run(ctx) {
       expected: "[chat-log] resync session.history { reason: 'switch-back', ... }",
       actual: switchBackLine ? switchBackLine.split('\n')[0] : `窗口内 ${historyLines} 条 history 诊断记录`,
     })
-    ev.assert('C: 切回快照来自日志（诊断记录 epoch≥1 / watermark>0，零 epoch 0 文件直读回退）', Boolean(switchBackLine) && !epochZeroLine, {
+    ev.assert('C: 切回诊断记录带 watermark/pathVersion/leafEntryId', Boolean(switchBackLine)
+      && /(?:"watermark"|watermark):/.test(switchBackLine)
+      && /(?:"pathVersion"|pathVersion):/.test(switchBackLine)
+      && /(?:"leafEntryId"|leafEntryId):/.test(switchBackLine), {
       channel: 'C',
-      expected: 'switch-back 行 epoch≥1 且窗口内无 epoch 0 回退',
-      actual: epochZeroLine ? '出现 epoch 0 回退' : '无回退',
+      expected: 'watermark + pathVersion + leafEntryId',
+      actual: switchBackLine ? switchBackLine.split('\n')[0] : '(无 switch-back 诊断)',
+    })
+    ev.assert('C: 协议连接无 message.epoch 帧', protocol.events.slice(since).every((event) => event.type !== 'message.epoch'), {
+      channel: 'C', expected: 0, actual: protocol.events.slice(since).filter((event) => event.type === 'message.epoch').length,
     })
     ev.attach('switch-back-window-log', windowLog.split('\n').filter((l) => /chat-log|rpc\] send/.test(l)).join('\n'))
 
-    // logDump 侧第二证据：日志驻留记录非空 + epoch≥1
+    // logDump 侧第二证据：确认序列覆盖文件行且 ordinal 唯一。
     const dump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
-    const dumpRecords = Array.isArray(dump.records) ? dump.records : []
-    ev.assert('C: session.logDump 证明 runtime 日志已种子化（记录非空 + epoch≥1）', dumpRecords.length > 0 && Number(dump.epoch) >= 1, {
-      channel: 'C', expected: 'records>0 且 epoch>=1', actual: `records=${dumpRecords.length} epoch=${dump.epoch} watermark=${dump.watermark}`,
+    const dumpConfirms = Array.isArray(dump.confirms) ? dump.confirms : []
+    const confirmOrdinals = dumpConfirms.map((entry) => entry.ordinal)
+    const fileOrdinals = new Set(Array.from({ length: fileLineCount() }, (_, index) => index))
+    ev.assert('C: session.logDump 确认序号唯一且 ⊆ 文件行号', confirmOrdinals.length === new Set(confirmOrdinals).size
+      && confirmOrdinals.every((ordinal) => fileOrdinals.has(ordinal)), {
+      channel: 'C', expected: '唯一序号且均为文件行号', actual: `confirms=${confirmOrdinals.length} unique=${new Set(confirmOrdinals).size}`,
     })
 
     // ── 段 6：等回合结束 ───────────────────────────────────────────────
@@ -362,11 +392,11 @@ export async function run(ctx) {
     // notice{kind:'skill'} 记录（成功注入按 D8 静默、零记录——这正是覆盖面改用失效 skill
     // 的理由）。断言点放在回合落成后：notice 在 prompt 受理后发布，此刻必已在日志里，
     // 且不占流式窗口（切走必须赶在首段正文写完前，见段 3）。
-    const skillNoticeRecordsOf = (records) => (Array.isArray(records) ? records : []).filter(
+    const skillNoticeRecordsOf = (dump) => (Array.isArray(dump?.notices) ? dump.notices : Array.isArray(dump?.records) ? dump.records : []).filter(
       (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
     )
     const earlyDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
-    const earlySkillNotices = skillNoticeRecordsOf(earlyDump.records)
+    const earlySkillNotices = skillNoticeRecordsOf(earlyDump)
     ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, earlySkillNotices.length === 1 && earlySkillNotices[0].payload?.details?.reason === 'skill_missing' && (earlySkillNotices[0].payload?.details?.skills ?? []).includes(MISSING_SKILL_NAME), {
       channel: 'A',
       expected: `1 条 notice{skill}，reason=skill_missing，skills 含 ${MISSING_SKILL_NAME}`,
