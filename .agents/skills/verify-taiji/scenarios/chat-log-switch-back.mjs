@@ -285,7 +285,11 @@ export async function run(ctx) {
 
     // ── 段 4：切回（窗口起点 = 点击前的 runtime 日志长度）────────────────
     const logLenBeforeSwitchBack = readRuntimeLog(dataDir).length
-    const sessionFile = createdA.session?.sessionFile
+    let sessionFile = createdA.session?.sessionFile
+    if (typeof sessionFile !== 'string') {
+      const listed = await protocol.call('session.list', {}, { timeoutMs: 60_000 })
+      sessionFile = (listed.groups ?? []).flatMap((group) => group.sessions ?? []).find((item) => item.id === sidA)?.sessionFile
+    }
     if (typeof sessionFile !== 'string' || !fs.existsSync(sessionFile)) {
       throw new Error(`session.create 未返回可读 sessionFile，无法对拍文件行号：${String(sessionFile)}`)
     }
@@ -344,7 +348,7 @@ export async function run(ctx) {
       channel: 'A', expected: `> ${lenAtBack}`, actual: grew ? 'grew' : 'no growth',
     })
 
-    // ── 段 5：切回窗口的 runtime 日志取证（SNAPSHOT_FROM_LOG）────────────
+    // ── 段 5：切回窗口的 runtime 日志取证（SNAPSHOT_FROM_FILE）────────────
     const windowLog = readRuntimeLog(dataDir).slice(logLenBeforeSwitchBack)
     const getEntriesInWindow = [...windowLog.matchAll(/\[rpc\] send: type=get_entries/g)].length
     const resyncLines = [...windowLog.matchAll(/\[chat-log\] resync session\.history \{[\s\S]*?\n/g)].map((m) => m[0])
@@ -479,8 +483,8 @@ export async function run(ctx) {
       expected: TEXT_SENTINELS.join(' → '),
       actual: reloadOrder.join(' → ') || '(空)',
     })
-    ev.assert('C: session.history 快照来自日志（epoch≥1 / watermark>0）', Number(history.epoch) >= 1 && Number(history.watermark) > 0, {
-      channel: 'C', expected: 'epoch>=1 且 watermark>0', actual: `epoch=${history.epoch} watermark=${history.watermark}`,
+    ev.assert('C: session.history 快照来自文件（watermark 与行号对拍 + pathVersion 在场）', Number(history.watermark) === fileLineCount() - 1 && Boolean(history.pathVersion), {
+      channel: 'C', expected: `watermark=${fileLineCount() - 1} 且 pathVersion 在场`, actual: `watermark=${history.watermark} pathVersion=${JSON.stringify(history.pathVersion)}`,
     })
 
     // ── 段 9：bash 执行行 + 失效 skill 注入提示行（切回后仍在、不重复）────────
@@ -516,7 +520,7 @@ export async function run(ctx) {
     // records 回放可得（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）；DOM 内联行
     // 本形态结构性不可达（段 2.5 注释），不重复由记录条数承担。
     const finalDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
-    const skillNoticeRecords = skillNoticeRecordsOf(finalDump.records)
+    const skillNoticeRecords = skillNoticeRecordsOf(finalDump)
     ev.assert('A: 失效 skill 注入提示切回后仍在且不重复（notice{kind:skill} 记录恰一条）', skillNoticeRecords.length === 1, {
       channel: 'A',
       expected: 1,
@@ -545,21 +549,19 @@ export async function run(ctx) {
     ev.attach('dom-shape', JSON.stringify(domShape, null, 2))
     ev.attach('logDump-summary', JSON.stringify({
       sid: sidA,
-      epoch: dump.epoch,
       watermark: dump.watermark,
-      anchorEntryId: dump.anchorEntryId,
-      records: dumpRecords.length,
-      kinds: dumpRecords.reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
+      pathVersion: dump.pathVersion,
+      leafEntryId: dump.leafEntryId,
+      confirms: dumpConfirms.length,
+      aliases: (dump.aliases ?? []).length,
       expectedTokens,
       shownTokens,
       skillNoticeRecords: skillNoticeRecords.length,
       bashRows: bashAfter.rows,
     }, null, 2))
-    // F4 空种子补锚的观测面：快照出口的锚（切快照时派生，取自段 8 的 history reply）
-    // 与日志登记的锚（logDump 所见，空种子恒 null）对照
     ev.attach('anchor-probe', JSON.stringify({
-      snapshotAnchorEntryId: history.anchorEntryId ?? null,
-      logDumpAnchorEntryId: dump.anchorEntryId,
+      snapshotLeafEntryId: history.leafEntryId ?? null,
+      logDumpLeafEntryId: dump.leafEntryId,
       firstMessageFileSideId: (() => {
         const first = (history.messages ?? [])[0]
         return first === undefined ? null : (first.piEntryId ?? first.id)
@@ -567,7 +569,8 @@ export async function run(ctx) {
     }, null, 2))
 
     log('SWITCH_BACK_NO_DUPLICATE')
-    log('SNAPSHOT_FROM_LOG')
+    log('SNAPSHOT_FROM_FILE')
+    log('ALIAS_STABLE')
     return { uncovered: [], gotchas }
   } catch (e) {
     try {

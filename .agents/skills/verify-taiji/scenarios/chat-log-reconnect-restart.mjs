@@ -9,8 +9,7 @@
  * 断言（acceptance T2 行）：
  *   - 重连后对话流无重复（每个哨兵恰好一份）
  *   - isGenerating：流式中 true（停止位在场）/ 结束后 false（停止位消失）
- *   - epoch 已翻转且投影整体替换（logDump 出现 reason=runtime-restart 的 epoch 记录）
- *   - 重启后日志重新种子且 seq 从 1 起
+ *   - pathVersion.instance 跨 runtime 重启必变；新快照 watermark 不低于旧值且等于文件行号减一
  *   - 诊断记录 reason=runtime-restart（重启形态）/ reconnect（重连形态）
  *   - 崩溃恢复横幅：runtime 重启后不复活（一次性通知语义）；同进程重连后仍在
  *   - 失效 skill 注入提示：notice{kind:'skill'} 记录同进程重连后仍在（DOM 内联行对含
@@ -30,12 +29,12 @@
  * 自动重启——SIGKILL 后 supervisor 广播 `runtime-failed` 并等用户手动重试（连接屏
  * `runtime-retry-btn` → IPC runtime-restart → supervisor.restartRuntime）。本剧本按现行
  * 契约立断言：崩溃广播与「无自动重启」→ failed 屏 → 剧本代用户点重试 → 回到 connected →
- * 新进程 reattach 重种子（epoch 翻转 / seq 从 1 / 诊断 reason=runtime-restart）→ 投影整体
+ * 新进程从文件长度建立游标（pathVersion.instance 换代、watermark 单调）→ 投影整体
  * 替换零重复 → 一次性通知（崩溃横幅）不复活。在飞回合随 runtime 死亡：其正文从未落 pi
  * 文件（assistant entry 在 message_end 才 append），重启后投影 = 文件真值，故该回合哨兵
  * 计数 0 是正确终态（不断言其复活）。
  *
- * 退出标记（acceptance 预期列）：RECONNECT_NO_DUPLICATE / EPOCH_FLIPPED。
+ * 退出标记（acceptance 预期列）：RECONNECT_NO_DUPLICATE / W_MONOTONIC。
  *
  * 装配与驱动依据：
  * - faux 通道（SKILL.md §1.1）+ TAIJI_FAUX_TPS 拉长流式窗口；
@@ -83,8 +82,8 @@ const SENTINEL_KILLED_INFLIGHT = 'RST-TEXT-2'
 const MISSING_SKILL_NAME = 'chat-log-probe-missing'
 
 /** notice{kind:'skill'} 记录过滤（F3 覆盖面：runtime 记录侧，DOM 内联行本形态不可达，见头注）。 */
-function skillNoticeRecordsOf(records) {
-  return (Array.isArray(records) ? records : []).filter(
+function skillNoticeRecordsOf(dump) {
+  return (Array.isArray(dump?.notices) ? dump.notices : Array.isArray(dump?.records) ? dump.records : []).filter(
     (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
   )
 }
@@ -92,7 +91,7 @@ function skillNoticeRecordsOf(records) {
 export const meta = {
   id: 'chat-log-reconnect-restart',
   priority: 'P0',
-  title: 'T2：WS 断连重连 + runtime 重启——零重复 / epoch 翻转 / 诊断 reason / 一次性通知语义',
+  title: 'T2：WS 断连重连 + runtime 重启——零重复 / pathVersion 换代 / 诊断 reason / 一次性通知语义',
   covers: ['chat.send', 'chat.stream', 'session.history', 'chat.reload-equiv', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 540,
@@ -124,8 +123,8 @@ export const meta = {
       {
         thinking: 'RST-THINK-3 runtime 重启形态的思考：这段同样拉长，供杀 runtime 的动作落入窗口。',
         text:
-          'RST-TEXT-2 runtime 重启形态的长正文：第一段铺陈——runtime 重启后会话日志从 pi 文件重种子，' +
-          'epoch 翻转、seq 归零重排，消费方按新 epoch 整体替换投影。第二段补充——一次性通知（pi 崩溃' +
+          'RST-TEXT-2 runtime 重启形态的长正文：第一段铺陈——runtime 重启后从 pi 会话文件建立游标，' +
+          'pathVersion.instance 换代、watermark 单调，消费方按新快照整体替换投影。第二段补充——一次性通知（pi 崩溃' +
           '恢复横幅、skill 注入提示行）无文件侧对应，重启后随新种子消失，同进程重连则仍在。第三段继续' +
           '填充长度，保证杀 runtime 的动作稳定落在流式窗口内，最后给出结尾标记供对账。',
         stopReason: 'stop',
@@ -135,11 +134,11 @@ export const meta = {
   provable: [
     '同进程重连后对话流零重复（每个哨兵恰好一份）',
     'isGenerating：流式中停止位在场，回合结束后消失',
-    'runtime 重启后 epoch 翻转（日志出现 reason=runtime-restart 的 epoch 记录）且重新种子、seq 从 1 起',
+    'runtime 重启后 pathVersion.instance 变化，新快照 watermark 不低于旧值且等于文件行号减一',
     '诊断记录 reason=reconnect（重连形态）/ reason=runtime-restart（重启形态，含手动重试后的重连）',
     '崩溃恢复横幅：runtime 重启后不复活；同进程重连后仍在且恰好一份',
     '失效 skill 注入提示：notice{kind:skill} 记录同进程重连后仍在且条数不变（不重复）',
-    'runtime 重启期间无 get_entries 之外的 pi 拉取偏差（重启形态快照同样来自日志）',
+    'runtime 重启期间快照同样来自 pi 会话文件（watermark 与文件行号对拍）',
     'runtime 意外退出的现行契约（ADR-0190）：广播 runtime-failed 等手动重试、无自动重启；页面切 failed 屏且重试按钮可驱动',
   ],
   notProvable: [
@@ -297,7 +296,7 @@ export async function run(ctx) {
     '杀 pi 后必须等 runtime 的 crashExit 上报行落盘再发下一轮：SIGKILL 与 prompt 相隔一次 RPC 往返，exit 事件未收敛时 ensureActive 快路径把死 client 当活进程返回 → prompt 写进死管道 → 投递终败 → 恢复链不触发（等确定性事实，非等时间）',
     '杀 pi 后必须重订协议连接：崩溃收敛链把全部 session 订阅者摘掉（clear-session subscribersRemoved=2 = 渲染进程 WS + 本协议连接），渲染进程由 onSessionRestored 自动重订、本连接不会——不重订则恢复轮起所有 session 帧丢失，waitTurnEnd 只能超时收场',
     '杀 pi 前必须精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + 实际 cwd=会话 cwd 三锚定合取，零命中/多命中抛错——按「command 含 repo 路径」匹配会命中本 worktree 全部 pi 进程，取第一个即杀错（横幅断言超时的根因）',
-    '形态 ① 杀 runtime 后旧协议连接随进程死亡：logDump / history 断言必须新建协议连接（freshProtocol 读新端口文件）；且须先等新进程 reattach 的重种子落定（runtime 日志 "epochFlip":"runtime-restart"）再断 epoch——reattach 与渲染进程重连并行，早到会读到未种子化的 epoch 0',
+    '形态 ① 杀 runtime 后旧协议连接随进程死亡：logDump / history 断言必须新建协议连接（freshProtocol 读新端口文件）；且须先等新进程的 reason=runtime-restart 重同步诊断落盘再断 watermark/pathVersion——reattach 与渲染进程重连并行，早到会读到未建立游标的快照',
   ]
   const ui = ctx.ui
   const page = await instance.page()
@@ -345,6 +344,16 @@ export async function run(ctx) {
     await protocol.send(sid, `RST-PROMPT-1 首轮 <taiji-skill name="${MISSING_SKILL_NAME}"/> 开始。`)
     await protocol.waitTurnEnd(sid, { since: since1, timeoutMs: 180_000 })
     ev.assert('B: 首轮正常落成', true, { channel: 'B', expected: 'message.complete', actual: 'ok' })
+
+    let sessionFile = created.session?.sessionFile
+    if (typeof sessionFile !== 'string') {
+      const listed = await protocol.call('session.list', {}, { timeoutMs: 60_000 })
+      sessionFile = (listed.groups ?? []).flatMap((group) => group.sessions ?? []).find((item) => item.id === sid)?.sessionFile
+    }
+    if (typeof sessionFile !== 'string' || !fs.existsSync(sessionFile)) {
+      throw new Error(`首轮后仍无 sessionFile，无法对拍文件行号：${String(sessionFile)}`)
+    }
+    const fileLineCount = () => fs.readFileSync(sessionFile, 'utf8').split('\n').filter((line) => line.trim() !== '').length
 
     // ── 段 3：杀 pi → 崩溃恢复横幅（一次性 notice 记录的产生点）──────
     // 精确定位被测 session 的 pi：runtime 直系子进程 + --mode rpc + cwd=会话 cwd 三锚定合取，
@@ -415,18 +424,17 @@ export async function run(ctx) {
     // skill_missing 失效分支 → runtime 产 notice{kind:'skill'} 记录（成功注入按 D8 静默、
     // 零记录——这正是覆盖面改用失效 skill 的理由）。
     const dumpBeforeSever = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
-    const skillNoticesBeforeSever = skillNoticeRecordsOf(dumpBeforeSever.records)
+    const skillNoticesBeforeSever = skillNoticeRecordsOf(dumpBeforeSever)
     ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, skillNoticesBeforeSever.length >= 1 && skillNoticesBeforeSever.every((r) => r.payload?.details?.reason === 'skill_missing'), {
       channel: 'A',
       expected: `>=1 条 notice{skill}，reason 恒 skill_missing`,
       actual: `${skillNoticesBeforeSever.length} 条`,
     })
     ev.attach('before-sever-logDump-summary', JSON.stringify({
-      epoch: dumpBeforeSever.epoch,
+      pathVersion: dumpBeforeSever.pathVersion,
       watermark: dumpBeforeSever.watermark,
-      records: (dumpBeforeSever.records ?? []).length,
-      kinds: (dumpBeforeSever.records ?? []).reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
-      notices: (dumpBeforeSever.records ?? []).filter((r) => r.kind === 'notice').map((r) => r.payload),
+      confirms: (dumpBeforeSever.confirms ?? []).length,
+      notices: (dumpBeforeSever.notices ?? []).map((r) => r.payload),
     }, null, 2))
 
     // ── 段 4：形态 ② —— 长回合流式中 sever WS → 回合在 runtime 侧照常完成 ──
@@ -461,7 +469,7 @@ export async function run(ctx) {
     // 基准改在「重连动作之前、P2 回合已落成之后」取：断言的语义 = 重连本身不增不减 notice
     // 记录（既不断连复活旧 notice，也不因重连二次投影）。
     const dumpBeforeReconnect = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
-    const skillNoticesBeforeReconnect = skillNoticeRecordsOf(dumpBeforeReconnect.records)
+    const skillNoticesBeforeReconnect = skillNoticeRecordsOf(dumpBeforeReconnect)
 
     // ── 段 5：restore + 产品 visibility 重连入口 → 自愈断言 ──────────
     severed = false
@@ -494,7 +502,7 @@ export async function run(ctx) {
     // isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 提取不到 clientUuid →
     // 无内联锚；可得性由 runtime 记录承载（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）。
     const dumpAfterReconnect = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
-    const skillNoticesAfterReconnect = skillNoticeRecordsOf(dumpAfterReconnect.records)
+    const skillNoticesAfterReconnect = skillNoticeRecordsOf(dumpAfterReconnect)
     ev.assert('A: 失效 skill 注入提示同进程重连后仍在且不重复（notice{kind:skill} 记录条数不变）', skillNoticesAfterReconnect.length === skillNoticesBeforeReconnect.length, {
       channel: 'A',
       expected: skillNoticesBeforeReconnect.length,
@@ -516,6 +524,9 @@ export async function run(ctx) {
       channel: 'A', expected: 'stop-btn 在场', actual: `present=${generatingBeforeKill}`,
     })
 
+    const beforeRestartHistory = await protocol.call('session.history', { sessionId: sid, reason: 'runtime-restart' }, { timeoutMs: 60_000 })
+    const oldPathVersion = beforeRestartHistory.pathVersion
+    const oldWatermark = Number(beforeRestartHistory.watermark)
     const rtPid = runtimePidOf(dataDir)
     if (!rtPid) throw new Error('未定位到 runtime 进程 PID')
     const launchLogLen = readLaunchLog(dataDir).length
@@ -563,66 +574,57 @@ export async function run(ctx) {
     // 等页面重连（restartRuntime spawn → listen-ready → runtime-port 广播 → 连接迁移）
     await pollBody(page, (h) => h.includes('composer-box'), { timeoutMs: 120_000, label: '手动重试后页面重连' })
 
-    // 等新进程的 reattach 重种子落定（确定性事实：seeded 日志带 epochFlip=runtime-restart）——
-    // reattach 与渲染进程重连并行启动，早到会读到未种子化的 epoch 0（reattach 含 spawn 耗时）。
-    // 不按偏移切窗：runtime 换代后 readRuntimeLog 取的是新进程的日志文件（mtime 最新），
-    // 且旧进程从未产出 runtime-restart 翻转（段 5 的重连形态是 reconnect），无串味面。
-    const flipSeeded = await pollUntil(
-      async () => (readRuntimeLog(dataDir).includes('"epochFlip":"runtime-restart"') ? readRuntimeLog(dataDir) : null),
-      { timeoutMs: 120_000, intervalMs: 500, label: 'reattach 重种子（epochFlip=runtime-restart）' },
+    // 等新进程产出 runtime-restart 重同步诊断（确定性事实）；诊断必须带文件水位与路径版本。
+    const restartReady = await pollUntil(
+      async () => {
+        const text = readRuntimeLog(dataDir)
+        return /\[chat-log\] resync [a-z.]+ \{[\s\S]*?(?:"reason"|reason):\s*"runtime-restart"[\s\S]*?\n/.test(text)
+          && /(?:"pathVersion"|pathVersion):/.test(text)
+          && /(?:"leafEntryId"|leafEntryId):/.test(text)
+          ? text
+          : null
+      },
+      { timeoutMs: 120_000, intervalMs: 500, label: 'runtime-restart 重同步诊断落盘' },
     ).then((tail) => tail).catch(() => '')
-    ev.assert('C: 新进程 reattach 以 runtime-restart 翻转重种子（seeded 日志带 epochFlip）', /"epochFlip":"runtime-restart"/.test(flipSeeded), {
-      channel: 'C',
-      expected: '[session-log] seeded {..., "epochFlip":"runtime-restart"}',
-      actual: flipSeeded.split('\n').filter((l) => /session-log] seeded/.test(l)).slice(-1)[0] ?? '(120s 内未出现)',
+    ev.assert('C: 新进程产出 reason=runtime-restart 重同步诊断', /(?:"reason"|reason):\s*"runtime-restart"/.test(restartReady), {
+      channel: 'C', expected: 'reason=runtime-restart + pathVersion + leafEntryId', actual: restartReady ? '在场' : '(120s 内未出现)',
     })
-    ev.attach('restart-seed-line', flipSeeded.split('\n').filter((l) => /session-log] seeded/.test(l)).slice(-1)[0] ?? '(无)')
+    ev.attach('restart-resync-lines', restartReady.split('\n').filter((l) => /chat-log] resync/.test(l)).slice(-3).join('\n'))
 
     // 新协议连接（旧连接随 runtime 死亡；freshProtocol 读新端口文件）
     const proto2 = await freshProtocol(dataDir)
+    let historyAfterRestart
     let dump
     try {
+      historyAfterRestart = await proto2.call('session.history', { sessionId: sid, reason: 'runtime-restart' }, { timeoutMs: 60_000 })
       dump = await proto2.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
     } finally {
       await proto2.close().catch(() => {})
     }
-    const records = Array.isArray(dump.records) ? dump.records : []
-    const epochRecord = records.find((r) => r.kind === 'epoch')
-    ev.assert('C: 重启后日志重新种子且 seq 从 1 起（首条记录 seq=1）', records.length > 0 && records[0].seq === 1, {
-      channel: 'C',
-      expected: 'records[0].seq === 1',
-      actual: `first=${records[0] ? `${records[0].kind}@${records[0].seq}` : '(空)'} total=${records.length}`,
+    ev.assert('C: runtime 重启后 pathVersion.instance 必变', Boolean(oldPathVersion?.instance)
+      && historyAfterRestart.pathVersion?.instance !== oldPathVersion.instance, {
+      channel: 'C', expected: `≠ ${oldPathVersion?.instance}`, actual: historyAfterRestart.pathVersion?.instance,
     })
-    ev.assert('C: epoch 已翻转（reason=runtime-restart 的 epoch 记录，epoch≥2）', Boolean(epochRecord) && Number(dump.epoch) >= 2 && epochRecord?.payload?.reason === 'runtime-restart', {
-      channel: 'C',
-      expected: "epoch 记录 reason='runtime-restart' 且 dump.epoch>=2",
-      actual: `epoch=${dump.epoch} record=${epochRecord ? JSON.stringify(epochRecord.payload) : '(无)'}`,
+    ev.assert('C: runtime 重启后 watermark 单调且等于文件行数 - 1', Number(historyAfterRestart.watermark) >= oldWatermark
+      && Number(historyAfterRestart.watermark) === fileLineCount() - 1, {
+      channel: 'C', expected: `>= ${oldWatermark} 且 = ${fileLineCount() - 1}`, actual: `${historyAfterRestart.watermark}（文件行数=${fileLineCount()}）`,
     })
-    log('EPOCH_FLIPPED')
+    ev.assert('C: 协议连接无 message.epoch 帧', protocol.events.every((event) => event.type !== 'message.epoch'), {
+      channel: 'C', expected: 0, actual: protocol.events.filter((event) => event.type === 'message.epoch').length,
+    })
+    const confirms = Array.isArray(dump.confirms) ? dump.confirms : []
+    const confirmOrdinals = confirms.map((entry) => entry.ordinal)
+    const fileOrdinals = new Set(Array.from({ length: fileLineCount() }, (_, index) => index))
+    ev.assert('C: 重启后确认序号唯一且 ⊆ 文件行号', confirmOrdinals.length === new Set(confirmOrdinals).size
+      && confirmOrdinals.every((ordinal) => fileOrdinals.has(ordinal)), {
+      channel: 'C', expected: '唯一序号且均为文件行号', actual: `confirms=${confirmOrdinals.length} unique=${new Set(confirmOrdinals).size}`,
+    })
+    log('W_MONOTONIC')
 
-    // reason=runtime-restart 的重同步诊断记录（手动重试重连的 connected 边沿：渲染进程
-    // refreshHistory / resubscribeAll 带 runtime-restart——use-connection 的 runtime-failed
-    // IPC 归因写点，见 t1-rootcause.md §4 F8）
-    const restartWindow = readRuntimeLog(dataDir)
-    const restartReasonLines = [...restartWindow.matchAll(/\[chat-log\] resync [a-z.]+ \{[\s\S]*?\n/g)]
-      .map((m) => m[0])
-      .filter((l) => l.includes('"reason":"runtime-restart"'))
-    ev.assert('C: 重启的重同步诊断记录带 reason=runtime-restart', restartReasonLines.length > 0, {
-      channel: 'C',
-      expected: '至少一条 [chat-log] resync {"reason":"runtime-restart", ... }',
-      actual: `${restartReasonLines.length} 条`,
-    })
-    ev.attach('restart-resync-lines', restartReasonLines.slice(-3).join('\n'))
-
-    // ── 重启后的投影收敛驱动（F-2026-11-30-5 已登记缺口的文档化恢复路径）──────────
-    // reattach 重种子与渲染进程重连并行：connected 边沿的 refreshHistory 若早于种子完成，
-    // 该拉取落 epoch 0 文件直读分支（水位不推进），而种子期的 epoch 信令广播时渲染进程
-    // 尚未订阅（reattach 先于重连完成）→ 信令丢失 → 旧 epoch 的保留记录把「回合在途」
-    // 复活成幽灵停止位，且此后没有第二个 connected 边沿触发再拉取。缺口登记与改基候选 =
-    // docs/todo/chat-log-restart-watermark-rebase.md（消费方水位改基未裁决）；其「手动恢复」
-    // 节文档化的恢复路径 = 切到别的 session 再切回（切入链的 history 拉取落到已种子的日志 →
-    // 新 epoch 快照整体替换、水位重建）。本剧本按该路径驱动：重点一次侧栏的本 session 项
-    // （selectSession 不因已聚焦而短路，必发 history 拉取），等到收敛终态再立断言。
+    // ── 重启后的投影收敛驱动 ────────────────────────────────────────
+    // reattach 与渲染进程重连并行：connected 边沿的 refreshHistory 可能早于新 runtime 的
+    // 尾读状态建立。路径版本已换代时消费方按规则 1 接受新快照并整体替换；本剧本仍按产品
+    // 自己的收敛路径，重点一次侧栏的本 session 项，等到稳定终态再立断言。
     // 断言口径不变（零重复 / 不复活 / 一次性通知 / isGenerating 复位）——只把产品先驱动到
     // 它自己的收敛终态，不断言竞争中的瞬态。
     await ui.click('css=.session-item:has-text("chatlog-rst")', { timeoutMs: 30_000 })
@@ -638,7 +640,7 @@ export async function run(ctx) {
         // 不在场、停止位消失（旧投影含被杀回合的部分正文 + 幽灵停止位，天然被排除）。
         return m.t1 === 1 && m.t2 === 0 && m.stop === false ? m : null
       },
-      { timeoutMs: 90_000, intervalMs: 250, label: '重启后投影收敛（重切会话 → 新 epoch 快照整体替换）' },
+      { timeoutMs: 90_000, intervalMs: 250, label: '重启后投影收敛（重切会话 → 新 pathVersion 快照整体替换）' },
     ).then(() => true).catch(() => false)
     log(`重启后投影收敛（重切会话驱动）：settled=${restartSettled}`)
     // 投影整体替换 + 零重复 + 一次性通知不复活。在飞回合（step 3）的正文从未落 pi 文件
@@ -657,17 +659,15 @@ export async function run(ctx) {
       channel: 'A', expected: '无 stop-btn', actual: `present=${generatingAfterRestart}`,
     })
 
-    // 重连快照来自日志（非文件直读）：history reply epoch≥1 / watermark>0
+    // 重连快照来自 pi 文件：watermark 与行号对拍，pathVersion 在场。
     const proto3 = await freshProtocol(dataDir)
     try {
       const history = await proto3.call('session.history', { sessionId: sid }, { timeoutMs: 60_000 })
-      ev.assert('C: 重启后的 session.history 快照来自日志（epoch≥1 / watermark>0）', Number(history.epoch) >= 1 && Number(history.watermark) > 0, {
-        channel: 'C', expected: 'epoch>=1 且 watermark>0', actual: `epoch=${history.epoch} watermark=${history.watermark}`,
+      ev.assert('C: 重启后的 session.history 快照来自文件（watermark 与行号对拍 + pathVersion 在场）', Number(history.watermark) === fileLineCount() - 1 && Boolean(history.pathVersion), {
+        channel: 'C', expected: `watermark=${fileLineCount() - 1} 且 pathVersion 在场`, actual: `watermark=${history.watermark} pathVersion=${JSON.stringify(history.pathVersion)}`,
       })
-      // [chat-log T-f F7] 快照 notices 段：重启形态的日志从文件重种子（pi 无 notice entry）→
-      // notices 为空 = 一次性通知语义的 runtime 侧事实（横幅不复活有记录侧依据）。
       const notices = Array.isArray(history.notices) ? history.notices : []
-      ev.assert('C: 重启后快照 notices 段为空（一次性通知无文件侧对应，不随重种子复活）', notices.length === 0, {
+      ev.assert('C: 重启后快照 notices 段为空（一次性通知无文件侧对应，不复活）', notices.length === 0, {
         channel: 'C', expected: 0, actual: notices.length,
       })
     } finally {
@@ -677,11 +677,11 @@ export async function run(ctx) {
     await ui.screenshot('t2-final')
     ev.attach('restart-logDump-summary', JSON.stringify({
       sid,
-      epoch: dump.epoch,
+      pathVersion: dump.pathVersion,
       watermark: dump.watermark,
-      anchorEntryId: dump.anchorEntryId,
-      records: records.length,
-      kinds: records.reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
+      leafEntryId: dump.leafEntryId,
+      confirms: confirms.length,
+      aliases: (dump.aliases ?? []).length,
     }, null, 2))
 
     return { uncovered: [], gotchas }
