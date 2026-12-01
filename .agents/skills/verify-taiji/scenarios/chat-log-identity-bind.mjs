@@ -1,35 +1,13 @@
 /**
- * chat-log-identity-bind —— 真机 I1（docs/chat-log/acceptance.md I1 行）。
+ * chat-log-identity-bind —— 真机 F-I1（docs/chat-log-filelog/acceptance.md F-I1 行）。
  *
- * 场景：faux 实例跑一轮含 toolUse + text 的回合；prompt 经 composer 真实用户路径下发并
- * **带 `$` 文件引用 chip**（file segment → renderer 的 needsBackfill 分支给发送文本尾附
- * `<!--taiji:msg:u-<clientUuid>-->` 标记，即 msg-id-mapper input 钩子认的形态）。回合结束后：
- * - `session.logDump` 中每个 assistant `message_end` 记录带 durableKey = pi 文件
- *   `entry.message.taijiMsgId`，`agent_end` 后每个消息有 `bind` 记录且 piEntryId = pi 文件
- *   entry.id；
- * - user 消息：bind 记录 durableKey 与 UI 用户气泡 key 同值（= segments.json sidecar 记的
- *   clientUuid，composer 乐观气泡 id 即该值），piEntryId = pi 文件 user entry.id；
- * - 分区内 durableKey 唯一；
- * - pi 文件中零 `taiji:assistant-entry-id` / 零 `taiji.client-msg-id` custom entry；
- * - DOM 侧 user 气泡与 assistant 正文在场（排除「记录在、投影丢」假阳性），bash 工具结果
- *   经 pi 会话文件的 toolResult entry 断言（折叠态下工具输出不进 DOM）。
- *
- * 断言口径（design.md 契约要点 6 / api.md「消息体字段」节）：
- * - durableKey 的来源是 host-internals 的 pi `message_end` **替换钩子**写进消息体的
- *   `taijiMsgId`（随 entry 持久化）——runtime 只透传，不做任何 join；
- * - piEntryId 的来源是 host-internals `agent_end` 钩子按对象身份在
- *   `ctx.sessionManager.getBranch()` 查到的 entry id，随 public `agent_end` 帧到达；
- * - 「UI 用户气泡 key」= composer 乐观气泡 id（`u-<clientUuid>`，appendUser 第三参）。DOM
- *   不暴露消息 id，故同值判定取磁盘侧的同一事实源：segments.json sidecar 的 clientUuid
- *   （renderer 提交时与气泡 id 同值写入）。
- *
- * 退出标记（acceptance 预期列）：BIND_OK / ZERO_CUSTOM_ENTRY。
- *
- * 装配与形态依据：
- * - faux 通道（SKILL.md §1.1）：`meta.faux` 声明式响应脚本；
- * - 会话切换 / 发送走真实用户路径（侧栏 `.session-item` 点击 + composer 输入 + `$` 文件浮层）；
- * - pi 会话文件取证 = <dataDir>/agent/sessions/<编码cwd目录>/<sessionId>.jsonl（pi
- *   SessionManager 落盘，AGENTS.md 关键规则 6：首条 user 消息即建文件）。
+ * faux 一轮 toolUse + text，composer 真实路径带 file segment。验证：
+ * - live assistant message_start key 与 history assistant id 一致；
+ * - live user message_end key = u-<clientUuid>，history user id 同值且无 u-u-；
+ * - 每条 history 消息 piEntryId 对应 pi 文件 entry.id；
+ * - pi 文件零 taijiMsgId / taijiEntryId / taiji:assistant-entry-id；
+ * - 每条带标记 user 至多一条 taiji.client-msg-id custom entry；
+ * - 乐观 user 气泡最终恰一份，Trace 视图能定位 live 消息。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -134,7 +112,7 @@ function readSidecarClientUuid(dataDir, sessionId) {
 export const meta = {
   id: 'chat-log-identity-bind',
   priority: 'P0',
-  title: 'I1：bind 回填——durableKey 与用户气泡 key 同值、piEntryId 与 pi 文件 entry id 一致、零 custom entry',
+  title: 'F-I1：live/reload user key 一致、piEntryId 对齐、消息体零身份字段、U1 custom entry 至多一条',
   covers: ['chat.send', 'chat.stream', 'session.history', 'render.tool-call', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 420,
@@ -150,17 +128,17 @@ export const meta = {
     ],
   },
   provable: [
-    'user 消息：bind 记录存在，durableKey 与 UI 用户气泡 key 同值（segments.json sidecar 的 clientUuid = composer 乐观气泡 id），piEntryId = pi 会话文件该 user entry 的 id',
-    'assistant 消息：message_end 记录带 durableKey = pi 文件 entry.message.taijiMsgId，且有 bind 记录且 piEntryId = pi 文件 entry.id',
-    '分区内 durableKey 唯一（bind 记录按 durableKey 至多一条）',
-    'pi 会话文件中零 taiji.client-msg-id custom entry、零 taiji:assistant-entry-id custom entry',
-    'bash 工具结果经 pi 会话文件 toolResult entry 断言（回合内工具执行面覆盖）',
-    'DOM 侧 user 气泡与 assistant 正文在场（排除「记录在、投影丢」假阳性）',
+    'live assistant message_start key 与 history assistant id 一致，history.piEntryId 等于文件 entry.id',
+    'live user message_end key = u-<clientUuid>，history user id 同值且无 u-u-',
+    'segments.json sidecar clientUuid 与 live/reload user key 同值',
+    'pi 文件零 taijiMsgId / taijiEntryId / taiji:assistant-entry-id',
+    '每条带标记 user 至多一条 taiji.client-msg-id custom entry，且无其它身份映射 customType',
+    '乐观 user 气泡最终恰一份，Trace 视图能定位 live 消息',
+    'bash 工具结果落 pi 会话文件 toolResult entry',
   ],
   notProvable: [
-    'DOM 直接暴露消息 id（消息行无 id 承载属性）：「durableKey 与 UI 用户气泡 key 同值」取磁盘侧同一事实源——segments.json sidecar 的 clientUuid（renderer 提交时与 appendUser 的气泡 id 同值写入），不做 DOM id 注入',
-    '折叠态下 agent 执行的 bash 工具输出 DOM 可见性（过程卡收进折叠）：工具覆盖面断在 pi 会话文件 toolResult entry 上',
-    'bind 先于 message_end 记录到达的时序形态（runtime 发布序恒使 message_end 在前）：该边界由轻量探针 I2（packages/core/probes/chat-log/bind-conflict.mts）覆盖',
+    'DOM 不暴露消息 id：user key 同值判定取协议帧、history 与 segments.json sidecar',
+    '折叠态下 bash 工具输出 DOM 可见性：工具覆盖面断在 pi 会话文件 toolResult entry',
   ],
 }
 
@@ -170,7 +148,7 @@ export async function run(ctx) {
   const page = await instance.page()
   const gotchas = [
     'faux 每 assistant 轮消费一个 step；stopReason toolUse 执行工具后开下一轮，stop 终止回合',
-    'u- 形态标记只由 renderer 的 needsBackfill 分支追加（消息含非 text/slash segment 时）——纯文本 prompt 只有内核裸标记，durableKey 退化为 m-<uuid>；故本剧本用 `$` 文件引用 chip 造出 file segment',
+    'u- 形态标记只由 renderer 的 needsBackfill 分支追加（消息含非 text/slash segment 时）——纯文本 prompt 只有内核裸标记，live user key 退化为 m-<uuid>；故本剧本用 `$` 文件引用 chip 造出 file segment',
     'pi 会话文件按「文件名含 sessionId」递归查找（pi 文件名带毫秒时间戳前缀，不按精确名）',
     'DOM 不暴露消息 id：用户气泡 key 同值判定走 segments.json sidecar 的 clientUuid',
   ]
@@ -192,7 +170,16 @@ export async function run(ctx) {
       await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
       await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
     }
-    await ui.click(`css=.session-item:has-text("chatlog-IB")`, { timeoutMs: 20_000 })
+    const switched = await protocol.call('session.switch', { sessionId: sid }, { replyType: 'session.switched', timeoutMs: 120_000 })
+    ev.assert('A: 会话按 sid 激活', switched?.sessionId === sid, {
+      channel: 'A', expected: sid, actual: String(switched?.sessionId),
+    })
+    try {
+      await ui.click(`css=.session-item[data-session-id="${sid}"]`, { timeoutMs: 20_000 })
+    } catch {
+      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
+      await ui.click(`css=.session-item[data-session-id="${sid}"]`, { timeoutMs: 20_000 })
+    }
     ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
 
     // ── 段 2：composer 真实用户路径发送（`$` 文件引用 chip + 正文）──────
@@ -213,7 +200,7 @@ export async function run(ctx) {
     })
     await ui.click('testid=composer-send-btn', { timeoutMs: 20_000 })
 
-    // 用户气泡在场（乐观气泡 = u-<clientUuid>，bind 的 durableKey 与它同值）
+    // 用户气泡在场（乐观气泡 = u-<clientUuid>，与 live/reload key 同值）
     await pollBody(page, (h) => h.includes(USER_SENTINEL), { timeoutMs: 60_000, label: '用户气泡在场' })
     await pollBody(page, (h) => h.includes(TEXT_SENTINEL), { timeoutMs: 120_000, label: '首段正文流式启动' })
     ev.step({ step: 'chat.stream.started', channel: 'A', exitCode: 0, stats: { sid } })
@@ -226,33 +213,30 @@ export async function run(ctx) {
       actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
     })
 
-    // ── 段 4：logDump 侧的 bind 记录 ───────────────────────────────────
-    const dump = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
-    const records = Array.isArray(dump.records) ? dump.records : []
-    const bindRecords = records.filter((r) => r.kind === 'bind')
-    const messageEndRecords = records.filter((r) => r.kind === 'message_end')
-    ev.assert('C: logDump 有 bind 记录（identity-bind 生产点已接线）', bindRecords.length >= 2, {
-      channel: 'C',
-      expected: '>= 2（user + assistant）',
-      actual: bindRecords.length,
+    // ── 段 4：live 协议帧 key ────────────────────────────────────────────
+    const liveEvents = protocol.events.slice(since)
+    const liveAssistantKeys = liveEvents
+      .filter((event) => event.type === 'message.message_start' && typeof event.payload?.key === 'string')
+      .map((event) => event.payload.key)
+    const liveUserEnds = liveEvents.filter((event) => event.type === 'message.message_end'
+      && event.payload?.entry?.message?.role === 'user')
+    ev.assert('C: live assistant message_start key 在场', liveAssistantKeys.length >= 2, {
+      channel: 'C', expected: '>=2', actual: liveAssistantKeys.join(', '),
     })
-    ev.assert('C: logDump 有 message_end 记录（对照基准）', messageEndRecords.length >= 2, {
-      channel: 'C', expected: '>= 2', actual: messageEndRecords.length,
+    ev.assert('C: live assistant key 是 a-<uuid> 形态', liveAssistantKeys.every((key) => ASSISTANT_KEY_RE.test(key)), {
+      channel: 'C', expected: 'a-<uuid>', actual: liveAssistantKeys.join(', '),
     })
+    ev.assert('C: live user message_end key 是 u- 形态', liveUserEnds.length === 1
+      && CLIENT_UUID_RE.test(liveUserEnds[0]?.payload?.key ?? ''), {
+      channel: 'C', expected: 'u-<36hex>', actual: String(liveUserEnds[0]?.payload?.key),
+    })
+    const liveUserKey = liveUserEnds[0]?.payload?.key
 
-    // 分区内 durableKey 唯一（契约：durable key 分区内至多一次）
-    const durableKeys = bindRecords.map((r) => r.payload?.durableKey)
-    ev.assert('C: 分区内 durableKey 唯一', new Set(durableKeys).size === durableKeys.length, {
-      channel: 'C',
-      expected: 'unique',
-      actual: `${durableKeys.length} 条 / ${new Set(durableKeys).size} 个不同值`,
-    })
-
-    // ── 段 5：UI 用户气泡 key（segments.json sidecar 的 clientUuid）──────
+    // ── 段 5：history key 与 live key / sidecar 同值 ─────────────────────
     const history = await protocol.call('session.history', { sessionId: sid }, { timeoutMs: 60_000 })
     const historyMessages = Array.isArray(history.messages) ? history.messages : []
     const userMessage = historyMessages.find(
-      (m) => m.role === 'user' && JSON.stringify(m.content ?? '').includes(USER_SENTINEL),
+      (message) => message.role === 'user' && JSON.stringify(message.content ?? '').includes(USER_SENTINEL),
     )
     ev.assert('A: session.history 快照含该 user 消息（UI 渲染源）', userMessage !== undefined, {
       channel: 'A', expected: `content 含 ${USER_SENTINEL}`, actual: `${historyMessages.length} 条消息`,
@@ -261,40 +245,21 @@ export async function run(ctx) {
     ev.assert('A: segments.json sidecar 记下 clientUuid（= composer 乐观气泡 key）', clientUuid !== undefined, {
       channel: 'A', expected: 'clientUuid 非空', actual: String(clientUuid),
     })
-    ev.assert('A: user 消息 durableKey 是 clientUuid 形态（= UI 用户气泡 key）', CLIENT_UUID_RE.test(userMessage?.durableKey ?? ''), {
-      channel: 'A',
-      expected: 'u-<36hex>',
-      actual: String(userMessage?.durableKey),
+    ev.assert('C: live user key = sidecar clientUuid', liveUserKey === clientUuid, {
+      channel: 'C', expected: clientUuid, actual: String(liveUserKey),
     })
-    ev.assert('C: durableKey 与 UI 用户气泡 key 同值（= sidecar clientUuid）', userMessage?.durableKey === clientUuid, {
-      channel: 'C',
-      expected: clientUuid,
-      actual: String(userMessage?.durableKey),
+    ev.assert('C: reload user id = live user key，且无 u-u-', userMessage?.id === liveUserKey
+      && !String(userMessage?.id).startsWith('u-u-'), {
+      channel: 'C', expected: liveUserKey, actual: String(userMessage?.id),
     })
 
-    const userBind = bindRecords.find((r) => r.payload?.durableKey === clientUuid)
-    ev.assert('C: bind 记录 durableKey 与 UI 用户气泡 key 同值', userBind !== undefined, {
+    const assistantMessages = historyMessages.filter((message) => message.role === 'assistant')
+    ev.assert('C: history assistant id 集合等于 live message_start key 集合',
+      assistantMessages.length === liveAssistantKeys.length
+      && assistantMessages.every((message) => liveAssistantKeys.includes(message.id)), {
       channel: 'C',
-      expected: clientUuid,
-      actual: durableKeys.join(', '),
-    })
-
-    // assistant：message_end 记录带 durableKey + bind 记录
-    const assistantEnds = messageEndRecords.filter((r) => r.payload?.entry?.message?.role === 'assistant')
-    const assistantDurableKeys = assistantEnds.map((r) => r.payload?.durableKey).filter((k) => typeof k === 'string')
-    ev.assert('C: 每个 assistant message_end 记录带 durableKey', assistantEnds.length > 0 && assistantDurableKeys.length === assistantEnds.length, {
-      channel: 'C',
-      expected: `全部 ${assistantEnds.length} 条带 durableKey`,
-      actual: `${assistantDurableKeys.length}/${assistantEnds.length}`,
-    })
-    ev.assert('C: assistant durableKey 是扩展生成的 a-<uuid> 形态', assistantDurableKeys.every((k) => ASSISTANT_KEY_RE.test(k)), {
-      channel: 'C', expected: 'a-<uuid>', actual: assistantDurableKeys.join(', '),
-    })
-    const assistantBindCount = assistantDurableKeys.filter((k) => bindRecords.some((r) => r.payload?.durableKey === k)).length
-    ev.assert('C: 每个 assistant 有 bind 记录', assistantBindCount === assistantDurableKeys.length, {
-      channel: 'C',
-      expected: assistantDurableKeys.length,
-      actual: assistantBindCount,
+      expected: liveAssistantKeys.join(', '),
+      actual: assistantMessages.map((message) => message.id).join(', '),
     })
 
     // ── 段 6：pi 会话文件取证（piEntryId 对齐 + 零 custom entry）──────────
@@ -307,38 +272,27 @@ export async function run(ctx) {
       channel: 'C', expected: '> 0', actual: entries.length,
     })
 
-    // user entry：message.taijiMsgId = durableKey，entry.id = bind.piEntryId
-    const userEntryHit = entries.find(
-      (e) => e.type === 'message' && e.message?.role === 'user' && e.message?.taijiMsgId === clientUuid,
-    )
-    ev.assert('C: pi 文件中 user entry 带 taijiMsgId = durableKey', userEntryHit !== undefined, {
-      channel: 'C',
-      expected: `entry.message.taijiMsgId = ${clientUuid}`,
-      actual: entries.filter((e) => e.type === 'message' && e.message?.role === 'user').map((e) => e.message?.taijiMsgId).join(', '),
+    const userEntryHit = entries.find((entry) => entry.type === 'message'
+      && entry.message?.role === 'user' && entryText(entry).includes(USER_SENTINEL))
+    ev.assert('C: pi 文件中带标记 user entry 在场', userEntryHit !== undefined, {
+      channel: 'C', expected: `content 含 ${USER_SENTINEL}`, actual: userEntryHit === undefined ? 'not found' : userEntryHit.id,
     })
-    ev.assert('C: bind.piEntryId = pi 文件 user entry.id', userEntryHit !== undefined && userEntryHit.id === userBind?.payload?.piEntryId, {
-      channel: 'C',
-      expected: String(userBind?.payload?.piEntryId),
-      actual: String(userEntryHit?.id),
+    const clientMsgIdEntries = entries.filter((entry) => entry.type === 'custom'
+      && entry.customType === 'taiji.client-msg-id'
+      && entry.data?.userEntryId === userEntryHit?.id)
+    ev.assert('C: 每条带标记 user 至多一条 taiji.client-msg-id custom entry', clientMsgIdEntries.length === 1, {
+      channel: 'C', expected: 1, actual: clientMsgIdEntries.length,
     })
-
-    // assistant entry：taijiMsgId = durableKey，entry.id = bind.piEntryId
-    const assistantEntryHits = entries.filter(
-      (e) => e.type === 'message' && e.message?.role === 'assistant' && assistantDurableKeys.includes(e.message?.taijiMsgId),
-    )
-    ev.assert('C: pi 文件中每个 assistant entry 带 taijiMsgId = durableKey', assistantEntryHits.length === assistantDurableKeys.length, {
-      channel: 'C',
-      expected: assistantDurableKeys.length,
-      actual: assistantEntryHits.length,
+    ev.assert('C: U1 custom entry clientUuid 与 live/reload key 同值', clientMsgIdEntries[0]?.data?.clientUuid === liveUserKey, {
+      channel: 'C', expected: liveUserKey, actual: String(clientMsgIdEntries[0]?.data?.clientUuid),
     })
-    const assistantBindIdsMatch = assistantEntryHits.every((e) => {
-      const bind = bindRecords.find((r) => r.payload?.durableKey === e.message?.taijiMsgId)
-      return bind !== undefined && bind.payload?.piEntryId === e.id
+    const entryById = new Map(entries.filter((entry) => typeof entry.id === 'string').map((entry) => [entry.id, entry]))
+    const piEntryIdMismatches = historyMessages.filter((message) => {
+      const entry = entryById.get(message.piEntryId)
+      return entry === undefined || entry.message?.role !== message.role
     })
-    ev.assert('C: assistant bind.piEntryId = pi 文件 entry.id', assistantEntryHits.length > 0 && assistantBindIdsMatch, {
-      channel: 'C',
-      expected: '逐条相等',
-      actual: assistantEntryHits.map((e) => `${e.message?.taijiMsgId}→${e.id}`).join(', '),
+    ev.assert('C: 每条 history 消息 piEntryId 指向同 role 的 pi 文件 entry', piEntryIdMismatches.length === 0, {
+      channel: 'C', expected: '0 mismatches', actual: piEntryIdMismatches.map((message) => message.id).join(', '),
     })
 
     // bash 工具结果（toolResult entry 形态；折叠态下工具输出不进 DOM）
@@ -348,21 +302,43 @@ export async function run(ctx) {
       expected: `toolResult 含 ${TOOL_SENTINEL}`,
       actual: entries.filter((e) => e.type === 'message' && e.message?.role === 'toolResult').map((e) => entryText(e).slice(0, 40)).join(' | '),
     })
-    const toolCallRecords = records.filter((r) => r.kind === 'tool_call_start' || r.kind === 'tool_call_end')
-    ev.assert('C: 日志侧有工具运行态记录（tool_call_start / end）', toolCallRecords.length >= 2, {
-      channel: 'C', expected: '>= 2', actual: toolCallRecords.length,
+    const rawSessionText = fs.readFileSync(sessionFile, 'utf8')
+    ev.assert('C: pi 文件零 taijiMsgId 消息体字段', !rawSessionText.includes('taijiMsgId'), {
+      channel: 'C', expected: '0 hits', actual: rawSessionText.includes('taijiMsgId') || rawSessionText.includes('taijiEntryId') ? 'found' : 'absent',
     })
-
-    // 零 custom entry（identity-bind 退役了 taiji.client-msg-id 写入路径）
-    const customEntries = entries.filter((e) => e.type === 'custom')
-    const clientMsgIdEntries = customEntries.filter((e) => e.customType === 'taiji.client-msg-id')
-    const assistantEntryIdEntries = customEntries.filter((e) => e.customType === 'taiji:assistant-entry-id')
-    ev.assert('C: pi 文件零 taiji.client-msg-id custom entry（旧写入路径已退役）', clientMsgIdEntries.length === 0, {
-      channel: 'C', expected: 0, actual: clientMsgIdEntries.length,
+    ev.assert('C: pi 文件零 taijiEntryId 消息体字段', !rawSessionText.includes('taijiEntryId'), {
+      channel: 'C', expected: '0 hits', actual: rawSessionText.includes('taijiMsgId') || rawSessionText.includes('taijiEntryId') ? 'found' : 'absent',
     })
+    const customEntries = entries.filter((entry) => entry.type === 'custom')
+    const assistantEntryIdEntries = customEntries.filter((entry) => entry.customType === 'taiji:assistant-entry-id')
     ev.assert('C: pi 文件零 taiji:assistant-entry-id custom entry', assistantEntryIdEntries.length === 0, {
       channel: 'C', expected: 0, actual: assistantEntryIdEntries.length,
     })
+    const otherIdentityEntries = customEntries.filter((entry) => entry.customType !== 'taiji.client-msg-id'
+      && /(?:msg-id|entry-id|identity)/i.test(String(entry.customType)))
+    ev.assert('C: 无其它身份映射 customType 写入', otherIdentityEntries.length === 0, {
+      channel: 'C', expected: 0, actual: otherIdentityEntries.map((entry) => entry.customType).join(', '),
+    })
+
+    const streamText = await page.locator('[data-testid="message-stream"]').innerText()
+    const userBubbleCount = streamText.split(USER_SENTINEL).length - 1
+    ev.assert('A: 乐观 user 气泡按 live key 恰好收口为一份', userBubbleCount === 1, {
+      channel: 'A', expected: 1, actual: userBubbleCount,
+    })
+
+    await ui.click('testid=trace-view-toggle-trace', { timeoutMs: 20_000 })
+    await pollUntil(async () => (await page.locator('[data-testid^="trace-row-"]').count()) > 0 ? true : null, {
+      timeoutMs: 60_000, intervalMs: 250, label: 'Trace 行在场',
+    }).then(() => true).catch(() => false)
+    await page.locator('[data-kind="ASSISTANT"]').first().click({ timeoutMs: 20_000 })
+    const traceText = await pollBody(page, (html) => html.includes(TEXT_SENTINEL) ? html : null, {
+      timeoutMs: 60_000, label: 'Trace inspector 定位 live 消息正文',
+    }).then((html) => html).catch(() => '')
+    ev.assert('A: Trace 视图能定位 live 消息正文', traceText.includes(TEXT_SENTINEL), {
+      channel: 'A', expected: `Trace inspector 含 ${TEXT_SENTINEL}`, actual: traceText ? '在场' : '未在场',
+    })
+    await ui.click('testid=trace-view-toggle-chat', { timeoutMs: 20_000 })
+    await pollBody(page, (html) => html.includes(USER_SENTINEL), { timeoutMs: 30_000, label: '切回对话视图' })
 
     // ── 段 7：DOM 侧投影仍在（排除「记录在、投影丢」）───────────────────
     const domHits = await page.evaluate((needles) => {
@@ -377,40 +353,38 @@ export async function run(ctx) {
     })
 
     // ── 段 8：证据附件 ─────────────────────────────────────────────────
-    ev.attach('bind-records', JSON.stringify(bindRecords, null, 2))
-    ev.attach('durable-key-map', JSON.stringify({
+    ev.attach('identity-key-map', JSON.stringify({
       clientUuid,
-      userDurableKey: userMessage?.durableKey ?? null,
-      userPiEntryId: userBind?.payload?.piEntryId ?? null,
-      assistantDurableKeys,
-      historyUserMessageId: userMessage?.id ?? null,
+      liveUserKey,
+      reloadUserKey: userMessage?.id ?? null,
+      userPiEntryId: userMessage?.piEntryId ?? null,
+      liveAssistantKeys,
+      historyAssistantKeys: assistantMessages.map((message) => message.id),
       sessionFile,
     }, null, 2))
     ev.attach('pi-session-entry-shape', JSON.stringify(
-      entries.map((e) => ({
-        type: e.type,
-        id: e.id,
-        ...(e.customType !== undefined ? { customType: e.customType } : {}),
-        ...(e.message?.role !== undefined ? { role: e.message.role } : {}),
-        ...(e.message?.taijiMsgId !== undefined ? { taijiMsgId: e.message.taijiMsgId } : {}),
+      entries.map((entry) => ({
+        type: entry.type,
+        id: entry.id,
+        ...(entry.customType !== undefined ? { customType: entry.customType } : {}),
+        ...(entry.message?.role !== undefined ? { role: entry.message.role } : {}),
+        ...(entry.data?.clientUuid !== undefined ? { clientUuid: entry.data.clientUuid, userEntryId: entry.data.userEntryId } : {}),
       })),
       null,
       2,
     ))
     ev.attach('logDump-summary', JSON.stringify({
       sid,
-      epoch: dump.epoch,
-      watermark: dump.watermark,
-      records: records.length,
-      kinds: records.reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
-      bindRecords: bindRecords.length,
+      watermark: history.watermark,
+      pathVersion: history.pathVersion,
+      confirms: (await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })).confirms?.length ?? 0,
       customEntries: customEntries.length,
       sessionFile,
     }, null, 2))
     await ui.screenshot('i1-final')
 
-    log('BIND_OK')
-    log('ZERO_CUSTOM_ENTRY')
+    log('ALIAS_OK')
+    log('ZERO_FILE_MARKER')
     return { uncovered: [], gotchas }
   } catch (e) {
     try {

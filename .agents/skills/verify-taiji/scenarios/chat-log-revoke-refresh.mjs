@@ -2,25 +2,18 @@
 /**
  * chat-log-revoke-refresh —— 真机 S1（docs/chat-log/acceptance.md S1 行）。
  *
- * 场景：faux 实例落成两个回合后，按 `capabilities/chat.md` 的 revoke 原语（hover user 气泡 →
- * 点 `msg-revoke-button`，产品内部选对 targetId）撤回第二个回合的 user 消息；断言撤回点之后
- * 的内容消失、撤回点之前零重复，runtime 侧有 `reason='revoke'` 的 epoch 记录 + 新快照整体
- * 替换 + `reason=revoke` 的重同步诊断记录。
+ * 场景：faux 实例落成两个回合后撤回第二回合 user；断言撤回点之后消失、之前零重复、
+ * 原文回填草稿；撤回后 logDump/history 的 pathVersion.n 与 watermark 各 +1，leafEntryId
+ * 等于文件末行 entry.id，并产生 reason=revoke 的重同步诊断记录。
  *
- * 机制链（revoke → 日志 → 投影）：
- * - `RevokeOrchestrator.revokeMessage` 成功（pi navigateTree 回退 + label entry 落文件尾）→
- *   reply `{revoked:true, content}`；
- * - runtime 撤回编排成功尾部 `chatLogBinding.seed(sid, 'revoke')`（session-service.ts
- *   revokeMessage）：旧日志整体废弃 + 重种子 + epoch+1 + `epoch` 记录（reason='revoke'）；
- * - renderer 收到成功回执后主动重拉 history（useChat.ts post-revoke refresh，`reason:'revoke'`）
- *   → `applySnapshot` 规则②（纪元翻转）整体替换投影（T-a1 五规则 + T-f F7 的 notices 透传）。
+ * 机制链（revoke → 文件 → 投影）：
+ * - `RevokeOrchestrator.revokeMessage` 成功（pi navigateTree 回退 + label entry 落文件尾）；
+ * - TailReader 观察到新路径/文件尾推进，pathVersion.n 与 watermark 各 +1；
+ * - renderer 收到成功回执后以 reason=revoke 主动拉 history，core 按新 pathVersion 整体替换。
  *
  * 断言口径：
- * - 哨兵收集根 = `[data-testid="message-stream"]`（T1/T2 同款 F2 口径）；撤回后原用户的正文
- *   回填 composer 草稿，故「撤回点之后消失」只在消息流根内判（body 全文会撞草稿）；
- * - 「之前零重复」= 撤回点之前的正文在消息流里恰一份（树回退 + 整体替换不得复制实体）；
- * - runtime 侧三证据 = logDump 的 epoch 记录（reason='revoke'、epoch≥2）+ 重同步诊断行
- *   （reason=revoke）+ history reply（epoch≥1 / watermark>0，快照来自日志而非文件直读）。
+ * - 哨兵收集根 = `[data-testid="message-stream"]`；撤回原文回填 composer，不计入消息流；
+ * - runtime 侧证据 = logDump/history 的 pathVersion.n、watermark、leafEntryId + reason=revoke 诊断行。
  *
  * 退出标记（acceptance 预期列）：REVOKE_REFRESH_OK。
  */
@@ -40,7 +33,7 @@ const PROMPT_SENTINEL_2 = 'S1-PROMPT-2'
 export const meta = {
   id: 'chat-log-revoke-refresh',
   priority: 'P0',
-  title: 'S1：撤回后刷新——撤回点之后消失、之前零重复、epoch 记录 + 新快照整体替换',
+  title: 'F-S3：撤回后刷新——pathVersion.n/watermark 各 +1，leafEntryId 等于文件末行',
   covers: ['chat.revoke', 'chat.send', 'session.history', 'chat.reload-equiv', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 300,
@@ -55,8 +48,8 @@ export const meta = {
     '撤回成功（UI 驱动：user 气泡消失 + 原文回填 composer 草稿）',
     '撤回点之后消失（第二回合的 user/assistant 哨兵不在消息流）',
     '撤回点之前零重复（第一回合的 user/assistant 哨兵在消息流各恰一份）',
-    'runtime 侧 epoch 记录（reason=revoke、epoch≥2）+ 日志重种子',
-    '重同步诊断记录 reason=revoke + 撤回后 history 快照来自日志（epoch≥1 / watermark>0）',
+    '重同步诊断记录 reason=revoke + 撤回后 history 快照带新 pathVersion/watermark/leafEntryId',
+    'pathVersion.n 与 watermark 各较撤回前 +1，leafEntryId 等于文件末行 entry.id',
   ],
   notProvable: [
     '「模型上下文是否真的不再引用被撤内容」——faux 不读上下文，只能间接（下一轮回复不提及）；pi 侧 entry 树回退由 runtime 七步编排的 get_entries 校验承载',
@@ -121,7 +114,8 @@ export async function run(ctx) {
     // ── 段 1：建会话 + 激活 ─────────────────────────────────────────────
     const created = await protocol.call('session.create', { cwd, label: 'chatlog-revoke' }, { timeoutMs: 120_000 })
     const sid = created.session?.id
-    if (!sid) throw new Error('session.create 未返回 sessionId')
+    const sessionFile = created.session?.sessionFile
+    if (!sid || !sessionFile) throw new Error('session.create 未返回 sessionId/sessionFile')
     await protocol.subscribe(sid)
     ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sid } })
 
@@ -157,6 +151,7 @@ export async function run(ctx) {
       channel: 'A', expected: '各 1', actual: JSON.stringify(beforeRevoke),
     })
     ev.attach('before-revoke-counts', JSON.stringify(beforeRevoke))
+    const beforeDump = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
 
     // ── 段 3：UI 驱动撤回第二回合的 user 消息 ───────────────────────────
     // 定位第二回合（精确 testid：`turn-<index>` 前缀选择器会误命中 turn-meta-* /
@@ -210,27 +205,29 @@ export async function run(ctx) {
       channel: 'A', expected: `草稿含 ${PROMPT_SENTINEL_2}`, actual: draftRefilled.slice(0, 80) || '(空)',
     })
 
-    // ── 段 4：runtime 侧三证据（epoch 记录 / 诊断行 / 日志快照）──────────
+    // ── 段 4：runtime 侧路径/水位/叶子证据 ────────────────────────────────
     const dump = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
-    const epochRecord = (dump.records ?? []).find((r) => r.kind === 'epoch')
-    ev.assert('C: epoch 记录在场（reason=revoke、epoch≥2）', Boolean(epochRecord) && Number(dump.epoch) >= 2 && epochRecord?.payload?.reason === 'revoke', {
-      channel: 'C',
-      expected: "epoch 记录 reason='revoke' 且 dump.epoch>=2",
-      actual: `epoch=${dump.epoch} record=${epochRecord ? JSON.stringify(epochRecord.payload) : '(无)'}`,
+    const fileLines = fs.readFileSync(sessionFile, 'utf8').split('\n').filter((line) => line.trim() !== '')
+    const fileLeaf = JSON.parse(fileLines.at(-1)).id
+    ev.assert('C: 撤回后 pathVersion.n 较撤回前 +1', dump.pathVersion?.n === beforeDump.pathVersion?.n + 1, {
+      channel: 'C', expected: beforeDump.pathVersion?.n + 1, actual: dump.pathVersion?.n,
     })
-    // 重种子的结构签名：驻留窗以 epoch 记录为首条（flipAndSeed 先写翻转再铺种子段），
-    // 旧纪元的记录整体废弃——「新快照整体替换」的 runtime 侧事实（投影侧真值由下方
-    // history / messages 断言承载：只剩第一回合、第二回合不在场）。
-    const recordsAfterRevoke = dump.records ?? []
-    const firstRecord = recordsAfterRevoke[0]
-    ev.assert('C: 日志已重种子（驻留窗以 reason=revoke 的 epoch 记录为首条）', firstRecord !== undefined && firstRecord.kind === 'epoch' && firstRecord.payload?.reason === 'revoke', {
-      channel: 'C', expected: 'records[0] = epoch 记录（reason=revoke）', actual: firstRecord ? `${firstRecord.kind}@${firstRecord.seq}` : '(空)',
+    ev.assert('C: 撤回后 watermark 较撤回前 +1（label entry 追加一行）', dump.watermark === beforeDump.watermark + 1, {
+      channel: 'C', expected: beforeDump.watermark + 1, actual: dump.watermark,
+    })
+    ev.assert('C: 撤回后 leafEntryId 等于文件末行 entry.id', dump.leafEntryId === fileLeaf, {
+      channel: 'C', expected: fileLeaf, actual: dump.leafEntryId,
+    })
+    ev.assert('C: logDump 确认序列覆盖文件全部物理行', (dump.confirms ?? []).length === fileLines.length - 1, {
+      channel: 'C', expected: fileLines.length - 1, actual: (dump.confirms ?? []).length,
     })
     ev.attach('revoke-logDump-summary', JSON.stringify({
-      sid, epoch: dump.epoch, watermark: dump.watermark, anchorEntryId: dump.anchorEntryId,
-      records: (dump.records ?? []).length,
-      kinds: (dump.records ?? []).reduce((acc, r) => ({ ...acc, [r.kind]: (acc[r.kind] ?? 0) + 1 }), {}),
-      epochRecord: epochRecord ? epochRecord.payload : null,
+      sid,
+      before: { watermark: beforeDump.watermark, pathVersion: beforeDump.pathVersion, leafEntryId: beforeDump.leafEntryId },
+      after: { watermark: dump.watermark, pathVersion: dump.pathVersion, leafEntryId: dump.leafEntryId },
+      confirms: (dump.confirms ?? []).length,
+      fileLines: fileLines.length,
+      fileLeaf,
     }, null, 2))
 
     // 重同步诊断记录 reason=revoke（renderer 的 post-revoke 主动拉取）
@@ -242,10 +239,13 @@ export async function run(ctx) {
     })
     ev.attach('revoke-resync-lines', revokeLines.slice(-3).join('\n'))
 
-    // 撤回后 history 快照来自日志（epoch≥1 / watermark>0）
-    const history = await protocol.call('session.history', { sessionId: sid }, { timeoutMs: 60_000 })
-    ev.assert('C: 撤回后 history 快照来自日志（epoch≥1 / watermark>0）', Number(history.epoch) >= 1 && Number(history.watermark) > 0, {
-      channel: 'C', expected: 'epoch>=1 且 watermark>0', actual: `epoch=${history.epoch} watermark=${history.watermark}`,
+    // 撤回后 history 快照与 logDump 同水位/路径/叶子
+    const history = await protocol.call('session.history', { sessionId: sid, reason: 'revoke' }, { timeoutMs: 60_000 })
+    ev.assert('C: 撤回后 history 带新 pathVersion/watermark/leafEntryId', history.pathVersion?.n === dump.pathVersion?.n
+      && history.watermark === dump.watermark && history.leafEntryId === dump.leafEntryId, {
+      channel: 'C',
+      expected: JSON.stringify({ pathVersion: dump.pathVersion, watermark: dump.watermark, leafEntryId: dump.leafEntryId }),
+      actual: JSON.stringify({ pathVersion: history.pathVersion, watermark: history.watermark, leafEntryId: history.leafEntryId }),
     })
     // 新快照整体替换的投影面：history 的 messages 只剩第一回合（树回退真值）
     const historyTexts = JSON.stringify(history.messages ?? [])
@@ -268,6 +268,7 @@ export async function run(ctx) {
 
     await ui.screenshot('s1-final')
     log('REVOKE_REFRESH_OK')
+    log('PATH_VERSION_BUMPED')
 
     return { uncovered: [], gotchas }
   } catch (e) {

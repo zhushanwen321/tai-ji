@@ -164,6 +164,17 @@ async function countRow(page, selector) {
   return page.locator(selector).count()
 }
 
+/** 虚拟化消息流只挂载视口内行；计数前显式滚到目标端。 */
+async function scrollMessageStream(page, direction) {
+  await page.evaluate((dir) => {
+    for (const element of Array.from(document.querySelectorAll('*'))) {
+      const style = getComputedStyle(element)
+      if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue
+      element.scrollTop = dir === 'top' ? 0 : element.scrollHeight
+    }
+  }, direction)
+}
+
 /** systemNotice 行里文案命中 needle 的行数（停止提示 / 后台命令完成两面的 DOM 判据）。 */
 async function countSystemNoticeText(page, needle) {
   return page.evaluate((n) => {
@@ -185,11 +196,9 @@ async function clickSessionItem(ui, label) {
   }
 }
 
-/** notice 记录过滤（logDump：runtime 记录侧，seq/kind/payload 原样）。 */
-function noticeRecordsOf(records, kind) {
-  return (Array.isArray(records) ? records : []).filter(
-    (r) => r.kind === 'notice' && r.payload?.kind === kind,
-  )
+/** notice 记录过滤（logDump.notices：NoticeRecord 全量体）。 */
+function noticeRecordsOf(notices, kind) {
+  return (Array.isArray(notices) ? notices : []).filter((notice) => notice.kind === kind)
 }
 
 export async function run(ctx) {
@@ -292,17 +301,45 @@ export async function run(ctx) {
       bgBash: await countRow(page, ROW_SELECTOR.bgBash),
     })
 
+    /** 虚拟化首末视口分别覆盖前段 bash/变更集与末段停止/后台通知；逐视口等确定性 DOM 信号。 */
+    const sampleRowsAcrossViewport = async () => {
+      await scrollMessageStream(page, 'top')
+      const top = await pollUntil(async () => {
+        const rows = await sampleRows()
+        return rows.bash === 1 && rows.changeset === 1 ? rows : null
+      }, { timeoutMs: 60_000, intervalMs: 250, label: '首视口 bash 与变更集完成渲染' })
+        .then((rows) => rows).catch(() => sampleRows())
+      await scrollMessageStream(page, 'bottom')
+      const bottom = await pollUntil(async () => {
+        const rows = await sampleRows()
+        return rows.stopped === 1 && rows.bgBash === 1 ? rows : null
+      }, { timeoutMs: 60_000, intervalMs: 250, label: '末视口停止与后台通知完成渲染' })
+        .then((rows) => rows).catch(() => sampleRows())
+      const merged = Object.fromEntries(Object.keys(top).map((key) => [key, Math.max(top[key], bottom[key])]))
+      return { top, bottom, merged }
+    }
+
     /** 记录侧一次采齐（logDump：skill / stopped / fork 三类 notice 记录）。 */
     const sampleRecords = async () => {
       const dump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
+      const skillNotices = noticeRecordsOf(dump.notices, 'skill')
+      const skillUserConfirm = (dump.confirms ?? []).find((confirm) => confirm.entry?.type === 'message'
+        && confirm.entry.message?.role === 'user'
+        && JSON.stringify(confirm.entry.message.content ?? '').includes('DS-PROMPT-1'))
       return {
-        skill: noticeRecordsOf(dump.records, 'skill').length,
-        stopped: noticeRecordsOf(dump.records, 'turn-stopped').length,
-        fork: noticeRecordsOf(dump.records, 'fork').length,
+        skill: skillNotices.length,
+        stopped: noticeRecordsOf(dump.notices, 'turn-stopped').length,
+        fork: noticeRecordsOf(dump.notices, 'fork').length,
+        skillAfterOrdinal: skillNotices[0]?.afterOrdinal,
+        skillKeys: skillNotices.map((notice) => notice.key),
+        skillUserOrdinal: skillUserConfirm?.ordinal,
+        fileChanges: (dump.fileChanges ?? []).length,
+        watermark: dump.watermark,
       }
     }
 
     // ── 段 2：面 ① skill 注入提示（失效 skill → notice{skill} 记录）──────────
+    const skillWatermarkBefore = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
     const since1 = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
     await page.keyboard.type(`DS-PROMPT-1 skill 提示面的回合 <taiji-skill name="${MISSING_SKILL_NAME}"/> 开始。`, { delay: 15 })
@@ -316,6 +353,13 @@ export async function run(ctx) {
     ev.assert('C: 失效 skill 注入提示记录在场（notice{kind:skill}，reason=skill_missing）', recSkillLive.skill >= 1, {
       channel: 'C', expected: '>=1 条 notice{skill}', actual: `${recSkillLive.skill} 条`,
     })
+    ev.assert('C: skill notice 锚未确认时 afterOrdinal 取发送前水位', recSkillLive.skillAfterOrdinal === skillWatermarkBefore, {
+      channel: 'C', expected: skillWatermarkBefore, actual: recSkillLive.skillAfterOrdinal,
+    })
+    const skillNoticeFrames = protocol.events.filter((event) => event.type === 'message.notice' && event.payload?.kind === 'skill')
+    ev.assert('C: runtime skill notice 帧带 afterOrdinal', skillNoticeFrames.some((event) => event.payload?.afterOrdinal === skillWatermarkBefore), {
+      channel: 'C', expected: skillWatermarkBefore, actual: skillNoticeFrames.map((event) => event.payload?.afterOrdinal).join(', '),
+    })
     ev.attach('face-skill-records-live', JSON.stringify(recSkillLive))
 
     // 切走切回（面 ① 的重同步对账）
@@ -323,6 +367,12 @@ export async function run(ctx) {
     const recSkillBack = await sampleRecords()
     ev.assert('C: 失效 skill 注入提示记录切回后条数不变（不重复不丢失）', recSkillBack.skill === recSkillLive.skill, {
       channel: 'C', expected: recSkillLive.skill, actual: recSkillBack.skill,
+    })
+    ev.assert('C: skill notice 切回后仍锚在 user 确认之前，不重定位', recSkillBack.skillUserOrdinal !== undefined
+      && recSkillLive.skillAfterOrdinal < recSkillBack.skillUserOrdinal, {
+      channel: 'C',
+      expected: `afterOrdinal < userOrdinal(${recSkillBack.skillUserOrdinal})`,
+      actual: `afterOrdinal=${recSkillLive.skillAfterOrdinal}`,
     })
 
     // ── 段 3：面 ② composer bash 执行行（message.bash → bash_execution 记录）───
@@ -360,10 +410,13 @@ export async function run(ctx) {
     ev.assert('B: 变更集面回合正常落成', end3.ok === true, {
       channel: 'B', expected: 'message.complete 非 error', actual: `${end3.type} ${end3.payload?.stopReason ?? ''}`,
     })
+    await scrollMessageStream(page, 'bottom')
     const changeSetLive = await pollUntil(
       async () => ((await countRow(page, ROW_SELECTOR.changeset)) >= 1 ? true : null),
       { timeoutMs: 60_000, intervalMs: 250, label: '变更集卡在场（change-set-card）' },
     ).then(() => true).catch(() => false)
+    const changeSetRecords = await sampleRecords()
+    ev.attach('changeset-records-live', JSON.stringify(changeSetRecords))
     ev.assert('A: 变更集卡在场（change-set-card）', changeSetLive, {
       channel: 'A', expected: '>=1 张', actual: `${await countRow(page, ROW_SELECTOR.changeset)} 张`,
     })
@@ -512,7 +565,19 @@ export async function run(ctx) {
       async () => (readRuntimeLog(dataDir).slice(logLenReconnect).includes('"reason":"switch-back"') ? true : null),
       { timeoutMs: 60_000, intervalMs: 200, label: '重连后切回的快照来自 runtime 日志' },
     ).then(() => true).catch(() => false)
-    const rowsAfterReconnect = await sampleRows()
+    const reconnectRows = await sampleRowsAcrossViewport()
+    const rowsAfterReconnect = reconnectRows.merged
+    ev.attach('rows-after-reconnect-top', JSON.stringify(reconnectRows.top))
+    ev.attach('rows-after-reconnect-bottom', JSON.stringify(reconnectRows.bottom))
+    const reconnectHistory = await protocol.call('session.history', { sessionId: sidA, reason: 'reconnect' }, { timeoutMs: 60_000 })
+    ev.attach('reconnect-history-shape', JSON.stringify((reconnectHistory.messages ?? []).map((message) => ({
+      id: message.id,
+      role: message.role,
+      ordinal: message.ordinal,
+      content: typeof message.content === 'string' ? message.content.slice(0, 80) : JSON.stringify(message.content).slice(0, 80),
+      hasBashExecution: message.bashExecution !== undefined,
+      fileChanges: message.fileChanges?.length ?? 0,
+    })), null, 2))
     ev.assert('A: WS 断连重连 + 切回后 bash 执行行仍恰一份', rowsAfterReconnect.bash === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.bash })
     ev.assert('A: WS 断连重连 + 切回后停止提示行仍恰一份', rowsAfterReconnect.stopped === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.stopped })
     ev.assert('A: WS 断连重连 + 切回后变更集卡仍恰一份', rowsAfterReconnect.changeset === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.changeset })
@@ -531,7 +596,10 @@ export async function run(ctx) {
 
     // ── 段 9：回合全部结束后重开 session（runtime 不重启）仍一致 ─────────────
     await switchAwayAndBack('reopen')
-    const rowsReopen = await sampleRows()
+    const reopenRows = await sampleRowsAcrossViewport()
+    const rowsReopen = reopenRows.merged
+    ev.attach('rows-reopen-top', JSON.stringify(reopenRows.top))
+    ev.attach('rows-reopen-bottom', JSON.stringify(reopenRows.bottom))
     ev.assert('A: 重开 session 后 bash 执行行仍恰一份', rowsReopen.bash === 1, { channel: 'A', expected: 1, actual: rowsReopen.bash })
     ev.assert('A: 重开 session 后停止提示行仍恰一份', rowsReopen.stopped === 1, { channel: 'A', expected: 1, actual: rowsReopen.stopped })
     ev.assert('A: 重开 session 后变更集卡仍恰一份', rowsReopen.changeset === 1, { channel: 'A', expected: 1, actual: rowsReopen.changeset })
@@ -550,6 +618,7 @@ export async function run(ctx) {
 
     await ui.screenshot('r3-final')
     log('DISPLAY_SURFACE_RESYNC_OK')
+    log('SKILL_NOTICE_DOM_OK')
 
     return { uncovered: [], gotchas }
   } catch (e) {

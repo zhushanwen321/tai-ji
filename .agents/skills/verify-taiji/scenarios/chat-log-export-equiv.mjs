@@ -1,45 +1,16 @@
 /**
- * chat-log-export-equiv —— 真机 R1（docs/chat-log/acceptance.md R1 行）。
+ * chat-log-export-equiv —— 真机 F-R1（docs/chat-log-filelog/acceptance.md F-R1 行）。
  *
- * 契约：`export(log) ≡ 文件重放`。回合全部结束后：
- *   ① `session.logDump` 导出 runtime 驻留记录 → 经 core `foldLogRecords`（SSOT 派生，
- *      与 `session.history` 快照同一函数）折叠得**日志侧消息序列**；
- *   ② 读 pi 会话文件 entries（剥 header + 活跃路径裁剪）→ 经 core `replayEntries`
- *      （同一 reducer）重放得**文件侧参照序列**；
- *   ③ 逐条对照消息序列 / role / 块序 / usage。差异逐条打印（哪条消息 / 哪个字段 /
- *      日志侧值 / 文件侧值），禁止只打一句 mismatch。
+ * 契约：`session.logDump.confirms` 与 pi 会话文件逐行对照，零显式排除。
+ *   ① 每个非 header 文件行都有确认，ordinal = 物理行号、entryId = entry.id、type 相同；
+ *   ② 确认 entry 序列与文件 entries 分别经 core `replayEntries` 重放；
+ *   ③ 消息序列 / role / 块序 / usage 逐字段相同。
  *
- * 覆盖面（acceptance R1 行列的形态全集）：thinking + toolUse + text + steer（投递中插话）
- * + custom notice（失效 skill）+ 模型切换 + custom_message 通知族（background-bash）+
- * bash_execution + model_change + compaction + message:system（工具集声明）+ 交接指令行 +
- * 错误 assistant（stopReason:'error'）。
+ * 覆盖面：thinking + toolUse + text + steer + custom notice + 模型切换 + 后台压缩 +
+ * bash + custom_message + subagent-directive + 全部 entry 类型。notice 无文件 entry，
+ * 不参与确认序列对照，仍由 F-R3 验证重同步可得性。
  *
- * 显式排除：以 `packages/runtime/src/services/session-log/record-kinds.json` 的
- * `exportExcluded` 为唯一权威（剧本读它，不写死）。被排除的 entry 仍在两侧物理存在，
- * 只是在对照前按登记规则从**文件侧参照序列**剔除，并逐条记账（skipped 清单 + 依据）。
- *
- * 两侧定义性差异（不参与逐字对照，均有时钟/身份语义而非内容语义）：
- * - `id` / `piEntryId`：日志侧 message_end 合成 entry 无 id（pi 在 emit 之后才分配
- *   uuidv7，event-adapter 头注实证），文件侧有；消息序按下标对齐，身份一致性由
- *   `durableKey`（= 文件侧 `entry.message.taijiMsgId`）承担。
- * - `timestamp` / `startTime` / `endTime`：两侧观测时刻不同（runtime 到达时刻 vs pi 落盘
- *   时刻），墙钟值定义性不可比；时间维度由 identity-bind 剧本（I1）覆盖。
- * - `contentBlocks[].refId` / `thinking[].id`：由 baseId 派生（`e<N>` vs uuid），同上。
- *
- * faux 步序确定性（2026-11-30 首跑教训）：steer 在 one-at-a-time 投递语义下会在回合边界
- * 终结当前回合，使主回合的轮数随 steer 到达时机浮动（2 或 3 轮）——**任何依赖「第 N 步属于
- * 第 M 回合」的断言都会漂移**。故把两个需要特定 faux 步骤的形态（错误 assistant、
- * background-bash）放在脚本最前面的固定位（第一 / 第二个回合，步序确定性可达），其余回合
- * 全部吃形态相同的「中性步骤」，只按语义等待（waitTurnEnd + 记录在场），不按步号对齐。
- *
- * 退出标记（acceptance 预期列）：EXPORT_EQUIV_OK。
- *
- * 装配与形态依据：
- * - faux 通道（SKILL.md §1.1）：`meta.faux` 声明式响应脚本 + tps 流控（steer 窗口）；
- * - composer bash 走 `message.bash` RPC（用户输入框直发 `!` 命令的协议层入口）；
- * - 压缩走 `session.compactBackground`（smart-context 接管路径，same-model 模式吃同一
- *   faux 队列——故每阶段之间都等该阶段的确定性记录到位再发下一个 prompt，防队列抢占）；
- * - fold / replayEntries 两条派生经 jiti 从仓库 TS 源码加载（单一实现，不复制第二套）。
+ * 两侧定义性差异不参与逐字对照：id / timestamp / refId 等身份与墙钟字段。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -69,13 +40,11 @@ const ERROR_SENTINEL = 'EE-ERROR-SENTINEL'
 const NEUTRAL_PREFIX = 'EE-NEUTRAL'
 /** 后台 bash 完成通知的 customType（base-tool-enhance background 模式）。 */
 const BG_BASH_CUSTOM_TYPE = 'background-bash'
-/** host-internals 模型切换信号的 customType（model_select → 隐藏 custom message）。 */
-const MODEL_SELECT_CUSTOM_TYPE = 'taiji:model-select'
 
 export const meta = {
   id: 'chat-log-export-equiv',
   priority: 'P0',
-  title: 'R1：export(log) ≡ 文件重放——日志折叠序列与 pi 会话文件重放序列逐字对照',
+  title: 'F-R1：logDump.confirms 与文件逐行对照，零显式排除，replayEntries 两侧等价',
   covers: ['chat.send', 'chat.stream', 'chat.steer', 'chat.bash', 'model.switch', 'chat.compact', 'session.handoff', 'session.history', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 600,
@@ -107,23 +76,16 @@ export const meta = {
     ],
   },
   provable: [
-    '日志侧序列（logDump 记录经 foldLogRecords）与文件侧序列（pi 会话文件 entries 经 replayEntries）在消息数 / role / 块序 / usage 上逐字相等',
-    'message:system（工具集声明，toolsAdded 非空）两侧同在场（reducer no-op 不产消息，对照集内恒等）',
-    'model_change（model_select 路径）两侧同在场：文件侧 entry 与日志侧记录一一对应',
-    'custom_message 通知族（background-bash）两侧同在场且同序',
-    'bash_execution（composer bash）两侧同在场且内容逐字相等',
-    'compaction 两侧同在场且 summary / tokensBefore 相等',
-    '交接指令行（user entry 全文 = HANDOFF_PROMPT_TEMPLATE → system 提示行）两侧同派生',
-    '错误 assistant（stopReason:"error" + errorMessage）两侧同形态',
-    'thinking / toolUse / text 三形态同回合覆盖（background-bash 回合）',
-    '被 exportExcluded 排除的 entry 逐条记账（类型 + 依据），不静默忽略',
+    'session.logDump.confirms 与每个非 header 文件行逐一对应，ordinal/entryId/type 相同',
+    '确认 entry 序列与文件 entries 经同一 replayEntries 重放后，消息数 / role / 块序 / usage 逐字相等',
+    '零显式排除：custom / label / usage / context_edit / model_change / compaction / system 全部参与',
+    'custom_message 通知族与 subagent-directive 文件行均有确认',
+    'bash_execution 与 toolResult 文件行均有确认',
+    'thinking / toolUse / text 三形态同回合覆盖',
   ],
   notProvable: [
-    '消息 id / piEntryId 的逐字相等：日志侧 message_end 合成 entry 定义上无 id（pi 在 emit 之后才分配 uuidv7），文件侧有——身份一致性由 durableKey（= 文件侧 entry.message.taijiMsgId）承担，归 identity-bind 剧本 I1',
-    'timestamp / startTime / endTime 的逐字相等：两侧观测时刻不同（runtime 到达时刻 vs pi 落盘时刻），墙钟值定义性不可比',
-    'subagent-bg-notify / workflow-result / managed-session-notify / subagent-directive 四族：需派发 subagent / workflow，而 faux 在孙进程不可达（SKILL.md §1.1）——custom_message 通知族覆盖面取可得的 background-bash',
-    '压缩后的模型上下文裁剪（pi buildContextEntries 的 firstKeptEntryId 截断）在两侧的差异：runtime 日志驻留全量记录（不因压缩裁剪），文件侧重放亦取全量 entries——本剧本不断言「投影上下文相等」，只断言「对话流消息序列相等」',
-    'steer 并入同一回合 vs 开新回合的形态分野：取决于 pi steeringMode（one-at-a-time 下 steer 在回合边界终结当前回合、以该消息开新回合）——本剧本只断言「插话 user entry 落在同一段历史里且两侧同序」，不断言它挂在哪个回合边界',
+    '消息 id / timestamp / refId 的逐字相等：两侧身份与墙钟语义不同，F-I1 单独验证身份',
+    'notice 记录无文件 entry，不参与确认序列对照；其重同步可得性归 F-R3',
   ],
 }
 
@@ -156,19 +118,23 @@ function findSessionJsonl(dataDir, sessionId) {
   return null
 }
 
-/** 读 session JSONL 全部行（坏行跳过——pi 写入中可能截断）。 */
-function readSessionEntries(file) {
+/** 读 session JSONL 全部物理行，保留 ordinal；坏行跳过并保留行号。 */
+function readSessionLines(file) {
   const text = fs.readFileSync(file, 'utf8')
   const out = []
-  for (const line of text.split('\n')) {
+  for (const [ordinal, line] of text.split('\n').entries()) {
     if (line.trim() === '') continue
     try {
-      out.push(JSON.parse(line))
+      out.push({ ordinal, entry: JSON.parse(line) })
     } catch {
       /* 半写行跳过 */
     }
   }
   return out
+}
+
+function readSessionEntries(file) {
+  return readSessionLines(file).map((item) => item.entry)
 }
 
 /**
@@ -196,71 +162,10 @@ function activePathEntries(entries) {
   return walked.length === scoped.length ? scoped : walked
 }
 
-// ── 显式排除（exportExcluded，record-kinds.json 为唯一权威）───────────────────
+// ── 确认 entry 读取 ───────────────────────────────────────────────────────
 
-/**
- * 记录 → entry 体（entry 记录的 payload 即 entry；message_end / tool_call_end 在 payload.entry）。
- * custom_message 经 pi `appendCustomMessageEntry` 落盘为 **custom_message** 型 entry，live 侧又
- * 只经 message_end 事件到达（不发 entry_appended）——故两类记录都要能取出 entry 体。
- */
-function entryBodyOf(record) {
-  if (record?.kind === 'entry') return record.payload
-  if (record?.kind === 'message_end' || record?.kind === 'tool_call_end') {
-    const payload = record.payload
-    return payload && typeof payload === 'object' ? payload.entry : undefined
-  }
-  return undefined
-}
-
-/**
- * 载入 exportExcluded 并构造「文件侧 entry 是否排除」判定。
- *
- * 无条件条目（custom / label / usage / context_edit）按 type 直接排除；带 condition 的
- * 条目按登记条件求值——现役唯一条件是 `model_change` 的「_recordSelection 路径」。
- * 判定规则直接读登记条件原文：「virtual model 会话每次提示，**不发 model_select**」——
- * 即「同一 (provider, modelId) 无配对的 taiji:model-select custom_message」⇒ 该
- * model_change 属 _recordSelection 路径（激活后 live 不可得，排除）；有配对 ⇒ model_select
- * 路径，留在对照集内（api.md 记录种类登记表 model_change 行）。配对的事实源是文件里的
- * **custom_message** 型 entry（pi appendCustomMessageEntry 的落盘形态）。
- */
-function loadExclusion(repo) {
-  const file = path.join(repo, 'packages', 'runtime', 'src', 'services', 'session-log', 'record-kinds.json')
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
-  const rules = Array.isArray(raw?.exportExcluded?.entryTypes) ? raw.exportExcluded.entryTypes : []
-  const unconditional = new Map() // type → reason
-  const conditional = []
-  for (const rule of rules) {
-    if (typeof rule?.type !== 'string') continue
-    if (typeof rule.condition === 'string' && rule.condition !== '') conditional.push(rule)
-    else unconditional.set(rule.type, rule.reason ?? '')
-  }
-  return {
-    source: path.relative(repo, file),
-    unconditional,
-    conditional,
-    /** @returns {{excluded:boolean, reason:string}} */
-    judge(entry, ctx) {
-      const type = typeof entry?.type === 'string' ? entry.type : ''
-      if (unconditional.has(type)) return { excluded: true, reason: unconditional.get(type) }
-      for (const rule of conditional) {
-        if (rule.type !== type) continue
-        if (type === 'model_change' && /_recordSelection/.test(rule.condition)) {
-          const paired = ctx.modelSelectPairs.has(`${entry.provider}/${entry.modelId}`)
-          // 附加判据：**首条** model_change 是 pi `createAgentSession` 的会话创建基线（非
-          // _recordSelection 路径——那条每次提示发、且要求 virtual model），必须留在对照集内：
-          // reducer 的 dispatchModelChangeEntry 对首条只记 lastModel 不出行，把它排除掉会让
-          // 其后真正的切换行也因 previous 为空而被跳过（行永不出现）。
-          if (!paired && ctx.modelChangeIndex > 0) {
-            return {
-              excluded: true,
-              reason: `${rule.condition}（同 (provider, modelId) 无配对的 ${MODEL_SELECT_CUSTOM_TYPE} custom_message）`,
-            }
-          }
-        }
-      }
-      return { excluded: false, reason: '' }
-    },
-  }
+function entryBodyOf(confirm) {
+  return confirm?.entry
 }
 
 // ── 归一化 + 差异归因 ─────────────────────────────────────────────────────────
@@ -437,10 +342,10 @@ async function clickSessionItem(ui, label) {
   }
 }
 
-/** logDump 记录按 kind 计数。 */
-function kindCounts(records) {
+/** logDump 确认按 entry type 计数。 */
+function typeCounts(confirms) {
   const out = {}
-  for (const r of records) out[r.kind] = (out[r.kind] ?? 0) + 1
+  for (const confirm of confirms) out[confirm.type] = (out[confirm.type] ?? 0) + 1
   return out
 }
 
@@ -470,9 +375,7 @@ export async function run(ctx) {
   fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'ee-probe', version: '0.0.0' }, null, 2))
   log(`临时 cwd=${cwd}（skill 覆盖面走失效分支 ${MISSING_SKILL_NAME}）`)
 
-  // fold / replayEntries 两条派生：经 jiti 从仓库 TS 源码加载（单一实现，不复制第二套）。
-  // createRequire 的锚点必须是仓库内路径——.agents 是 workspace 级 symlink，Node 的 ESM/CJS
-  // 解析按 realpath 走，从技能目录解析不到仓库 node_modules。
+  // replayEntries 是两侧共同派生入口；确认序列与文件序列都喂同一实现。
   const req = createRequire(path.join(repo, 'package.json'))
   const { createJiti } = req('jiti')
   const jiti = createJiti(pathToFileURL(path.join(repo, 'noop.mjs')).href, {
@@ -480,34 +383,37 @@ export async function run(ctx) {
     moduleCache: false,
     fsCache: false,
   })
-  const foldMod = await jiti.import(pathToFileURL(path.join(repo, 'packages', 'runtime', 'src', 'services', 'session-log', 'fold.ts')).href)
   const coreMod = await jiti.import(pathToFileURL(path.join(repo, 'packages', 'core', 'src', 'domain', 'chat', 'apply-entry.ts')).href)
-  if (typeof foldMod.foldLogRecords !== 'function' || typeof coreMod.replayEntries !== 'function') {
-    throw new Error('fold / apply-entry 派生加载失败（jiti import 未拿到预期导出）')
+  if (typeof coreMod.replayEntries !== 'function') {
+    throw new Error('apply-entry 派生加载失败（jiti import 未拿到 replayEntries）')
   }
-  const exclusion = loadExclusion(repo)
-  log(`exportExcluded 权威源=${exclusion.source}（无条件 ${exclusion.unconditional.size} 条 / 带条件 ${exclusion.conditional.length} 条）`)
 
   let sid = ''
   const dumpLog = async (timeoutMs = 30_000) => {
     const d = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs })
-    return { records: Array.isArray(d.records) ? d.records : [], epoch: Number(d.epoch), watermark: Number(d.watermark) }
+    return {
+      confirms: Array.isArray(d.confirms) ? d.confirms : [],
+      watermark: Number(d.watermark),
+      pathVersion: d.pathVersion,
+      leafEntryId: d.leafEntryId,
+      notices: Array.isArray(d.notices) ? d.notices : [],
+    }
   }
-  /** 阶段进度日志（记录数 + kind 分布，便于失败时定位卡在哪一阶段）。 */
+  /** 阶段进度日志（确认数 + type 分布，便于失败时定位卡在哪一阶段）。 */
   const logProgress = async (label) => {
     try {
       const d = await dumpLog(15_000)
-      log(`${label}: records=${d.records.length} epoch=${d.epoch} W=${d.watermark} kinds=${JSON.stringify(kindCounts(d.records))}`)
+      log(`${label}: confirms=${d.confirms.length} W=${d.watermark} types=${JSON.stringify(typeCounts(d.confirms))}`)
     } catch (e) {
       log(`${label}: logDump 失败（${e instanceof Error ? e.message : String(e)}）`)
     }
   }
-  /** 等某类记录在场（确定性阶段边界，防扩展 LLM 调用抢占 faux 队列）。 */
+  /** 等某类确认在场（确定性阶段边界，防扩展 LLM 调用抢占 faux 队列）。 */
   const waitForRecord = async (predicate, label, timeoutMs = 180_000) => {
     const hit = await pollUntil(
       async () => {
-        const { records } = await dumpLog()
-        return records.some(predicate) ? records : null
+        const { confirms } = await dumpLog()
+        return confirms.some(predicate) ? confirms : null
       },
       { timeoutMs, intervalMs: 500, label },
     ).catch(() => null)
@@ -566,11 +472,11 @@ export async function run(ctx) {
     // entry 记录；通知经 steer 档注入会多驱动一个 assistant 轮次，一并等它收尾。
     const bgRecords = await waitForRecord(
       (r) => { const e = entryBodyOf(r)
-        return e?.type === 'message' && e.message?.role === 'custom' && e.message?.customType === BG_BASH_CUSTOM_TYPE },
+        return e?.type === 'custom_message' && e.customType === BG_BASH_CUSTOM_TYPE },
       `background-bash 的 custom_message 记录在场（customType=${BG_BASH_CUSTOM_TYPE}）`,
     )
     ev.assert(`C: custom_message 通知族记录在场（customType=${BG_BASH_CUSTOM_TYPE}）`, bgRecords !== null, {
-      channel: 'C', expected: `entry{message.role=custom, customType=${BG_BASH_CUSTOM_TYPE}}`, actual: bgRecords === null ? '未出现' : '在场',
+      channel: 'C', expected: `entry{type:custom_message, customType=${BG_BASH_CUSTOM_TYPE}}`, actual: bgRecords === null ? '未出现' : '在场',
     })
     const bgExtra = await protocol.waitTurnEnd(sid, { since: protocol.events.length, timeoutMs: 180_000 })
       .then((e) => e.type)
@@ -714,12 +620,15 @@ export async function run(ctx) {
     })
 
     // ── 段 10：失效 skill 注入提示记录（notice{skill}）─────────────────────
-    const skillRecords = await waitForRecord(
-      (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
-      '失效 skill 注入提示的 notice{skill} 记录在场',
-    )
-    ev.assert('C: 失效 skill 注入提示记录在场（notice{kind:skill}）', skillRecords !== null, {
-      channel: 'C', expected: 'notice{skill}', actual: skillRecords === null ? '未出现' : '在场',
+    const skillNotices = await pollUntil(
+      async () => {
+        const { notices } = await dumpLog()
+        return notices.some((notice) => notice.kind === 'skill') ? notices : null
+      },
+      { timeoutMs: 180_000, intervalMs: 500, label: '失效 skill 注入提示的 notice{skill} 在场' },
+    ).catch(() => null)
+    ev.assert('C: 失效 skill 注入提示记录在场（notice{kind:skill}）', skillNotices !== null, {
+      channel: 'C', expected: 'notice{skill}', actual: skillNotices === null ? '未出现' : '在场',
     })
 
     // ── 段 11：交接（HANDOFF_PROMPT_TEMPLATE user entry → 交接指令行）──────
@@ -734,55 +643,50 @@ export async function run(ctx) {
     ev.step({ step: 'session.handoff', channel: 'B', exitCode: 0, stats: { status: handed?.status } })
     await logProgress('交接完成')
 
-    // ── 段 12：export(log) ≡ 文件重放 ────────────────────────────────────
+    // ── 段 12：logDump.confirms ≡ 文件逐行重放 ─────────────────────────────
     const dump = await dumpLog()
-    ev.assert('C: 日志已种子化（epoch≥1 且记录非空）', dump.epoch >= 1 && dump.records.length > 0, {
-      channel: 'C', expected: 'epoch>=1 且 records>0', actual: `epoch=${dump.epoch} records=${dump.records.length} watermark=${dump.watermark}`,
-    })
-
-    // 在飞闭合不变式：回合全部结束后不得有未闭合的 message_start（否则 fold 缺该 assistant
-    // 而文件侧有——正是 perf-batch F-15 修过的 key 闭合簿记）。
-    const openStarts = foldMod.openStartOrder(dump.records)
-    ev.assert('C: 回合全部结束后无未闭合 message_start（fold 与文件侧重放同基）', openStarts.length === 0, {
+    ev.assert('C: 文件确认序列非空且带 pathVersion', dump.confirms.length > 0 && dump.pathVersion !== undefined, {
       channel: 'C',
-      expected: '0 条 open',
-      actual: openStarts.map((o) => `${o.key}@${o.seq}`).join(', ') || '0 条',
+      expected: 'confirms>0 且 pathVersion 在场',
+      actual: `confirms=${dump.confirms.length} watermark=${dump.watermark}`,
     })
 
-    // 日志侧：fold(records, W) —— 与 session.history 快照同一函数（SSOT 派生）
-    const logMessages = foldMod.foldLogRecords(dump.records, dump.watermark)
-
-    // 文件侧：剥 header + 活跃路径裁剪 → 按 exportExcluded 剔除 → replayEntries
     const sessionFile = findSessionJsonl(dataDir, sid)
     ev.assert('C: pi 会话文件在场（首条 user 消息即建文件）', sessionFile !== null, {
       channel: 'C', expected: '<dataDir>/agent/sessions/<编码cwd>/<sid>.jsonl', actual: String(sessionFile),
     })
     if (sessionFile === null) throw new Error('pi 会话文件缺失，无法构造文件侧参照序列')
-    const rawEntries = readSessionEntries(sessionFile)
-    const branchEntries = activePathEntries(rawEntries)
-    const modelSelectPairs = new Set()
-    for (const e of branchEntries) {
-      // 配对事实源 = custom_message 型 entry（pi appendCustomMessageEntry 的落盘形态）
-      if (e?.type === 'custom_message' && e.customType === MODEL_SELECT_CUSTOM_TYPE) {
-        const d = e.details
-        if (d && typeof d === 'object' && !Array.isArray(d)
-          && typeof d.provider === 'string' && typeof d.modelId === 'string') {
-          modelSelectPairs.add(`${d.provider}/${d.modelId}`)
-        }
+    const physicalLines = readSessionLines(sessionFile).filter((item) => item.entry?.type !== 'session')
+    const confirmByOrdinal = new Map(dump.confirms.map((confirm) => [confirm.ordinal, confirm]))
+    const lineMismatches = []
+    for (const { ordinal, entry } of physicalLines) {
+      const confirm = confirmByOrdinal.get(ordinal)
+      if (confirm === undefined || confirm.entryId !== entry.id || confirm.type !== entry.type) {
+        lineMismatches.push({ ordinal, entryId: entry.id, type: entry.type, confirm })
       }
     }
-    const skipped = []
-    const kept = []
-    let modelChangeIndex = -1
-    for (const e of branchEntries) {
-      if (e?.type === 'model_change') modelChangeIndex += 1
-      const verdict = exclusion.judge(e, { modelSelectPairs, modelChangeIndex })
-      if (verdict.excluded) skipped.push({ type: e.type, reason: verdict.reason })
-      else kept.push(e)
+    ev.assert('C: 每个非 header 文件行都有同序号确认，零显式排除', lineMismatches.length === 0
+      && dump.confirms.length === physicalLines.length
+      && new Set(dump.confirms.map((confirm) => confirm.ordinal)).size === dump.confirms.length, {
+      channel: 'C',
+      expected: '逐行 ordinal/entryId/type 全等，confirm 数 = 文件非 header 行数',
+      actual: `mismatches=${lineMismatches.length} confirms=${dump.confirms.length} lines=${physicalLines.length}`,
+    })
+    if (lineMismatches.length > 0 || dump.confirms.length !== physicalLines.length) {
+      ev.attach('confirm-line-mismatches', JSON.stringify(lineMismatches, null, 2))
+      throw new Error('logDump.confirms 与文件物理行不一致')
     }
-    const fileMessages = coreMod.replayEntries(kept)
 
-    const logNorm = logMessages.map(normalizeMessage)
+    const confirmEntries = dump.confirms.map((confirm) => confirm.entry)
+    ev.assert('C: 确认序列 entry 全文在场（无 oversize 缺省）', confirmEntries.every((entry) => entry !== undefined), {
+      channel: 'C', expected: '每条 confirm 带 entry', actual: `missing=${confirmEntries.filter((entry) => entry === undefined).length}`,
+    })
+    const rawEntries = physicalLines.map((item) => item.entry)
+    const branchEntries = activePathEntries(rawEntries)
+    const logMessages = coreMod.replayEntries(confirmEntries)
+    const fileMessages = coreMod.replayEntries(branchEntries)
+
+    const logNorm = logMessages.messages.map(normalizeMessage)
     const fileNorm = fileMessages.messages.map(normalizeMessage)
     const { prefix, suffix, diffs } = diffSequences(logNorm, fileNorm)
 
@@ -791,13 +695,13 @@ export async function run(ctx) {
       channel: 'C',
       exitCode: diffs.length === 0 ? 0 : 1,
       stats: {
-        logRecords: dump.records.length,
-        logKinds: kindCounts(dump.records),
+        logConfirms: dump.confirms.length,
+        logTypes: typeCounts(dump.confirms),
         watermark: dump.watermark,
         logMessages: logNorm.length,
         fileEntries: rawEntries.length,
         branchEntries: branchEntries.length,
-        excludedEntries: skipped.length,
+        excludedEntries: 0,
         fileMessages: fileNorm.length,
         commonPrefix: prefix,
         commonSuffix: suffix,
@@ -810,7 +714,7 @@ export async function run(ctx) {
     const push = (name, how, participates, basis) => coverage.push({ form: name, how, participates, basis })
 
     const systemEntries = branchEntries.filter((e) => e.type === 'message' && e.message?.role === 'system')
-    const systemLogRecords = dump.records.filter(
+    const systemLogRecords = dump.confirms.filter(
       (r) => { const e = entryBodyOf(r)
         return e?.type === 'message' && e.message?.role === 'system' },
     )
@@ -823,7 +727,7 @@ export async function run(ctx) {
     )
     push(
       'model_change（model_select 路径）',
-      `model.switch faux-1 → faux-1-reasoning（文件侧 ${branchEntries.filter((e) => e.type === 'model_change').length} 条；日志侧 ${dump.records.filter((r) => (entryBodyOf(r))?.type === 'model_change').length} 条）`,
+      `model.switch faux-1 → faux-1-reasoning（文件侧 ${branchEntries.filter((e) => e.type === 'model_change').length} 条；日志侧 ${dump.confirms.filter((r) => (entryBodyOf(r))?.type === 'model_change').length} 条）`,
       '参与（真实变化 → 模型切换 system 行）',
       '不排除（_recordSelection 路径才排除；本剧本非 virtual model 会话，切换必经 model_select）',
     )
@@ -872,30 +776,28 @@ export async function run(ctx) {
     push(
       'custom notice（失效 skill）',
       `composer 发送含 <taiji-skill name="${MISSING_SKILL_NAME}"/> 的文本 → skill_missing 降级`,
-      '不参与（notice 记录无 entry 体，fold 不投影；提示行由快照 notices 段与 records 回放承载）',
-      '不适用（notice 是 taiji 自产记录种类，文件侧无对应 entry）',
+      '不参与确认序列（notice 无文件 entry）',
+      'F-R3 验证 notice 重同步可得性',
     )
     push(
-      'exportExcluded 显式排除项',
-      skipped.length === 0
-        ? '本轮零命中（脚本化会话未产生被排除类型的 entry）'
-        : [...new Set(skipped.map((s) => s.type))].join(', '),
-      '不参与（按登记规则从文件侧参照序列剔除后对照）',
-      skipped.length === 0 ? '无' : [...new Set(skipped.map((s) => `${s.type}: ${s.reason}`))].join(' | '),
+      '显式排除项',
+      '零；所有文件非 header 行均参与逐行确认与 replayEntries 对照',
+      '全部参与',
+      '无',
     )
 
     ev.attach('coverage-matrix', JSON.stringify(coverage, null, 2))
-    ev.attach('excluded-entries', JSON.stringify({ source: exclusion.source, skipped }, null, 2))
+    ev.attach('excluded-entries', JSON.stringify({ skipped: [], reason: 'zero explicit exclusions' }, null, 2))
     ev.attach('export-equiv-summary', JSON.stringify({
       sid,
-      epoch: dump.epoch,
       watermark: dump.watermark,
-      logRecords: dump.records.length,
-      logKinds: kindCounts(dump.records),
+      pathVersion: dump.pathVersion,
+      logConfirms: dump.confirms.length,
+      logTypes: typeCounts(dump.confirms),
       logMessages: logNorm.length,
       fileEntries: rawEntries.length,
       branchEntries: branchEntries.length,
-      excludedEntries: skipped.length,
+      excludedEntries: 0,
       fileMessages: fileNorm.length,
       commonPrefix: prefix,
       commonSuffix: suffix,
@@ -921,7 +823,8 @@ export async function run(ctx) {
       )
     }
 
-    log(`EXPORT_EQUIV_OK messages=${logNorm.length} records=${dump.records.length} entries=${branchEntries.length} excluded=${skipped.length}`)
+    log(`EXPORT_EQUIV_OK messages=${logNorm.length} confirms=${dump.confirms.length} entries=${branchEntries.length} excluded=0`)
+    log('NO_EXCLUDED_TYPES')
     await ui.screenshot('r1-final')
     return { uncovered: [], gotchas }
   } catch (e) {
@@ -954,10 +857,10 @@ export async function run(ctx) {
       const d = await dumpLog(20_000).catch(() => null)
       if (d) {
         ev.attach('failure-logDump', JSON.stringify({
-          epoch: d.epoch,
+          pathVersion: d.pathVersion,
           watermark: d.watermark,
-          records: d.records.length,
-          kinds: kindCounts(d.records),
+          confirms: d.confirms.length,
+          types: typeCounts(d.confirms),
         }, null, 2))
       }
       const sf = findSessionJsonl(dataDir, sid)

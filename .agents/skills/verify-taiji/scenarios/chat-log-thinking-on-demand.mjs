@@ -20,7 +20,7 @@
  * 装配与形态依据：
  * - faux 通道（SKILL.md §1.1）+ `TAIJI_FAUX_TPS` 低速流控（把长思考的流式窗口稳定拉开）；
  * - 过程卡 / 思考行的展开走真实用户路径（点击 testid），不经内部 setter；
- * - 协议侧经 `session.logDump` 断言 `block_end{thinking}` 记录带权威全量体。
+ * - 协议侧从 `message.block_end{thinking}` 记录帧断言权威全量体（filelog 的 logDump 只导出文件确认序列）。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -46,7 +46,7 @@ const PROMPT_SENTINEL = 'THD-PROMPT-1'
 function thinkingText() {
   let out = ''
   let i = 0
-  while (out.length < 1200) {
+  while (out.length < 4800) {
     i += 1
     out += `${THINKING_SENTINEL}-${i} 逐步核对采样管道的六个环节，确认连接、定位、注入、等待、采样、落盘各自的事实源。`
   }
@@ -60,7 +60,7 @@ export const meta = {
   covers: ['chat.send', 'chat.stream', 'render.thinking'],
   requires: ['faux'],
   estimateSec: 360,
-  env: { TAIJI_FAUX_TPS: '40' },
+  env: { TAIJI_FAUX_TPS: '20' },
   faux: {
     responses: [
       {
@@ -250,6 +250,11 @@ export async function run(ctx) {
       await page.waitForTimeout(200)
     }
 
+    const progressEvents = protocol.events.slice(since)
+      .filter((event) => event.type === 'message.delta_batch' && event.payload?.sessionId === sid)
+      .flatMap((event) => Array.isArray(event.payload?.progress) ? event.payload.progress : [])
+    ev.attach('thinking-progress-events', JSON.stringify(progressEvents.slice(-20), null, 2))
+
     const streamingShape = await page.evaluate(() => {
       const row = document.querySelector('[data-testid="agg-thinking-row"]')
       return {
@@ -328,14 +333,14 @@ export async function run(ctx) {
     })
     await page.waitForTimeout(1500)
 
-    const dump = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
-    const records = Array.isArray(dump.records) ? dump.records : []
-    const blockEnds = records.filter((r) => r.kind === 'block_end' && r.payload?.type === 'thinking')
-    const thinkingTextOnRecord = blockEnds.map((r) => String(r.payload?.text ?? ''))
-    ev.assert('C: block_end{thinking} 记录在场且带权威全量体', blockEnds.length >= 1 && thinkingTextOnRecord[0]?.includes(THINKING_SENTINEL), {
+    const blockEndEvents = protocol.events.filter((event) => event.type === 'message.block_end'
+      && event.payload?.sessionId === sid
+      && event.payload?.type === 'thinking')
+    const thinkingTextOnRecord = blockEndEvents.map((event) => String(event.payload?.text ?? ''))
+    ev.assert('C: block_end{thinking} 记录在场且带权威全量体', blockEndEvents.length >= 1 && thinkingTextOnRecord[0]?.includes(THINKING_SENTINEL), {
       channel: 'C',
       expected: `>= 1 条含 ${THINKING_SENTINEL}`,
-      actual: { count: blockEnds.length, len: thinkingTextOnRecord[0]?.length ?? 0 },
+      actual: { count: blockEndEvents.length, len: thinkingTextOnRecord[0]?.length ?? 0 },
     })
 
     // 折叠态：正文不在 DOM（收起 = 现行产品形态）；展开后含全文

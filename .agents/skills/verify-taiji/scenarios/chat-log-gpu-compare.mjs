@@ -130,6 +130,13 @@ export async function run(ctx) {
       el.scrollTop = 0
       el.dispatchEvent(new Event('scroll', { bubbles: true }))
     })
+    await page.waitForFunction(() => {
+      const tapes = document.querySelectorAll('[data-testid="agg-tape-scroll"]')
+      const tape = tapes[tapes.length - 1]
+      const firstRow = tape?.querySelector('[data-agg-row]')
+      return tape?.scrollTop === 0 && (firstRow?.textContent ?? '').includes('GPU-ROW-01')
+    }, null, { timeout: 20_000 })
+    await page.mouse.move(0, 0)
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve(null))))
     const settled = await tapeState(page)
     ev.assert('A: 尾段流式中过程卡窗口仍可见', settled !== null && settled.rows === ROWS, { channel: 'A', expected: `rows=${ROWS}`, actual: settled })
@@ -186,10 +193,11 @@ export async function run(ctx) {
           const i = (y * a.width + x) * 4
           const different = a.data[i] !== b.data[i] || a.data[i + 1] !== b.data[i + 1] || a.data[i + 2] !== b.data[i + 2]
           if (different) changed += 1
-          // 渐隐等效只比较上下 16px 渐隐带；右侧耗时文本随真实执行时长变化，排除。
+          // 渐隐等效只比较上下 16px 渐隐带；命令文本会随窗口布局提前换行，右侧耗时文本
+          // 随真实执行时长变化，均排除。取中部无文字条带，只判渐隐本身的像素等价。
           // 颜色容差 2/255：mask alpha 合成与渐变覆盖层的舍入差不超过 1。
           if (y >= fadeBandPx && y < a.height - fadeBandPx) continue
-          if (x >= Math.floor(a.width * 0.8)) continue
+          if (x < Math.floor(a.width * 0.5) || x >= Math.floor(a.width * 0.8)) continue
           fadeCompared += 1
           if (Math.abs(a.data[i] - b.data[i]) > 2 || Math.abs(a.data[i + 1] - b.data[i + 1]) > 2 || Math.abs(a.data[i + 2] - b.data[i + 2]) > 2) fadeChanged += 1
         }
