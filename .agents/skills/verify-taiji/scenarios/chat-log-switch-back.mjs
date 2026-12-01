@@ -535,7 +535,11 @@ export async function run(ctx) {
     // records 回放可得（api.md 对账表 SkillNoticeInline 行归类「记录（新）」）；DOM 内联行
     // 本形态结构性不可达（段 2.5 注释），不重复由记录条数承担。
     const finalDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
+    const finalPendingCount = Array.isArray(finalDump.pending) ? finalDump.pending.length : 0
     const skillNoticeRecords = skillNoticeRecordsOf(finalDump)
+    ev.assert('C: 最终 pending 收敛为 0', finalPendingCount === 0, {
+      channel: 'C', expected: 0, actual: finalPendingCount,
+    })
     ev.assert('A: 失效 skill 注入提示切回后仍在且不重复（notice{kind:skill} 记录恰一条）', skillNoticeRecords.length === 1, {
       channel: 'A',
       expected: 1,
@@ -569,6 +573,7 @@ export async function run(ctx) {
       leafEntryId: dump.leafEntryId,
       confirms: dumpConfirms.length,
       aliases: (dump.aliases ?? []).length,
+      pending: finalPendingCount,
       expectedTokens,
       shownTokens,
       skillNoticeRecords: skillNoticeRecords.length,
