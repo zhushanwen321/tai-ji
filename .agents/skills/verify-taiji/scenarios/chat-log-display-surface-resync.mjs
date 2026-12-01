@@ -338,14 +338,6 @@ export async function run(ctx) {
     }
 
     // notice.append：已建立尾读状态时回执带 sessionId/afterOrdinal；未知会话拒绝且不产记录。
-    const appendWatermark = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
-    const appendReceipt = await protocol.call('notice.append', {
-      sessionId: sidA, kind: 'mobile-action', text: 'DS mobile action receipt',
-    }, { timeoutMs: 60_000 })
-    ev.assert('C: notice.append reply 带 sessionId 与当前水位', appendReceipt?.sessionId === sidA
-      && appendReceipt?.afterOrdinal === appendWatermark && typeof appendReceipt?.key === 'string', {
-      channel: 'C', expected: `sessionId=${sidA} afterOrdinal=${appendWatermark}`, actual: JSON.stringify(appendReceipt),
-    })
     const unknownSid = '00000000-0000-4000-8000-000000000000'
     const appendError = await protocol.call('notice.append', {
       sessionId: unknownSid, kind: 'mobile-action', text: 'must not be recorded',
@@ -367,6 +359,14 @@ export async function run(ctx) {
       channel: 'B', expected: 'message.complete 非 error', actual: `${end1.type} ${end1.payload?.stopReason ?? ''}`,
     })
     const recSkillLive = await sampleRecords()
+    const appendWatermark = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
+    const appendReceipt = await protocol.call('notice.append', {
+      sessionId: sidA, kind: 'mobile-action', text: 'DS mobile action receipt',
+    }, { timeoutMs: 60_000 })
+    ev.assert('C: notice.append reply 带 sessionId 与当前水位', appendReceipt?.sessionId === sidA
+      && appendReceipt?.afterOrdinal === appendWatermark && typeof appendReceipt?.key === 'string', {
+      channel: 'C', expected: `sessionId=${sidA} afterOrdinal=${appendWatermark}`, actual: JSON.stringify(appendReceipt),
+    })
     ev.assert('C: 失效 skill 注入提示记录在场（notice{kind:skill}，reason=skill_missing）', recSkillLive.skill >= 1, {
       channel: 'C', expected: '>=1 条 notice{skill}', actual: `${recSkillLive.skill} 条`,
     })
@@ -433,7 +433,7 @@ export async function run(ctx) {
     await scrollMessageStream(page, 'top')
     const skillInlineCount = await pollUntil(
       async () => {
-        const count = await countSystemNoticeText(page, MISSING_SKILL_NAME)
+        const count = await page.locator('[data-testid="skill-notice-inline"]').count()
         return count === 2 ? count : null
       },
       { timeoutMs: 60_000, intervalMs: 250, label: '两条 skill 提示 DOM 内联行恰在场' },
@@ -446,6 +446,10 @@ export async function run(ctx) {
     ev.assert('C: skill chip 提示切回后仍两条且不重定位', recSkillChipBack.skill === 2
       && recSkillChipBack.skillAfterOrdinals[1] === skillChipWatermark, {
       channel: 'C', expected: `skill=2 afterOrdinal=${skillChipWatermark}`, actual: JSON.stringify(recSkillChipBack),
+    })
+    const skillInlineBack = await page.locator('[data-testid="skill-notice-inline"]').count()
+    ev.assert('A: 两条 skill 提示切回后 DOM 仍各恰一条', skillInlineBack === 2, {
+      channel: 'A', expected: 2, actual: skillInlineBack,
     })
     log('SKILL_NOTICE_DOM_OK')
 
@@ -659,12 +663,17 @@ export async function run(ctx) {
     ev.assert('A: WS 断连重连 + 切回后 fork 反馈行仍恰一份', rowsAfterReconnect.fork === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.fork })
     const recAfterReconnect = await sampleRecords()
     ev.assert('C: WS 断连重连后 notice 记录条数不变（skill/stopped/fork 三类都不增不减）',
-      recAfterReconnect.skill === recSkillLive.skill
+      recAfterReconnect.skill === recSkillChipBack.skill
       && recAfterReconnect.stopped === recStoppedLive.stopped
       && recAfterReconnect.fork === recForkLive.fork, {
       channel: 'C',
-      expected: `skill=${recSkillLive.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
+      expected: `skill=${recSkillChipBack.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
       actual: `skill=${recAfterReconnect.skill} stopped=${recAfterReconnect.stopped} fork=${recAfterReconnect.fork}`,
+    })
+    await scrollMessageStream(page, 'top')
+    const skillInlineReconnect = await page.locator('[data-testid="skill-notice-inline"]').count()
+    ev.assert('A: WS 重连后两条 skill 提示 DOM 仍各恰一条', skillInlineReconnect === 2, {
+      channel: 'A', expected: 2, actual: skillInlineReconnect,
     })
     ev.attach('rows-after-reconnect', JSON.stringify(rowsAfterReconnect))
 
@@ -681,11 +690,11 @@ export async function run(ctx) {
     ev.assert('A: 重开 session 后 fork 反馈行仍恰一份', rowsReopen.fork === 1, { channel: 'A', expected: 1, actual: rowsReopen.fork })
     const recReopen = await sampleRecords()
     ev.assert('C: 重开 session 后 notice 记录条数不变（skill/stopped/fork）',
-      recReopen.skill === recSkillLive.skill
+      recReopen.skill === recSkillChipBack.skill
       && recReopen.stopped === recStoppedLive.stopped
       && recReopen.fork === recForkLive.fork, {
       channel: 'C',
-      expected: `skill=${recSkillLive.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
+      expected: `skill=${recSkillChipBack.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
       actual: `skill=${recReopen.skill} stopped=${recReopen.stopped} fork=${recReopen.fork}`,
     })
     ev.attach('rows-reopen', JSON.stringify(rowsReopen))
