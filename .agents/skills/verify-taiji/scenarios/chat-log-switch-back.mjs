@@ -396,15 +396,30 @@ export async function run(ctx) {
     // notice{kind:'skill'} 记录（成功注入按 D8 静默、零记录——这正是覆盖面改用失效 skill
     // 的理由）。断言点放在回合落成后：notice 在 prompt 受理后发布，此刻必已在日志里，
     // 且不占流式窗口（切走必须赶在首段正文写完前，见段 3）。
-    const skillNoticeRecordsOf = (dump) => (Array.isArray(dump?.notices) ? dump.notices : Array.isArray(dump?.records) ? dump.records : []).filter(
-      (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
-    )
+    const noticeBodyOf = (record) => record?.payload ?? record ?? {}
+    const skillNoticeRecordsOf = (dump) => {
+      const records = [
+        ...(Array.isArray(dump?.notices) ? dump.notices : []),
+        ...(Array.isArray(dump?.records) ? dump.records : []),
+      ]
+      const matched = records.filter((record) =>
+        record?.kind === 'skill' || (record?.kind === 'notice' && noticeBodyOf(record).kind === 'skill'),
+      )
+      const byKey = new Map()
+      for (const record of matched) {
+        const key = record?.key ?? noticeBodyOf(record).key
+        if (typeof key === 'string' && key !== '') byKey.set(key, record)
+        else byKey.set(Symbol(), record)
+      }
+      return [...byKey.values()]
+    }
     const earlyDump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
     const earlySkillNotices = skillNoticeRecordsOf(earlyDump)
-    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, earlySkillNotices.length === 1 && earlySkillNotices[0].payload?.details?.reason === 'skill_missing' && (earlySkillNotices[0].payload?.details?.skills ?? []).includes(MISSING_SKILL_NAME), {
+    const earlySkillDetails = noticeBodyOf(earlySkillNotices[0]).details
+    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, earlySkillNotices.length === 1 && earlySkillDetails?.reason === 'skill_missing' && (earlySkillDetails?.skills ?? []).includes(MISSING_SKILL_NAME), {
       channel: 'A',
       expected: `1 条 notice{skill}，reason=skill_missing，skills 含 ${MISSING_SKILL_NAME}`,
-      actual: `${earlySkillNotices.length} 条${earlySkillNotices[0] ? `（reason=${earlySkillNotices[0].payload?.details?.reason}）` : ''}`,
+      actual: `${earlySkillNotices.length} 条${earlySkillNotices[0] ? `（reason=${earlySkillDetails?.reason}）` : ''}`,
     })
 
     // ── 段 7：落成态断言（折叠态 = 现行产品形态）+ 轮头 tokens ─────────────
@@ -524,7 +539,7 @@ export async function run(ctx) {
     ev.assert('A: 失效 skill 注入提示切回后仍在且不重复（notice{kind:skill} 记录恰一条）', skillNoticeRecords.length === 1, {
       channel: 'A',
       expected: 1,
-      actual: `${skillNoticeRecords.length}${skillNoticeRecords[0] ? `（reason=${skillNoticeRecords[0].payload?.details?.reason}）` : ''}`,
+      actual: `${skillNoticeRecords.length}${skillNoticeRecords[0] ? `（reason=${noticeBodyOf(skillNoticeRecords[0]).details?.reason}）` : ''}`,
     })
     // 覆盖面切回同样不得拉 pi entry 树
     const finalWindow = readRuntimeLog(dataDir).slice(logLenBeforeFinalBack)

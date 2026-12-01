@@ -169,6 +169,27 @@ export function cmdOf(pid) {
   return r.status === 0 ? r.stdout.trim() : ''
 }
 
+/**
+ * 从端口占用者中筛出本实例的 Electron PID。
+ *
+ * launcher 退出后 Electron 可能孤儿化并继续占 CDP 端口；只同时满足以下两项的 PID
+ * 才允许清理：命令行位于本 repo 内，且 remote-debugging-port 等于本实例 cdpPort。
+ * 不做进程名/父 PID/宽泛字符串猜测。
+ */
+export function ownedElectronPids(repo, cdpPort, pids, commandOf = cmdOf) {
+  if (!cdpPort) return []
+  const repoRoot = path.resolve(repo)
+  const portFlag = new RegExp(`(?:^|\\s)--remote-debugging-port(?:=|\\s+)${cdpPort}(?=\\s|$)`)
+  return [...new Set(pids.map(String))].filter((pid) => {
+    const command = commandOf(pid)
+    const repoIndex = command.indexOf(repoRoot)
+    if (repoIndex < 0) return false
+    const afterRepo = command[repoIndex + repoRoot.length]
+    const belongsToRepo = afterRepo === undefined || afterRepo === path.sep || /\s/.test(afterRepo)
+    return belongsToRepo && portFlag.test(command)
+  })
+}
+
 /** CDP /json/list（不可达 = null）。 */
 export function cdpPages(port, timeoutMs = 3_000) {
   return new Promise((resolve) => {
@@ -794,11 +815,35 @@ export function createInstance(options = {}) {
           })
         }
       }
+      const launcherGone = await pollUntil(
+        () => exitInfo !== null || !isAlive(pid),
+        { timeoutMs, intervalMs: 400 },
+      )
+      if (!launcherGone) {
+        throw new InstanceError(`launcher PID ${pid} 未在 ${timeoutMs}ms 内退出`, {
+          hint: '按 PID 核对命令行后手工处置（禁 pkill / 进程组宽匹配）',
+          evidence: { pid, command: cmdOf(pid), ports, logTail: api.logTail(60) },
+        })
+      }
+      const owners = [...new Set(ports.flatMap((port) => portOwners(port)))]
+      const orphanPids = ownedElectronPids(repo, parsed?.cdpPort, owners).filter((owner) => owner !== String(pid))
+      for (const owner of orphanPids) {
+        try {
+          process.kill(Number(owner), 'SIGTERM')
+        } catch (e) {
+          if (e?.code !== 'ESRCH') {
+            throw new InstanceError(`kill orphan Electron ${owner} 失败: ${e instanceof Error ? e.message : String(e)}`, {
+              hint: '按残留 PID 逐个核对命令行后处置（禁 pkill）',
+              evidence: { pid: owner, command: cmdOf(owner), ports },
+            })
+          }
+        }
+      }
       const freed = await pollUntil(
         async () => {
           const portsFree = ports.every((p) => portOwners(p).length === 0)
-          const exited = exitInfo !== null || !isAlive(pid)
-          return portsFree && exited
+          const orphansExited = orphanPids.every((owner) => !isAlive(Number(owner)))
+          return portsFree && orphansExited
         },
         { timeoutMs, intervalMs: 400 },
       )
@@ -807,10 +852,10 @@ export function createInstance(options = {}) {
           .map((p) => ({ port: p, pids: portOwners(p) }))
           .filter((x) => x.pids.length > 0)
           .map((x) => `:${x.port} → PID ${x.pids.join(',')}`)
-        if (isAlive(pid)) residual.push(`PID ${pid} 仍存活（SIGTERM 未生效）`)
+        residual.push(...orphanPids.filter((owner) => isAlive(Number(owner))).map((owner) => `PID ${owner} 仍存活（SIGTERM 未生效）`))
         throw new InstanceError(`端口未在 ${timeoutMs}ms 内释放`, {
           hint: '按残留 PID 逐个核对命令行（只杀自己实例的 PID；禁 pkill）',
-          evidence: { residual, pid, logTail: api.logTail(60) },
+          evidence: { residual, pid, orphanPids, logTail: api.logTail(60) },
         })
       }
       await api.releaseClients()
