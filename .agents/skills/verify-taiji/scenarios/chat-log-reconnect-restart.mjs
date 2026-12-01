@@ -82,10 +82,22 @@ const SENTINEL_KILLED_INFLIGHT = 'RST-TEXT-2'
 const MISSING_SKILL_NAME = 'chat-log-probe-missing'
 
 /** notice{kind:'skill'} 记录过滤（F3 覆盖面：runtime 记录侧，DOM 内联行本形态不可达，见头注）。 */
+const noticeBodyOf = (record) => record?.payload ?? record ?? {}
 function skillNoticeRecordsOf(dump) {
-  return (Array.isArray(dump?.notices) ? dump.notices : Array.isArray(dump?.records) ? dump.records : []).filter(
-    (r) => r.kind === 'notice' && r.payload?.kind === 'skill',
+  const records = [
+    ...(Array.isArray(dump?.notices) ? dump.notices : []),
+    ...(Array.isArray(dump?.records) ? dump.records : []),
+  ]
+  const matched = records.filter((record) =>
+    record?.kind === 'skill' || (record?.kind === 'notice' && noticeBodyOf(record).kind === 'skill'),
   )
+  const byKey = new Map()
+  for (const record of matched) {
+    const key = record?.key ?? noticeBodyOf(record).key
+    if (typeof key === 'string' && key !== '') byKey.set(key, record)
+    else byKey.set(Symbol(), record)
+  }
+  return [...byKey.values()]
 }
 
 export const meta = {
@@ -425,7 +437,7 @@ export async function run(ctx) {
     // 零记录——这正是覆盖面改用失效 skill 的理由）。
     const dumpBeforeSever = await protocol.call('session.logDump', { sessionId: sid }, { timeoutMs: 60_000 })
     const skillNoticesBeforeSever = skillNoticeRecordsOf(dumpBeforeSever)
-    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, skillNoticesBeforeSever.length >= 1 && skillNoticesBeforeSever.every((r) => r.payload?.details?.reason === 'skill_missing'), {
+    ev.assert(`A: 失效 skill 注入提示在场（${MISSING_SKILL_NAME} → skill_missing 降级分支，notice{kind:skill} 记录）`, skillNoticesBeforeSever.length >= 1 && skillNoticesBeforeSever.every((r) => noticeBodyOf(r).details?.reason === 'skill_missing'), {
       channel: 'A',
       expected: `>=1 条 notice{skill}，reason 恒 skill_missing`,
       actual: `${skillNoticesBeforeSever.length} 条`,
@@ -434,7 +446,7 @@ export async function run(ctx) {
       pathVersion: dumpBeforeSever.pathVersion,
       watermark: dumpBeforeSever.watermark,
       confirms: (dumpBeforeSever.confirms ?? []).length,
-      notices: (dumpBeforeSever.notices ?? []).map((r) => r.payload),
+      notices: (dumpBeforeSever.notices ?? []).map(noticeBodyOf),
     }, null, 2))
 
     // ── 段 4：形态 ② —— 长回合流式中 sever WS → 回合在 runtime 侧照常完成 ──
