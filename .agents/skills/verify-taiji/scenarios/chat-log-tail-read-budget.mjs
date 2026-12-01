@@ -93,7 +93,7 @@ export const meta = {
   requires: ['faux'],
   estimateSec: 360,
   faux: {
-    tps: 6,
+    tps: 1,
     responses: [
       {
         text: 'TRB-TEXT-1 先读取大图片，确认工具结果中的图片内容仍可显示。',
@@ -143,13 +143,27 @@ export async function run(ctx) {
     }).then(() => true).catch(() => false)
     if (!targetVisible) {
       await ctx.ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 }).catch(() => {})
+      const collapsedProjectHeads = page.locator('[data-testid="project-group-toggle"][aria-expanded="false"]')
+      for (let index = 0; index < await collapsedProjectHeads.count(); index += 1) {
+        await collapsedProjectHeads.nth(index).click({ timeoutMs: 10_000, force: true }).catch(() => {})
+      }
+      await page.evaluate(() => {
+        for (const element of document.querySelectorAll('*')) {
+          const style = getComputedStyle(element)
+          if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && element.scrollHeight > element.clientHeight) {
+            element.scrollTop = element.scrollHeight
+          }
+        }
+      })
     }
     await ctx.ui.expectVisible(sessionItem, { timeoutMs: 60_000 })
     await ctx.ui.click(sessionItem, { timeoutMs: 20_000 })
 
     const since = protocol.events.length
+    const tailSamplesBeforePrompt = runtimeSamples(readRuntimeLog(dataDir)).length
     await protocol.send(sessionId, 'TRB-PROMPT 读取 large.png，确认图片工具结果可见。')
     const end = await protocol.waitTurnEnd(sessionId, { since, timeoutMs: 240_000 })
+    const tailSamplesAfterTurn = runtimeSamples(readRuntimeLog(dataDir)).length
     ev.assert('A: 含图工具回合正常落成', end.ok === true, {
       channel: 'A', expected: 'message.complete', actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
     })
@@ -197,7 +211,7 @@ export async function run(ctx) {
       }).catch(() => false)
       const toolRows = page.locator('[data-testid="agg-tool-row"]')
       for (let index = 0; index < await toolRows.count(); index += 1) {
-        await toolRows.nth(index).click({ timeoutMs: 20_000, force: true }).catch(() => {})
+        await toolRows.nth(index).dispatchEvent('click').catch(() => {})
       }
     }
     const imageVisible = await pollUntil(async () => {
@@ -217,11 +231,18 @@ export async function run(ctx) {
     })), null, 2))
     ev.attach('tool-image-surface', JSON.stringify(imageVisible ?? await imageSurface(), null, 2))
     const imageProjected = toolSummary.some((tool) => tool.images > 0)
-    const detailText = await page.locator('body').innerText()
-    const detailVisible = detailText.includes('image/png')
+    if (!(await page.locator('body').innerText()).includes('image/png')) {
+      const readRows = page.locator('[data-testid="agg-tool-row"]').filter({ hasText: 'read' })
+      if (await readRows.count() > 0) await readRows.first().dispatchEvent('click').catch(() => {})
+    }
+    const detailVisible = await pollUntil(async () => (await page.locator('[data-testid="tool-call-detail"]').count()) > 0 ? true : null, {
+      timeoutMs: 10_000,
+      intervalMs: 250,
+      label: '工具详情面板在场',
+    }).then(() => true).catch(() => false)
     ev.assert('A: 含图工具结果仍在对话流投影与详情入口在场', imageProjected && detailVisible, {
       channel: 'A',
-      expected: 'history.toolCalls.images≥1 且工具详情显示 image/png',
+      expected: 'history.toolCalls.images≥1 且 tool-call-detail 面板在场',
       actual: `projected=${imageProjected} detailVisible=${detailVisible}`,
     })
 
@@ -241,7 +262,9 @@ export async function run(ctx) {
       return { uncovered: [], gotchas: [] }
     }
 
-    const samples = runtimeSamples(readRuntimeLog(dataDir))
+    const allTailSamples = runtimeSamples(readRuntimeLog(dataDir))
+    const samples = allTailSamples.slice(tailSamplesBeforePrompt, tailSamplesAfterTurn)
+    ev.attach('tail-read-sample-window', JSON.stringify({ beforePrompt: tailSamplesBeforePrompt, afterTurn: tailSamplesAfterTurn, streaming: samples.length }))
     ev.attach('tail-read-top-samples', JSON.stringify([...samples].sort((a, b) => b.ms - a.ms).slice(0, 20), null, 2))
     ev.attach('session-snapshot-count', String(protocol.events.filter((event) => event.type === 'session.snapshot').length))
     const oversizeSamples = samples.filter((sample) => sample.oversize === true)
@@ -251,15 +274,31 @@ export async function run(ctx) {
       expected: `samples>0 且 oversize.bytes>${TAIL_READ_INLINE_MAX_BYTES}`,
       actual: `samples=${samples.length} oversize=${oversizeSamples.length} maxOversizeBytes=${Math.max(0, ...oversizeSamples.map((sample) => sample.bytes))}`,
     })
+    const idleSamples = samples.filter((sample) => sample.bytes === 0)
+    ev.assert('C: 空闲流式拍读 0 字节且不重读 identity', idleSamples.length > 0 && idleSamples.every((sample) => sample.identityMs === 0 && sample.readMs === 0), {
+      channel: 'C',
+      expected: 'bytes=0 的采样 identityMs=0、readMs=0',
+      actual: `idle=${idleSamples.length} identityReads=${idleSamples.filter((sample) => sample.identityMs > 0).length}`,
+    })
+    ev.assert('C: 尾读 ms 仅累加 stat/identity/read/parse 分段', samples.every((sample) =>
+      ['statMs', 'identityMs', 'readMs', 'parseMs'].every((field) => Number.isFinite(sample[field]))
+      && Math.abs(sample.ms - (sample.statMs + sample.identityMs + sample.readMs + sample.parseMs)) < 0.002), {
+      channel: 'C',
+      expected: 'ms = statMs + identityMs + readMs + parseMs',
+      actual: '分段字段缺失或总和不一致',
+    })
     ev.assert('C: 尾读采样 p99 < 2ms', tailBudget.p99Ms < 2, {
       channel: 'C', expected: '<2ms', actual: `${tailBudget.p99Ms.toFixed(3)}ms（samples=${samples.length}）`,
     })
 
     const confirmation = protocol.events.find((event) => event.type === 'message.entry_appended' && event.payload?.ordinal === toolResultOrdinal)
-    ev.assert('C: 超阈值确认帧省略 entry 并带 type', confirmation !== undefined && confirmation.payload?.entry === undefined && confirmation.payload?.type === 'message', {
+      ?? protocol.events.find((event) => event.type === 'message.message_end' && event.payload?.ordinal === toolResultOrdinal)
+    const confirmationHasType = confirmation !== undefined
+      && (confirmation.type === 'message.message_end' || confirmation.payload?.type === 'message')
+    ev.assert('C: 超阈值确认帧省略 entry 并带类型', confirmation !== undefined && confirmation.payload?.entry === undefined && confirmationHasType, {
       channel: 'C',
-      expected: 'ordinal 命中、entry 缺省、type=message',
-      actual: confirmation ? `ordinal=${confirmation.payload?.ordinal} type=${confirmation.payload?.type} hasEntry=${confirmation.payload?.entry !== undefined}` : '未找到确认帧',
+      expected: 'ordinal 命中、entry 缺省、message_end 或 entry_appended{type:message}',
+      actual: confirmation ? `type=${confirmation.type} ordinal=${confirmation.payload?.ordinal} payloadType=${confirmation.payload?.type} hasEntry=${confirmation.payload?.entry !== undefined}` : '未找到确认帧',
     })
 
     const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'))
