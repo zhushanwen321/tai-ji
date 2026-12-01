@@ -373,7 +373,10 @@ export async function createProtocol(options) {
 
   /** 发消息（默认走 delivery.submit 统一入口；deliver:false 退化 message.send）。 */
   async function send(sessionId, text, opts = {}) {
-    const clientUuid = opts.clientUuid ?? randomUuid()
+    // 缺省发号 = u-<uuid>（消息身份 wire 文法，P-06-03 wave-2.5：delivery.submit /
+    // message.send 的 clientUuid 存在即须过 shared isMessageClientUuid——裸 uuid 会被
+    // runtime 入口以 invalid_payload 拒收；内核出站标记剥 u- 后身份段不变，回执匹配链不受影响）
+    const clientUuid = opts.clientUuid ?? `u-${randomUuid()}`
     if (opts.deliver === false) {
       await call('message.send', { sessionId, content: text, clientUuid }, { timeoutMs: opts.timeoutMs ?? 60_000 })
       return { clientUuid, channel: 'message.send' }
