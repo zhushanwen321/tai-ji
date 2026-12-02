@@ -91,13 +91,13 @@ export const meta = {
     '轮头已生成 tokens = 日志侧各 assistant usage.outputTokens 之和（非 2 倍）',
     '切回瞬间在飞消息仍在且正文继续增长（流未重启）',
     '回合结束后切走再切回，对话流哨兵序与 session.history 快照一致（live ≡ reload）',
-    '切回期间 runtime 无 get_entries 调用、快照 watermark 等于文件行号减一、pathVersion.n 不变、有 reason=switch-back 重同步诊断记录',
+    '切回期间 get_entries 仅限 leafId 核对（D-08 异步段，≤ reply 数）、快照 watermark 等于文件行号减一、pathVersion.n 不变、有 reason=switch-back 重同步诊断记录',
     'bash 执行行切回后仍在且容器级计数 = 1（command/output 双元素不计为两份）',
     '失效 skill 注入提示在场（skill_missing 降级分支 → notice{kind:skill} 记录，成功注入按 D8 静默零记录）',
     '失效 skill 注入的 notice{kind:skill} 记录切回后仍在且恰一条（不重复）',
   ],
   notProvable: [
-    '「切回期间无会话文件读取」的文件系统级证明（无文件读审计点）：本剧本以「无 get_entries + 快照 watermark 与文件行号对拍 + pathVersion/leafEntryId 诊断字段」反证快照来自文件，不做 strace 级取证',
+    '「切回期间无会话文件读取」的文件系统级证明（无文件读审计点）：本剧本以「get_entries 仅限 leafId 核对（D-08 异步段，不承载快照正文）+ 快照 watermark 与文件行号对拍 + pathVersion/leafEntryId 诊断字段」反证快照来自文件，不做 strace 级取证',
     'skill 成功注入的提示行（D8 契约：成功静默，runtime 不产 notice）：本剧本覆盖面改用失效 skill，成功面无 DOM 行可断',
     'skill 注入提示的 DOM 面（toast / skill-notice-inline 内联行）：含 `<taiji-skill/>` 的文本按 skill-input-marker-pollution 裁决不走投递标记（session-delivery-registry isUnmarkedEntry → SKILL_MARKER_OPEN_RE），publishSkillNotices 从发送文本提取不到 clientUuid → 无内联锚；本剧本的 skill 覆盖面断在 runtime notice{kind:skill} 记录上（api.md 对账表 SkillNoticeInline 行归类「记录（新）」），toast 是 8s 瞬态面不立断言（会为等它吃掉流式窗口）',
     'turn 展开态跨快照保持（回合稳定键随首条消息身份重算）：展开态由剧本在每次断言前重新点开，不把「展开态自己记住」当契约',
@@ -349,13 +349,19 @@ export async function run(ctx) {
     })
 
     // ── 段 5：切回窗口的 runtime 日志取证（SNAPSHOT_FROM_FILE）────────────
+    // [chat-log filelog D-08] 快照装配两段式：同步段（快照本体）恒从文件切；异步段对活跃
+    // session 做一次 leafId 核对（get_entries，序列化量与窗口无关）——该核对是设计既定
+    // 调用，不承载快照正文。断言改为「get_entries 调用数 ≤ 快照/订阅 reply 数（每次 reply
+    // 至多一次 leafId 核对）」，快照来自文件的证据由 watermark 对拍与诊断字段承担。
     const windowLog = readRuntimeLog(dataDir).slice(logLenBeforeSwitchBack)
     const getEntriesInWindow = [...windowLog.matchAll(/\[rpc\] send: type=get_entries/g)].length
     const resyncLines = [...windowLog.matchAll(/\[chat-log\] resync session\.history \{[\s\S]*?\n/g)].map((m) => m[0])
+    const subscribeResyncLines = [...windowLog.matchAll(/\[chat-log\] resync session\.subscribe \{[\s\S]*?\n/g)].map((m) => m[0])
     const historyLines = resyncLines.length
     const switchBackLine = resyncLines.find((l) => /(?:"reason"|reason):\s*"switch-back"/.test(l))
-    ev.assert('C: 切回期间无 get_entries 调用（不拉 pi entry 树）', getEntriesInWindow === 0, {
-      channel: 'C', expected: 0, actual: getEntriesInWindow,
+    const leafVerifyBudget = resyncLines.length + subscribeResyncLines.length
+    ev.assert('C: 切回期间 get_entries 仅限 leafId 核对（≤ 快照/订阅 reply 数；快照正文不拉 pi entry 树）', getEntriesInWindow <= leafVerifyBudget, {
+      channel: 'C', expected: `<= ${leafVerifyBudget}`, actual: getEntriesInWindow,
     })
     ev.assert('C: 切回的重同步诊断记录带 reason=switch-back', Boolean(switchBackLine), {
       channel: 'C',
@@ -545,11 +551,12 @@ export async function run(ctx) {
       expected: 1,
       actual: `${skillNoticeRecords.length}${skillNoticeRecords[0] ? `（reason=${noticeBodyOf(skillNoticeRecords[0]).details?.reason}）` : ''}`,
     })
-    // 覆盖面切回同样不得拉 pi entry 树
+    // [chat-log filelog D-08] 覆盖面切回：get_entries 仅限 leafId 核对（同上段断言口径）
     const finalWindow = readRuntimeLog(dataDir).slice(logLenBeforeFinalBack)
     const getEntriesFinal = [...finalWindow.matchAll(/\[rpc\] send: type=get_entries/g)].length
-    ev.assert('C: 覆盖面切回期间同样无 get_entries 调用', getEntriesFinal === 0, {
-      channel: 'C', expected: 0, actual: getEntriesFinal,
+    const finalReplyBudget = [...finalWindow.matchAll(/\[chat-log\] resync session\.(?:history|subscribe) \{/g)].length
+    ev.assert('C: 覆盖面切回期间 get_entries 仅限 leafId 核对（≤ reply 数）', getEntriesFinal <= finalReplyBudget, {
+      channel: 'C', expected: `<= ${finalReplyBudget}`, actual: getEntriesFinal,
     })
     void bashSince
 
