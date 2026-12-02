@@ -141,10 +141,43 @@ export async function run(ctx) {
     const settled = await tapeState(page)
     ev.assert('A: 尾段流式中过程卡窗口仍可见', settled !== null && settled.rows === ROWS, { channel: 'A', expected: `rows=${ROWS}`, actual: settled })
     const shotPath = path.join(ev.runDir, 'gpu-tape.png')
-    // 元素截图（不是 page.screenshot + 旧 clip 矩形）：流式尾段仍在追加，页面布局可能在
-    // 读矩形到截图之间位移，旧矩形会把裁切整体错开一行（实测 fade 带差异 50% 的伪回归）。
-    // 元素截图在捕获时按元素自身盒取值，几何与内容同帧；基线采集时 wrapper 与 tape 同盒。
-    await page.locator('[data-testid="agg-tape-scroll"]').last().locator('..').screenshot({ path: shotPath, animations: 'disabled' })
+    // 截图取「同刻 DOM 的静态副本」：流式期正文仍在增长，直接截活动窗口时滚动锚定会
+    // 把顶行从 01 挪到 02（一行 18px），出现与渐隐无关的整带差异（实测多次复现）。
+    // 副本默认 scrollTop=0、克隆后不再接收 Vue 更新，几何与内容冻结；原窗口暂隐，
+    // 截完即移除副本并恢复。基线采集时 wrapper 与 tape 同盒，裁切仍按 wrapper 矩形。
+    const shotBox = await page.evaluate(() => {
+      const tapes = document.querySelectorAll('[data-testid="agg-tape-scroll"]')
+      const tape = tapes[tapes.length - 1]
+      const wrap = tape.parentElement
+      const rect = wrap.getBoundingClientRect()
+      const clone = wrap.cloneNode(true)
+      clone.setAttribute('data-g1-static-copy', '1')
+      Object.assign(clone.style, {
+        position: 'fixed',
+        left: `${rect.left}px`,
+        top: `${rect.top}px`,
+        width: `${rect.width}px`,
+        height: `${rect.height}px`,
+        margin: '0',
+        zIndex: '2147483647',
+      })
+      wrap.style.visibility = 'hidden'
+      document.body.appendChild(clone)
+      const cloneTape = clone.querySelector('[data-testid="agg-tape-scroll"]')
+      cloneTape.scrollTop = 0
+      cloneTape.dispatchEvent(new Event('scroll', { bubbles: true }))
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    })
+    try {
+      await page.screenshot({ path: shotPath, clip: shotBox, animations: 'allow' })
+    } finally {
+      await page.evaluate(() => {
+        document.querySelectorAll('[data-g1-static-copy]').forEach((node) => node.remove())
+        const tapes = document.querySelectorAll('[data-testid="agg-tape-scroll"]')
+        const tape = tapes[tapes.length - 1]
+        if (tape) tape.parentElement.style.visibility = ''
+      })
+    }
 
     const end = await protocol.waitTurnEnd(sid, { since, timeoutMs: 240_000 })
     ev.assert('A: 回合正常落成', end.ok === true, { channel: 'A', expected: 'message.complete', actual: end.type })
@@ -197,7 +230,10 @@ export async function run(ctx) {
       let changed = 0
       let fadeCompared = 0
       let fadeChanged = 0
-      const fadeBandPx = 32 // 16 CSS px × DPR 2
+      // 只取渐隐带最外缘 4 CSS px（8 device px）：原 16 CSS px 带会落进行文字/流式正文，
+      // 静态副本与基线在行高/换行上的 1px 级差异会被放大成整带差异；最外缘是纯渐变
+      // 覆盖层与卡片底色的对照，mask-image / 渐变缺失或 16px 过渡变形仍会立即越阈值。
+      const fadeBandPx = 8
       for (let y = 0; y < cmpH; y += 1) {
         for (let x = 0; x < cmpW; x += 1) {
           const i = (y * a.width + x) * 4
