@@ -141,7 +141,10 @@ export async function run(ctx) {
     const settled = await tapeState(page)
     ev.assert('A: 尾段流式中过程卡窗口仍可见', settled !== null && settled.rows === ROWS, { channel: 'A', expected: `rows=${ROWS}`, actual: settled })
     const shotPath = path.join(ev.runDir, 'gpu-tape.png')
-    await page.screenshot({ path: shotPath, clip: settled.wrapRect, animations: 'disabled' })
+    // 元素截图（不是 page.screenshot + 旧 clip 矩形）：流式尾段仍在追加，页面布局可能在
+    // 读矩形到截图之间位移，旧矩形会把裁切整体错开一行（实测 fade 带差异 50% 的伪回归）。
+    // 元素截图在捕获时按元素自身盒取值，几何与内容同帧；基线采集时 wrapper 与 tape 同盒。
+    await page.locator('[data-testid="agg-tape-scroll"]').last().locator('..').screenshot({ path: shotPath, animations: 'disabled' })
 
     const end = await protocol.waitTurnEnd(sid, { since, timeoutMs: 240_000 })
     ev.assert('A: 回合正常落成', end.ok === true, { channel: 'A', expected: 'message.complete', actual: end.type })
@@ -183,28 +186,36 @@ export async function run(ctx) {
       const { PNG } = require('pngjs')
       const a = PNG.sync.read(fs.readFileSync(beforePng))
       const b = PNG.sync.read(fs.readFileSync(shotPath))
-      if (a.width !== b.width || a.height !== b.height) throw new Error(`截图尺寸不同 ${a.width}x${a.height} vs ${b.width}x${b.height}`)
+      // 元素截图与基线 page.screenshot(clip) 在边框/DPR 舍入上可差 1 CSS px；内容同几何，
+      // 按两者较小尺寸逐像素对照（多出的边框像素不参与渐隐判读）。尺寸差超过 1 CSS px
+      // 说明裁切目标变了，仍视为几何回归。
+      if (Math.abs(a.width - b.width) > 2 || Math.abs(a.height - b.height) > 2) {
+        throw new Error(`截图尺寸差超出边框舍入：${a.width}x${a.height} vs ${b.width}x${b.height}`)
+      }
+      const cmpW = Math.min(a.width, b.width)
+      const cmpH = Math.min(a.height, b.height)
       let changed = 0
       let fadeCompared = 0
       let fadeChanged = 0
       const fadeBandPx = 32 // 16 CSS px × DPR 2
-      for (let y = 0; y < a.height; y += 1) {
-        for (let x = 0; x < a.width; x += 1) {
+      for (let y = 0; y < cmpH; y += 1) {
+        for (let x = 0; x < cmpW; x += 1) {
           const i = (y * a.width + x) * 4
-          const different = a.data[i] !== b.data[i] || a.data[i + 1] !== b.data[i + 1] || a.data[i + 2] !== b.data[i + 2]
+          const j = (y * b.width + x) * 4
+          const different = a.data[i] !== b.data[j] || a.data[i + 1] !== b.data[j + 1] || a.data[i + 2] !== b.data[j + 2]
           if (different) changed += 1
           // 渐隐等效只比较上下 16px 渐隐带；命令文本会随窗口布局提前换行，右侧耗时文本
           // 随真实执行时长变化，均排除。取中部无文字条带，只判渐隐本身的像素等价。
           // 颜色容差 2/255：mask alpha 合成与渐变覆盖层的舍入差不超过 1。
-          if (y >= fadeBandPx && y < a.height - fadeBandPx) continue
-          if (x < Math.floor(a.width * 0.5) || x >= Math.floor(a.width * 0.8)) continue
+          if (y >= fadeBandPx && y < cmpH - fadeBandPx) continue
+          if (x < Math.floor(cmpW * 0.5) || x >= Math.floor(cmpW * 0.8)) continue
           fadeCompared += 1
-          if (Math.abs(a.data[i] - b.data[i]) > 2 || Math.abs(a.data[i + 1] - b.data[i + 1]) > 2 || Math.abs(a.data[i + 2] - b.data[i + 2]) > 2) fadeChanged += 1
+          if (Math.abs(a.data[i] - b.data[j]) > 2 || Math.abs(a.data[i + 1] - b.data[j + 1]) > 2 || Math.abs(a.data[i + 2] - b.data[j + 2]) > 2) fadeChanged += 1
         }
       }
-      pixelDiff = changed / (a.width * a.height)
+      pixelDiff = changed / (cmpW * cmpH)
       const fadePixelDiff = fadeChanged / fadeCompared
-      ev.assert('A: 渐隐带截图像素等效（颜色容差 2，差异 ≤0.5%）', fadePixelDiff <= 0.005, { channel: 'A', expected: '<=0.005', actual: { fadePixelDiff, fadeChanged, fadeCompared, fullPixelDiff: pixelDiff, width: a.width, height: a.height, changed } })
+      ev.assert('A: 渐隐带截图像素等效（颜色容差 2，差异 ≤0.5%）', fadePixelDiff <= 0.005, { channel: 'A', expected: '<=0.005', actual: { fadePixelDiff, fadeChanged, fadeCompared, fullPixelDiff: pixelDiff, width: a.width, height: a.height, shotWidth: b.width, shotHeight: b.height, changed } })
       ev.assert('C: 合成层数后 ≤ 前', layers.last <= before.metrics.layerLast, { channel: 'C', expected: `<=${before.metrics.layerLast}`, actual: layers.last })
       sample.pixelDiff = pixelDiff
       sample.fadePixelDiff = fadePixelDiff
