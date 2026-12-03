@@ -127,8 +127,8 @@ const EXECUTOR_IDENTITY_ENV_KEYS = [
 /**
  * 复制一份剥掉执行者身份 env 的 env（不 mutate 入参）。
  *
- * 唯一使用点 = 本文件内一切「为被测实例起进程」的 spawn（launch 的装配器、--print 的探测）。
- * 名单与理由见上方 EXECUTOR_IDENTITY_ENV_* 常量。
+ * 唯一使用点 = 本文件内一切「为被测实例起进程」的 spawn：launch 的装配器、`--print` 探测、
+ * seed-faux 预置、doctor 委托。名单与理由见上方 EXECUTOR_IDENTITY_ENV_* 常量。
  */
 function withoutExecutorIdentity(source) {
   const env = { ...source }
