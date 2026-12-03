@@ -53,6 +53,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { pollUntil, readRuntimeLog, readRuntimePort } from './lib-conn-datasync.mjs'
+import { activateSession, notePageInterruption, watchPageNavigations } from './lib-chat-log-ui.mjs'
 import { spawnSync } from 'node:child_process'
 
 /** 失效 skill 名（同 T1/T2 的 F3 口径）：走 `skill_missing` 降级分支产 notice{skill} 记录。 */
@@ -88,6 +89,9 @@ export const meta = {
   covers: ['chat.send', 'chat.stream', 'chat.bash', 'session.fork', 'session.switch', 'session.history', 'render.change-set', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 540,
+  // 页面被整页重载 / 导航打断时由 runner 原样重跑一次（渲染进程崩溃不重试，见 lib-chat-log-ui
+  // notePageInterruption）：这类中断不是被测行为的断言结果。
+  retryOnPageInterruption: true,
   // dispatching 窗口的 TTFT：真实 LLM 的首 token 延迟（数百 ms 级）是「发送后点停止仍早于
   // 首个 assistant 实体」的生产前提；faux 即时响应下该窗口结构性为负（停止位比 message_start
   // 晚 ~11ms 上场，实测）。fixture 的 env 门控首包延迟（faux-llm-ext.ts withFirstEventDelay）
@@ -162,14 +166,27 @@ async function countRow(page, selector) {
   return page.locator(selector).count()
 }
 
-/** 虚拟化消息流只挂载视口内行；计数前显式滚到目标端。 */
+/**
+ * 把页面内所有滚动容器滚到指定端，返回消息流滚动祖先在本次滚动之前的位置（取证：上一轮计数时
+ * 视口在哪一端）。虚拟化消息流只挂载视口内行，行数是「这一端视口看到了什么」的读数。
+ */
 async function scrollMessageStream(page, direction) {
-  await page.evaluate((dir) => {
+  return page.evaluate((dir) => {
+    const stream = document.querySelector('[data-testid="message-stream"]')
+    let scroller = null
+    for (let el = stream; el !== null; el = el.parentElement) {
+      const style = getComputedStyle(el)
+      if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue
+      scroller = el
+      break
+    }
+    const before = scroller === null ? null : { scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight }
     for (const element of Array.from(document.querySelectorAll('*'))) {
       const style = getComputedStyle(element)
       if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue
       element.scrollTop = dir === 'top' ? 0 : element.scrollHeight
     }
+    return before
   }, direction)
 }
 
@@ -184,25 +201,44 @@ async function countSystemNoticeText(page, needle) {
   }, needle)
 }
 
-/** 在侧栏点击指定 label 的 session 行（真实用户路径；分组可能折叠，未现时先展开）。 */
-async function clickSessionItem(ui, label) {
-  try {
-    await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 10_000 })
-  } catch {
-    await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
-    await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 20_000 })
-  }
-}
-
-/** notice 记录过滤（logDump.notices：NoticeRecord 全量体）。 */
+/**
+ * notice 记录过滤（logDump.notices：NoticeRecord 全量体）。
+ */
 function noticeRecordsOf(notices, kind) {
   return (Array.isArray(notices) ? notices : []).filter((notice) => notice.kind === kind)
+}
+
+/**
+ * 确认序列里「指定 role、正文含 needle 的 entry」的 ordinal（剧本按哨兵串定位本回合的 user 行 /
+ * assistant 行）。
+ */
+function confirmOrdinalOf(dump, role, needle) {
+  const confirm = (dump.confirms ?? []).find((item) => item.entry?.type === 'message'
+    && item.entry.message?.role === role
+    && JSON.stringify(item.entry.message?.content ?? '').includes(needle))
+  return confirm?.ordinal
+}
+
+/**
+ * skill 提示记录的锚点不变量（api.md NoticeRecord 行 + acceptance F-R3「提示行锚定兜底」）：
+ * afterOrdinal = 发布时刻的尾读水位。发布点在 prompt 受理之后（deliverOne → publishSkillNotices
+ * 读 getWatermark），此时尾读器是否已经拍到本条 user 行取决于 tick 与 RPC 回执的先后——同一剧本
+ * 实测两种结果：发送前水位（tick 未拍）或含本条 user 行（tick 先拍）。可证伪的不变量因此是区间 +
+ * 稳定，不是某个确定值：不低于发送前水位、不晚于本条 user 行（不越过其后的确认）、此后不重定位。
+ */
+function skillAnchorWithin(preWatermark, afterOrdinal, userOrdinal) {
+  return Number.isInteger(afterOrdinal) && Number.isInteger(userOrdinal)
+    && afterOrdinal >= preWatermark && afterOrdinal <= userOrdinal
 }
 
 export async function run(ctx) {
   const { protocol, ev, log, instance, dataDir } = ctx
   const ui = ctx.ui
   const page = await instance.page()
+  // 主框架导航 / 渲染进程崩溃事件的时间线：剧本中途被整页重载打断时，它是归因的主证据。
+  const navigations = watchPageNavigations(page)
+  /** 当前段名（中断取证用：scenario.interruption 步骤记下被打断的是哪一段）。 */
+  let stage = 'ws.route.installed'
   const gotchas = [
     'faux 每 assistant 轮消费一个 step；stopReason toolUse 执行工具后开下一轮，stop 终止回合',
     'dispatching 窗口点停止：发送与点停止放在同一次 page.evaluate 里完成（避开两次 CDP 往返把窗口拖过首个 assistant 实体）——回合尚无 assistant 实体时停止才产得出「已停止：回复尚未开始」行',
@@ -251,12 +287,15 @@ export async function run(ctx) {
       activeServerLegs.add(ws.connectToServer())
     },
   )
+  navigations.length = 0 // 下面这次 reload 是剧本自己的动作，不计入中断取证
   await page.reload()
   await ui.expectVisible('css=.session-item, [data-testid="composer-box"]', { timeoutMs: 60_000 })
+  navigations.length = 0
   ev.step({ step: 'ws.route.installed', channel: 'C', exitCode: 0, stats: { runtimePort } })
 
   try {
     // ── 段 1：建两个会话（A = 被测，B = 切走目标）并激活 A ─────────────────
+    stage = 'session.create'
     const createdA = await protocol.call('session.create', { cwd, label: 'chatlog-A' }, { timeoutMs: 120_000 })
     const sidA = createdA.session?.id
     const createdB = await protocol.call('session.create', { cwd, label: 'chatlog-B' }, { timeoutMs: 120_000 })
@@ -266,21 +305,19 @@ export async function run(ctx) {
     await protocol.subscribe(sidB)
     ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sidA, sidB } })
 
-    try {
-      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
-    } catch {
-      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
-      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
-    }
-    await clickSessionItem(ui, 'chatlog-A')
-    ev.step({ step: 'ui.activate.A', channel: 'A', exitCode: 0, stats: { sidA } })
+    /** 在侧栏点击指定会话行（真实用户路径；按 session id 定位，行被折叠区收起时先展开）。 */
+    const clickSessionItem = async (sid) => activateSession(ui, page, { sid })
+    const activation = await clickSessionItem(sidA)
+    ev.step({ step: 'ui.activate.A', channel: 'A', exitCode: 0, stats: { sidA, via: activation.via } })
 
     /** 切走再切回，并等快照到达（新的 reason=switch-back 诊断行）后返回。 */
     const switchAwayAndBack = async (label) => {
-      await clickSessionItem(ui, 'chatlog-B')
+      stage = `switch-back:${label}:away`
+      await clickSessionItem(sidB)
       await pollBody(page, (h) => !h.includes(MARKER_A), { timeoutMs: 30_000, label: '切到 B（A 的内容不在场）' })
       const logLen = readRuntimeLog(dataDir).length
-      await clickSessionItem(ui, 'chatlog-A')
+      stage = `switch-back:${label}:back`
+      await clickSessionItem(sidA)
       await pollBody(page, (h) => h.includes(MARKER_A), { timeoutMs: 60_000, label: '切回 A（首条正文回场）' })
       // 快照到达的确定性判据：runtime 日志出现新的 switch-back 重同步诊断行
       await pollUntil(
@@ -322,31 +359,37 @@ export async function run(ctx) {
       bgBash: await countRow(page, ROW_SELECTOR.bgBash),
     })
 
-    /** 虚拟化首末视口分别覆盖前段 bash/变更集与末段停止/后台通知；逐视口等确定性 DOM 信号。 */
-    const sampleRowsAcrossViewport = async () => {
-      await scrollMessageStream(page, 'top')
-      const top = await pollUntil(async () => {
+    /**
+     * 滚到指定端后等六类面行数满足 done；每一轮采样前都重新滚到目标端。
+     * 重连 / 切回后产品会把消息流滚回最新一条，一次性的滚动会被它盖掉——之后轮询读到的一直是另一端
+     * 的视口（F-R3 实证：重连后「首视口」样本里 stopped / bgBash 各 1、bash 0，正是末视口的形状），
+     * 60s 超时后被当成「行不在场」。逐轮重滚 + 记录采样前的滚动位置，两种情况才分得开。
+     * 返回 { rows, scrollBefore }；超时返回最后一次读数（由调用方断言暴露）。
+     */
+    const sampleRowsAtEnd = async (direction, done, label) => {
+      let last = { rows: null, scrollBefore: null }
+      return pollUntil(async () => {
+        const scrollBefore = await scrollMessageStream(page, direction)
         const rows = await sampleRows()
-        return rows.bash === 1 && rows.changeset === 1 ? rows : null
-      }, { timeoutMs: 60_000, intervalMs: 250, label: '首视口 bash 与变更集完成渲染' })
-        .then((rows) => rows).catch(() => sampleRows())
-      await scrollMessageStream(page, 'bottom')
-      const bottom = await pollUntil(async () => {
-        const rows = await sampleRows()
-        return rows.stopped === 1 && rows.bgBash === 1 ? rows : null
-      }, { timeoutMs: 60_000, intervalMs: 250, label: '末视口停止与后台通知完成渲染' })
-        .then((rows) => rows).catch(() => sampleRows())
-      const merged = Object.fromEntries(Object.keys(top).map((key) => [key, Math.max(top[key], bottom[key])]))
-      return { top, bottom, merged }
+        last = { rows, scrollBefore }
+        return done(rows) ? last : null
+      }, { timeoutMs: 60_000, intervalMs: 250, label })
+        .then((hit) => hit)
+        .catch(() => last)
     }
 
-    /** 记录侧一次采齐（logDump：skill / stopped / fork 三类 notice 记录）。 */
+    /** 虚拟化首末视口分别覆盖前段 bash/变更集与末段停止/后台通知；逐视口等确定性 DOM 信号。 */
+    const sampleRowsAcrossViewport = async () => {
+      const top = await sampleRowsAtEnd('top', (rows) => rows.bash === 1 && rows.changeset === 1, '首视口 bash 与变更集完成渲染')
+      const bottom = await sampleRowsAtEnd('bottom', (rows) => rows.stopped === 1 && rows.bgBash === 1, '末视口停止与后台通知完成渲染')
+      const merged = Object.fromEntries(Object.keys(top.rows).map((key) => [key, Math.max(top.rows[key], bottom.rows[key])]))
+      return { top: top.rows, bottom: bottom.rows, merged, scroll: { top: top.scrollBefore, bottom: bottom.scrollBefore } }
+    }
+
+    /** 记录侧一次采齐（logDump：skill / stopped / fork 三类 notice 记录 + 锚点对拍用的行序号）。 */
     const sampleRecords = async () => {
       const dump = await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })
       const skillNotices = noticeRecordsOf(dump.notices, 'skill')
-      const skillUserConfirm = (dump.confirms ?? []).find((confirm) => confirm.entry?.type === 'message'
-        && confirm.entry.message?.role === 'user'
-        && JSON.stringify(confirm.entry.message.content ?? '').includes('DS-PROMPT-1'))
       return {
         skill: skillNotices.length,
         stopped: noticeRecordsOf(dump.notices, 'turn-stopped').length,
@@ -354,7 +397,8 @@ export async function run(ctx) {
         skillAfterOrdinal: skillNotices[0]?.afterOrdinal,
         skillAfterOrdinals: skillNotices.map((notice) => notice.afterOrdinal),
         skillKeys: skillNotices.map((notice) => notice.key),
-        skillUserOrdinal: skillUserConfirm?.ordinal,
+        skillUserOrdinal: confirmOrdinalOf(dump, 'user', 'DS-PROMPT-1'),
+        chipUserOrdinal: confirmOrdinalOf(dump, 'user', 'DS-PROMPT-2'),
         fileChanges: (dump.fileChanges ?? []).length,
         watermark: dump.watermark,
       }
@@ -371,6 +415,7 @@ export async function run(ctx) {
     })
 
     // ── 段 2：面 ① skill 注入提示（失效 skill → notice{skill} 记录）──────────
+    stage = 'face-skill'
     const skillWatermarkBefore = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
     const since1 = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
@@ -393,13 +438,20 @@ export async function run(ctx) {
     ev.assert('C: 失效 skill 注入提示记录在场（notice{kind:skill}，reason=skill_missing）', recSkillLive.skill >= 1, {
       channel: 'C', expected: '>=1 条 notice{skill}', actual: `${recSkillLive.skill} 条`,
     })
-    ev.assert('C: skill notice 锚未确认时 afterOrdinal 取发送前水位', recSkillLive.skillAfterOrdinal === skillWatermarkBefore, {
-      channel: 'C', expected: skillWatermarkBefore, actual: recSkillLive.skillAfterOrdinal,
-    })
+    // 锚点不变量（见 skillAnchorWithin 注）：区间 [发送前水位, 本条 user 行]，不钉确定值。
+    ev.assert('C: skill notice 锚点 = 发布时刻水位（不低于发送前水位、不晚于本条 user 行）',
+      skillAnchorWithin(skillWatermarkBefore, recSkillLive.skillAfterOrdinal, recSkillLive.skillUserOrdinal), {
+        channel: 'C',
+        expected: `${skillWatermarkBefore} ≤ afterOrdinal ≤ userOrdinal(${recSkillLive.skillUserOrdinal})`,
+        actual: `afterOrdinal=${recSkillLive.skillAfterOrdinal}`,
+      })
     const skillNoticeFrames = protocol.events.filter((event) => event.type === 'message.notice' && event.payload?.kind === 'skill')
-    ev.assert('C: runtime skill notice 帧带 afterOrdinal', skillNoticeFrames.some((event) => event.payload?.afterOrdinal === skillWatermarkBefore), {
-      channel: 'C', expected: skillWatermarkBefore, actual: skillNoticeFrames.map((event) => event.payload?.afterOrdinal).join(', '),
-    })
+    ev.assert('C: runtime skill notice 帧带 afterOrdinal（与记录同区间）', skillNoticeFrames.some((event) =>
+      skillAnchorWithin(skillWatermarkBefore, event.payload?.afterOrdinal, recSkillLive.skillUserOrdinal)), {
+        channel: 'C',
+        expected: `${skillWatermarkBefore} ≤ afterOrdinal ≤ ${recSkillLive.skillUserOrdinal}`,
+        actual: skillNoticeFrames.map((event) => event.payload?.afterOrdinal).join(', '),
+      })
     ev.attach('face-skill-records-live', JSON.stringify(recSkillLive))
 
     // 切走切回（面 ① 的重同步对账）
@@ -408,15 +460,18 @@ export async function run(ctx) {
     ev.assert('C: 失效 skill 注入提示记录切回后条数不变（不重复不丢失）', recSkillBack.skill === recSkillLive.skill, {
       channel: 'C', expected: recSkillLive.skill, actual: recSkillBack.skill,
     })
-    ev.assert('C: skill notice 切回后仍锚在 user 确认之前，不重定位', recSkillBack.skillUserOrdinal !== undefined
-      && recSkillLive.skillAfterOrdinal < recSkillBack.skillUserOrdinal, {
-      channel: 'C',
-      expected: `afterOrdinal < userOrdinal(${recSkillBack.skillUserOrdinal})`,
-      actual: `afterOrdinal=${recSkillLive.skillAfterOrdinal}`,
-    })
+    ev.assert('C: skill notice 切回后不重定位（afterOrdinal 不随其后的确认移动，仍不晚于 user 行）',
+      recSkillBack.skillUserOrdinal !== undefined
+      && recSkillBack.skillAfterOrdinal === recSkillLive.skillAfterOrdinal
+      && recSkillBack.skillAfterOrdinal <= recSkillBack.skillUserOrdinal, {
+        channel: 'C',
+        expected: `afterOrdinal 不变=${recSkillLive.skillAfterOrdinal} 且 ≤ userOrdinal(${recSkillBack.skillUserOrdinal})`,
+        actual: `afterOrdinal=${recSkillBack.skillAfterOrdinal}`,
+      })
 
     // 第二次发送走 skill chip：可见 prompt 不含 <taiji-skill/> 字面量，序列化后仍是同一
     // skill_missing 分支。失效 skill 不在真实候选列表，故只注入 chip DOM，发送仍走产品路径。
+    stage = 'face-skill-chip'
     const skillChipWatermark = (await protocol.call('session.logDump', { sessionId: sidA }, { timeoutMs: 60_000 })).watermark
     const since2 = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
@@ -449,16 +504,22 @@ export async function run(ctx) {
       channel: 'B', expected: 'message.complete 非 error', actual: `${end2.type}`,
     })
     const recSkillChip = await sampleRecords()
-    ev.assert('C: 第二次发送同样产 skill_missing 记录且 afterOrdinal 取发送前水位', recSkillChip.skill === 2
-      && recSkillChip.skillAfterOrdinals[1] === skillChipWatermark, {
-      channel: 'C', expected: `skill=2 afterOrdinal=${skillChipWatermark}`, actual: JSON.stringify(recSkillChip),
-    })
+    // 锚点区间同面 ①：[发送前水位, 本条 user 行]。F-R3 实测第二次发送的 afterOrdinal 在同一剧本
+    // 里有 7 / 8 两种结果（7 = 发布时尾读尚未拍到的 user 行，8 = 已拍到），两者都满足契约。
+    ev.assert('C: 第二次发送同样产 skill_missing 记录且锚点 = 发布时刻水位（不低于发送前水位、不晚于本条 user 行）',
+      recSkillChip.skill === 2
+      && skillAnchorWithin(skillChipWatermark, recSkillChip.skillAfterOrdinals[1], recSkillChip.chipUserOrdinal), {
+        channel: 'C',
+        expected: `skill=2，${skillChipWatermark} ≤ afterOrdinal ≤ userOrdinal(${recSkillChip.chipUserOrdinal})`,
+        actual: JSON.stringify(recSkillChip),
+      })
     /** skill 内联行首末视口采样（合并取 max）：virtua 只挂载视口内行，单视口 instant count
-     *  会把另一端已渲染的行漏计（fix2 实测：重连后 streamItems 有 2 项而 domRows=0）。 */
+     *  会把另一端已渲染的行漏计（fix2 实测：重连后 streamItems 有 2 项而 domRows=0）。
+     *  每轮采样前重滚到目标端（同 sampleRowsAtEnd 注）。 */
     const sampleSkillInlineAcrossViewport = async () => {
-      await scrollMessageStream(page, 'top')
       const top = await pollUntil(
         async () => {
+          await scrollMessageStream(page, 'top')
           const n = await page.locator('[data-testid="skill-notice-inline"]').count()
           const face = await sampleSkillFace()
           // 等 virtua 重挂追平数据面（scroll 触发的重排是异步的，抢读恒 0——fix3 实测）
@@ -466,9 +527,9 @@ export async function run(ctx) {
         },
         { timeoutMs: 30_000, intervalMs: 250 },
       ).then((v) => v).catch(() => ({ n: -1, items: -1 }))
-      await scrollMessageStream(page, 'bottom')
       const bottom = await pollUntil(
         async () => {
+          await scrollMessageStream(page, 'bottom')
           const n = await page.locator('[data-testid="skill-notice-inline"]').count()
           return n >= 1 ? n : null
         },
@@ -489,17 +550,31 @@ export async function run(ctx) {
     })
     await switchAwayAndBack('skill-chip')
     const recSkillChipBack = await sampleRecords()
-    ev.assert('C: skill chip 提示切回后仍两条且不重定位', recSkillChipBack.skill === 2
-      && recSkillChipBack.skillAfterOrdinals[1] === skillChipWatermark, {
-      channel: 'C', expected: `skill=2 afterOrdinal=${skillChipWatermark}`, actual: JSON.stringify(recSkillChipBack),
-    })
+    ev.assert('C: skill chip 提示切回后仍两条且不重定位（两条 afterOrdinal 都不变）', recSkillChipBack.skill === 2
+      && JSON.stringify(recSkillChipBack.skillAfterOrdinals) === JSON.stringify(recSkillChip.skillAfterOrdinals), {
+        channel: 'C', expected: `skill=2 afterOrdinals=${JSON.stringify(recSkillChip.skillAfterOrdinals)}`, actual: JSON.stringify(recSkillChipBack),
+      })
     const skillInlineBack = (await sampleSkillInlineAcrossViewport()).rows
     ev.assert('A: 两条 skill 提示切回后 DOM 仍各恰一条', skillInlineBack === 2, {
       channel: 'A', expected: 2, actual: skillInlineBack,
     })
     log('SKILL_NOTICE_DOM_OK')
 
+    /**
+     * 切回后某类行的计数：等它随快照重新挂载（≥1）再取读数，不抢读。快照到达后 virtua 的重挂是
+     * 异步的，切回一返回就数会把「尚未挂载」数成 0；超时则取最后一次读数，交给断言暴露。
+     */
+    const settledRowCount = async (selector, label) => {
+      let last = -1
+      await pollUntil(async () => {
+        last = await countRow(page, selector)
+        return last >= 1 ? last : null
+      }, { timeoutMs: 10_000, intervalMs: 250, label }).catch(() => undefined)
+      return last
+    }
+
     // ── 段 3：面 ② composer bash 执行行（message.bash → bash_execution 记录）───
+    stage = 'face-bash'
     const bashSince = protocol.events.length
     await protocol.call('message.bash', { sessionId: sidA, command: `echo ${USER_BASH_SENTINEL} && sleep 1` }, { replyType: 'message.status', timeoutMs: 90_000 })
     const bashResult = await pollUntil(
@@ -518,13 +593,14 @@ export async function run(ctx) {
     ev.step({ step: 'chat.userbash', channel: 'A', exitCode: 0, stats: { bashSince } })
 
     await switchAwayAndBack('bash')
-    const bashRowsBack = await countRow(page, ROW_SELECTOR.bash)
+    const bashRowsBack = await settledRowCount(ROW_SELECTOR.bash, '切回后 bash 执行行重新挂载')
     ev.assert('A: composer bash 执行行切回后仍在且恰一份', bashRowsBack === 1, {
       channel: 'A', expected: 1, actual: bashRowsBack,
     })
 
     // ── 段 4：面 ⑤ 变更集卡（write 工具 → file_changes 记录）────────────────
     // （先于停止面：停止面是最后一轮，步序消费不受后续回合影响）
+    stage = 'face-changeset'
     const since3 = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
     await page.keyboard.type('DS-PROMPT-3 变更集面的回合：调用 write 工具落一个文件。', { delay: 15 })
@@ -546,12 +622,13 @@ export async function run(ctx) {
     })
 
     await switchAwayAndBack('changeset')
-    const changeSetBack = await countRow(page, ROW_SELECTOR.changeset)
+    const changeSetBack = await settledRowCount(ROW_SELECTOR.changeset, '切回后变更集卡重新挂载')
     ev.assert('A: 变更集卡切回后仍在且恰一份', changeSetBack === 1, {
       channel: 'A', expected: 1, actual: changeSetBack,
     })
 
     // ── 段 5：面 ⑥ background-bash 结构化行（bash 工具 background:true）──────
+    stage = 'face-bg-bash'
     const since4 = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
     await page.keyboard.type('DS-PROMPT-4 后台 bash 面的回合：以 background 模式派一条短命令。', { delay: 15 })
@@ -582,7 +659,7 @@ export async function run(ctx) {
     })
 
     await switchAwayAndBack('bg-bash')
-    const bgBashBack = await countRow(page, ROW_SELECTOR.bgBash)
+    const bgBashBack = await settledRowCount(ROW_SELECTOR.bgBash, '切回后 background-bash 行重新挂载')
     ev.assert('A: background-bash 结构化行切回后仍在且恰一份', bgBashBack === 1, {
       channel: 'A', expected: 1, actual: bgBashBack,
     })
@@ -590,6 +667,7 @@ export async function run(ctx) {
     // ── 段 6：面 ③ dispatching 窗口点停止（notice{kind:turn-stopped}）────────
     // 发送与点停止放在同一次 evaluate：先点发送（乐观 pendingSend → 停止位经一次 Vue
     // flush 上场），随即点停止——避开两次 CDP 往返把动作拖过首个 assistant 实体。
+    stage = 'face-stop'
     const since5 = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
     await page.keyboard.type('DS-PROMPT-5 这一轮会在 dispatching 窗口被停止，正文永远不该出现。', { delay: 15 })
@@ -641,9 +719,9 @@ export async function run(ctx) {
     })
 
     // ── 段 7：面 ④ fork 成功反馈行（session.fork → forkNotice + notice{kind:fork}）──
-    // label 刻意不带 "chatlog-A" 子串：侧栏 .session-item:has-text 是子串匹配，fork 标签若含
-    // A 的名字会把「切回 A」的点击误命中 fork 项（首跑实测：侧栏首条即 fork，切回切到 fork
-    // 会话 → 后续断言全在 fork 投影上采样）。
+    // 会话行按 session id 定位（activateSession），fork 标签含不含 A 的名字都不会误命中；标签仍
+    // 沿用 dsr-fork，证据里一眼能认。
+    stage = 'face-fork'
     const forked = await protocol.call('session.fork', { srcSessionId: sidA, label: 'dsr-fork' }, { timeoutMs: 120_000 })
     const forkNewSid = forked.session?.id
     ev.assert('B: session.fork 成功（reply session.created）', Boolean(forkNewSid), {
@@ -662,7 +740,8 @@ export async function run(ctx) {
     })
 
     // ── 段 8：WS 断连重连形态的切回（六类面全量在场时做断连重连）────────────
-    await clickSessionItem(ui, 'chatlog-B')
+    stage = 'ws-sever'
+    await clickSessionItem(sidB)
     await pollBody(page, (h) => !h.includes(MARKER_A), { timeoutMs: 30_000, label: '切到 B（断连前）' })
     // sever = 关已建立的服务端腿；页面切连接过渡屏（AppShell 卸载，对话 DOM 不可断言）
     severed = true
@@ -683,16 +762,19 @@ export async function run(ctx) {
     await pollBody(page, (h) => h.includes(MARKER_A) === false && h.includes('composer-box'), { timeoutMs: 90_000, label: '重连后 composer 回场（B 会话）' })
     // 重连后切回 A：六类面在「重连 + 切回」双重重同步后仍应各恰一份
     const logLenReconnect = readRuntimeLog(dataDir).length
-    await clickSessionItem(ui, 'chatlog-A')
+    stage = 'reconnect-switch-back'
+    await clickSessionItem(sidA)
     await pollBody(page, (h) => h.includes(MARKER_A), { timeoutMs: 60_000, label: '重连后切回 A' })
     await pollUntil(
       async () => (readRuntimeLog(dataDir).slice(logLenReconnect).includes('"reason":"switch-back"') ? true : null),
       { timeoutMs: 60_000, intervalMs: 200, label: '重连后切回的快照来自 runtime 日志' },
     ).then(() => true).catch(() => false)
+    stage = 'reconnect-rows'
     const reconnectRows = await sampleRowsAcrossViewport()
     const rowsAfterReconnect = reconnectRows.merged
     ev.attach('rows-after-reconnect-top', JSON.stringify(reconnectRows.top))
     ev.attach('rows-after-reconnect-bottom', JSON.stringify(reconnectRows.bottom))
+    ev.attach('rows-after-reconnect-viewport', JSON.stringify(reconnectRows.scroll))
     const reconnectHistory = await protocol.call('session.history', { sessionId: sidA, reason: 'reconnect' }, { timeoutMs: 60_000 })
     ev.attach('reconnect-history-shape', JSON.stringify((reconnectHistory.messages ?? []).map((message) => ({
       id: message.id,
@@ -708,14 +790,15 @@ export async function run(ctx) {
     ev.assert('A: WS 断连重连 + 切回后 background-bash 行仍恰一份', rowsAfterReconnect.bgBash === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.bgBash })
     ev.assert('A: WS 断连重连 + 切回后 fork 反馈行仍恰一份', rowsAfterReconnect.fork === 1, { channel: 'A', expected: 1, actual: rowsAfterReconnect.fork })
     const recAfterReconnect = await sampleRecords()
-    ev.assert('C: WS 断连重连后 notice 记录条数不变（skill/stopped/fork 三类都不增不减）',
+    ev.assert('C: WS 断连重连后 notice 记录条数与 skill 锚点不变（skill/stopped/fork 都不增不减，afterOrdinal 不重定位）',
       recAfterReconnect.skill === recSkillChipBack.skill
       && recAfterReconnect.stopped === recStoppedLive.stopped
-      && recAfterReconnect.fork === recForkLive.fork, {
-      channel: 'C',
-      expected: `skill=${recSkillChipBack.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
-      actual: `skill=${recAfterReconnect.skill} stopped=${recAfterReconnect.stopped} fork=${recAfterReconnect.fork}`,
-    })
+      && recAfterReconnect.fork === recForkLive.fork
+      && JSON.stringify(recAfterReconnect.skillAfterOrdinals) === JSON.stringify(recSkillChipBack.skillAfterOrdinals), {
+        channel: 'C',
+        expected: `skill=${recSkillChipBack.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork} afterOrdinals=${JSON.stringify(recSkillChipBack.skillAfterOrdinals)}`,
+        actual: `skill=${recAfterReconnect.skill} stopped=${recAfterReconnect.stopped} fork=${recAfterReconnect.fork} afterOrdinals=${JSON.stringify(recAfterReconnect.skillAfterOrdinals)}`,
+      })
     const skillFaceReconnect = await sampleSkillInlineAcrossViewport()
     const skillInlineReconnect = skillFaceReconnect.rows
     ev.attach('skill-face-reconnect', JSON.stringify(await sampleSkillFace()))
@@ -726,24 +809,27 @@ export async function run(ctx) {
 
     // ── 段 9：回合全部结束后重开 session（runtime 不重启）仍一致 ─────────────
     await switchAwayAndBack('reopen')
+    stage = 'reopen-rows'
     const reopenRows = await sampleRowsAcrossViewport()
     const rowsReopen = reopenRows.merged
     ev.attach('rows-reopen-top', JSON.stringify(reopenRows.top))
     ev.attach('rows-reopen-bottom', JSON.stringify(reopenRows.bottom))
+    ev.attach('rows-reopen-viewport', JSON.stringify(reopenRows.scroll))
     ev.assert('A: 重开 session 后 bash 执行行仍恰一份', rowsReopen.bash === 1, { channel: 'A', expected: 1, actual: rowsReopen.bash })
     ev.assert('A: 重开 session 后停止提示行仍恰一份', rowsReopen.stopped === 1, { channel: 'A', expected: 1, actual: rowsReopen.stopped })
     ev.assert('A: 重开 session 后变更集卡仍恰一份', rowsReopen.changeset === 1, { channel: 'A', expected: 1, actual: rowsReopen.changeset })
     ev.assert('A: 重开 session 后 background-bash 行仍恰一份', rowsReopen.bgBash === 1, { channel: 'A', expected: 1, actual: rowsReopen.bgBash })
     ev.assert('A: 重开 session 后 fork 反馈行仍恰一份', rowsReopen.fork === 1, { channel: 'A', expected: 1, actual: rowsReopen.fork })
     const recReopen = await sampleRecords()
-    ev.assert('C: 重开 session 后 notice 记录条数不变（skill/stopped/fork）',
+    ev.assert('C: 重开 session 后 notice 记录条数与 skill 锚点不变（skill/stopped/fork；afterOrdinal 不重定位）',
       recReopen.skill === recSkillChipBack.skill
       && recReopen.stopped === recStoppedLive.stopped
-      && recReopen.fork === recForkLive.fork, {
-      channel: 'C',
-      expected: `skill=${recSkillChipBack.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork}`,
-      actual: `skill=${recReopen.skill} stopped=${recReopen.stopped} fork=${recReopen.fork}`,
-    })
+      && recReopen.fork === recForkLive.fork
+      && JSON.stringify(recReopen.skillAfterOrdinals) === JSON.stringify(recSkillChipBack.skillAfterOrdinals), {
+        channel: 'C',
+        expected: `skill=${recSkillChipBack.skill} stopped=${recStoppedLive.stopped} fork=${recForkLive.fork} afterOrdinals=${JSON.stringify(recSkillChipBack.skillAfterOrdinals)}`,
+        actual: `skill=${recReopen.skill} stopped=${recReopen.stopped} fork=${recReopen.fork} afterOrdinals=${JSON.stringify(recReopen.skillAfterOrdinals)}`,
+      })
     ev.attach('rows-reopen', JSON.stringify(rowsReopen))
 
     await ui.screenshot('r3-final')
@@ -752,6 +838,8 @@ export async function run(ctx) {
 
     return { uncovered: [], gotchas }
   } catch (e) {
+    // 页面被整页重载 / 渲染进程崩溃打断：先归类落证（runner 据此决定是否重跑一次），再照常抛出。
+    notePageInterruption({ ev, dataDir, error: e, navigations, stage })
     try {
       const html = await page.evaluate(() => document.body.innerHTML.slice(-4000))
       ev.attach('failure-dom-tail', html)

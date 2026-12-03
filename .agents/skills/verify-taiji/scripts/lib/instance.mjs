@@ -42,6 +42,12 @@ const POLL_INTERVAL_MS = 300
 /** 默认就绪超时：pi 子进程 spawn + 扩展装载较慢，SKILL.md 给 30s 量级，这里留足。 */
 const DEFAULT_READY_TIMEOUT_MS = 180_000
 
+/**
+ * stop() 的升级宽限：SIGTERM 宽限窗到期后，每一步升级（装配器第二次 SIGTERM / 强杀装配器 /
+ * 强杀孤儿 Electron）再各等这么久。正常收尾（SIGTERM 后 ~1s 内退出）走不到这里。
+ */
+const ESCALATION_GRACE_MS = 10_000
+
 export class InstanceError extends Error {
   constructor(message, { hint, evidence } = {}) {
     super(message)
@@ -783,7 +789,11 @@ export function createInstance(options = {}) {
       }
     },
 
-    /** 停止实例（SIGTERM 自己起的 PID + 等端口释放；超时给残留 PID 明细）。 */
+    /**
+     * 停止实例：SIGTERM 自己起的 launcher PID + 等端口释放。SIGTERM 宽限窗到期仍不退时逐级升级
+     * （装配器第二次 SIGTERM → 强杀装配器 → 强杀吞信号的孤儿 Electron，轨迹进 evidence.escalation），
+     * 升级后仍停不下来才报错，错误带残留 PID 明细。
+     */
     async stop(opts = {}) {
       if (state === 'stopped' || state === 'disposed') return
       const timeoutMs = opts.timeoutMs ?? 45_000
@@ -802,27 +812,44 @@ export function createInstance(options = {}) {
       }
       if (pid === null) {
         state = 'stopped'
-        await releaseClients()
+        await api.releaseClients()
         return
       }
-      try {
-        process.kill(pid, 'SIGTERM')
-      } catch (e) {
-        if (e?.code !== 'ESRCH') {
-          throw new InstanceError(`kill ${pid} 失败: ${e instanceof Error ? e.message : String(e)}`, {
-            hint: '按 PID 手工核对后处置（禁 pkill 宽匹配）',
-            evidence: { pid, ports },
-          })
+      const exited = () => exitInfo !== null || !isAlive(pid)
+      // 升级轨迹：进 evidence，让「停不下来」的失败信息指出走到哪一步（run.mjs 的 dispose 断言只转述 message）。
+      const escalation = []
+      const signalOwn = (target, signal, label) => {
+        try {
+          process.kill(target, signal)
+        } catch (e) {
+          if (e?.code !== 'ESRCH') {
+            throw new InstanceError(`${label} 失败: ${e instanceof Error ? e.message : String(e)}`, {
+              hint: '按 PID 核对归属后处置（禁 pkill / 进程组宽匹配）',
+              evidence: { pid: target, signal, ports, escalation },
+            })
+          }
         }
       }
-      const launcherGone = await pollUntil(
-        () => exitInfo !== null || !isAlive(pid),
-        { timeoutMs, intervalMs: 400 },
-      )
+      signalOwn(pid, 'SIGTERM', `kill ${pid}`)
+      let launcherGone = await pollUntil(exited, { timeoutMs, intervalMs: 400 })
       if (!launcherGone) {
-        throw new InstanceError(`launcher PID ${pid} 未在 ${timeoutMs}ms 内退出`, {
+        // 机器过载时优雅链（app.quit → runtime stop → 销毁全部 pi）会拖过宽限窗。只报错会让整棵
+        // 实例树残留，继续抢 CPU 拖慢后续 case。装配器的信号转发器把第二次 SIGTERM 升级为对
+        // 子树进程组的 SIGKILL（apps/electron/scripts/dev-instance.mjs makeSignalForwarder）——这里
+        // 仍只对自己起的 launcher PID 发信号；装配器自己卡死才直接强杀它。
+        escalation.push(`launcher ${pid} 未在 ${timeoutMs}ms 内退出 → 第二次 SIGTERM（装配器升级子树 SIGKILL）`)
+        signalOwn(pid, 'SIGTERM', `kill ${pid}`)
+        launcherGone = await pollUntil(exited, { timeoutMs: ESCALATION_GRACE_MS, intervalMs: 400 })
+      }
+      if (!launcherGone) {
+        escalation.push(`launcher ${pid} 仍在 → SIGKILL`)
+        signalOwn(pid, 'SIGKILL', `kill ${pid}`)
+        launcherGone = await pollUntil(exited, { timeoutMs: ESCALATION_GRACE_MS, intervalMs: 400 })
+      }
+      if (!launcherGone) {
+        throw new InstanceError(`launcher PID ${pid} 未在 ${timeoutMs + ESCALATION_GRACE_MS * 2}ms 内退出`, {
           hint: '按 PID 核对命令行后手工处置（禁 pkill / 进程组宽匹配）',
-          evidence: { pid, command: cmdOf(pid), ports, logTail: api.logTail(60) },
+          evidence: { pid, command: cmdOf(pid), ports, escalation, logTail: api.logTail(60) },
         })
       }
       const owners = [...new Set(ports.flatMap((port) => portOwners(port)))]
@@ -839,14 +866,21 @@ export function createInstance(options = {}) {
           }
         }
       }
-      const freed = await pollUntil(
-        async () => {
-          const portsFree = ports.every((p) => portOwners(p).length === 0)
-          const orphansExited = orphanPids.every((owner) => !isAlive(Number(owner)))
-          return portsFree && orphansExited
-        },
-        { timeoutMs, intervalMs: 400 },
-      )
+      const portsFreeState = async () => {
+        const portsFree = ports.every((p) => portOwners(p).length === 0)
+        const orphansExited = orphanPids.every((owner) => !isAlive(Number(owner)))
+        return portsFree && orphansExited
+      }
+      let freed = await pollUntil(portsFreeState, { timeoutMs, intervalMs: 400 })
+      if (!freed) {
+        // 孤儿 Electron 吞掉 SIGTERM 时只认强杀；强杀对象仍限 ownedElectronPids 的筛选结果。
+        const stubborn = orphanPids.filter((owner) => isAlive(Number(owner)))
+        if (stubborn.length > 0) {
+          escalation.push(`孤儿 Electron ${stubborn.join(',')} SIGTERM 未生效 → SIGKILL`)
+          for (const owner of stubborn) signalOwn(Number(owner), 'SIGKILL', `kill orphan Electron ${owner}`)
+          freed = await pollUntil(portsFreeState, { timeoutMs: ESCALATION_GRACE_MS, intervalMs: 400 })
+        }
+      }
       if (!freed) {
         const residual = ports
           .map((p) => ({ port: p, pids: portOwners(p) }))
@@ -855,7 +889,7 @@ export function createInstance(options = {}) {
         residual.push(...orphanPids.filter((owner) => isAlive(Number(owner))).map((owner) => `PID ${owner} 仍存活（SIGTERM 未生效）`))
         throw new InstanceError(`端口未在 ${timeoutMs}ms 内释放`, {
           hint: '按残留 PID 逐个核对命令行（只杀自己实例的 PID；禁 pkill）',
-          evidence: { residual, pid, orphanPids, logTail: api.logTail(60) },
+          evidence: { residual, pid, orphanPids, escalation, logTail: api.logTail(60) },
         })
       }
       await api.releaseClients()
@@ -881,9 +915,11 @@ export function createInstance(options = {}) {
       }
       state = 'disposed'
       if (stopError) {
+        // 外层 message 是固定文案，真正的原因（哪一步没停：装配器未退 / 端口未释放）放 evidence.stage——
+        // run.mjs 的 dispose 断言只转述 message 与 evidence，不带原因的失败只能靠猜。
         throw new InstanceError('dispose 未完成（进程未停，数据目录保留以便定位）', {
           hint: stopError.hint ?? '见 evidence.residual',
-          evidence: stopError.evidence,
+          evidence: { stage: stopError instanceof Error ? stopError.message : String(stopError), ...(stopError?.evidence ?? {}) },
         })
       }
     },

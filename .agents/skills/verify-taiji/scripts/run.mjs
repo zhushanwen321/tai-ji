@@ -14,6 +14,7 @@
  *     [--keep] [--name <实例名>] [--strict] [--run-id <id>] [--timeout-ms <ms>]
  */
 import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -198,6 +199,7 @@ function shortenDataDirBase(base) {
   const keep = Math.max(1, dataDirBudget - hash.length - 1)
   return `${base.slice(0, keep).replace(/[-_.]+$/, '')}-${hash}`
 }
+const usesDefaultDataDir = (flag('data-dir') ?? process.env.TAIJI_VERIFY_DATA_DIR) === undefined
 const dataDir = await (async () => {
   const explicit = flag('data-dir') ?? process.env.TAIJI_VERIFY_DATA_DIR
   if (!explicit) return path.join(devRoot, shortenDataDirBase(`verify-${runId}`))
@@ -217,6 +219,21 @@ if (!dataDir.startsWith(`${devRoot}${path.sep}`) || !dataDirBase.startsWith('ver
       ok: false,
       reason: `dataDir 越界：${dataDir}`,
       hint: `必须落在 ${devRoot} 树内且 basename 以 verify- 开头（清理阶段会整树删除）`,
+    })}\n`,
+  )
+  process.exit(2)
+}
+// runId 撞车守卫：自动 runId 只有秒级分辨率，同一秒启动的两个 runner 会派生同名实例与同一数据
+// 目录——后到者的 faux 预置撞先到者已写的 settings.json，后到者收尾还会把先到者正在用的数据目录
+// 整树删掉（F-R3 / F-P4 同秒启动实证：先到者界面被重置、设置弹窗拦截点击）。自动 runId 只可能
+// 对应「此刻」，默认数据目录已存在 = 同秒的另一次运行在途：立即退出，不碰该目录。显式 --run-id /
+// --data-dir 的复用（接入保留实例）不走本守卫。
+if (!hasFlag('run-id') && usesDefaultDataDir && fs.existsSync(dataDir)) {
+  process.stdout.write(
+    `${JSON.stringify({
+      ok: false,
+      reason: `runId 撞车：${dataDir} 已存在（同一秒启动的另一次运行在途）`,
+      hint: '本次未启动任何实例、未改动该目录；稍后重跑，或用 --run-id 指定唯一值',
     })}\n`,
   )
   process.exit(2)
@@ -309,18 +326,24 @@ async function disposeInstance(reason) {
     })
     log(`dispose 完成（${Date.now() - t0}ms）`)
   } catch (e) {
+    // 失败原因分两处落盘：step.stats.cause 带 InstanceError.evidence 全量（停在哪一步 / 残留 PID /
+    // 升级轨迹），断言 actual 转述 evidence.stage 一句话——只写固定文案的断言无法区分「装配器未退」
+    // 与「端口未释放」，过载下的收尾失败只能靠猜。
+    const message = e instanceof Error ? e.message : String(e)
+    const cause = e?.evidence
+    const stage = typeof cause?.stage === 'string' ? cause.stage : ''
     ev.step({
       step: 'instance.dispose',
       channel: 'C',
       exitCode: 1,
-      stats: { elapsedMs: Date.now() - t0, error: e instanceof Error ? e.message : String(e) },
+      stats: { elapsedMs: Date.now() - t0, error: message, cause: cause ?? null },
     })
     ev.assert('dispose 完成（进程停 + 端口释放）', false, {
       channel: 'C',
       expected: '端口空闲',
-      actual: e instanceof Error ? e.message : String(e),
+      actual: stage !== '' ? `${message}（因：${stage}）` : message,
     })
-    log(`dispose 失败：${e instanceof Error ? e.message : String(e)}`)
+    log(`dispose 失败：${stage !== '' ? `${message}（因：${stage}）` : message}`)
   }
 }
 
@@ -562,4 +585,47 @@ const result = {
 const exitCode = verdict === 'fail' ? 1 : verdict === 'degraded' && strict ? 2 : 0
 // 同步写 stdout：process.exit 前用 writeSync 防管道写被截断
 fs.writeSync(1, `${JSON.stringify(result)}\n`)
+
+// 11) 页面导航中断的有界重试（剧本 opt-in：meta.retryOnPageInterruption === true）
+// 触发条件全部成立才重试：本轮 verdict=fail；失败来自剧本抛错；剧本在抛错前记录了
+// step=scenario.interruption 且 kind=page-navigation、retryable=true；本轮不是重试轮。
+// retryable 由剧本按取证判定（渲染进程崩溃 = 产品侧信号，不重试；开发服务器重载 / 归因未定的
+// 同源导航才重试）。做法 = 把 runner 原样再起一次（全新 runId / 实例 / 数据目录 / 证据目录），
+// 退出码与 artifacts 根镜像以重试轮为准；首轮根镜像改名 *.attempt-1.* 留档，重试轮 verdict.json
+// 的 deviations 记一行——重试通过不是干净通过，报告里查得到。
+const pageInterruption = (() => {
+  if (verdict !== 'fail' || thrown === undefined || meta.retryOnPageInterruption !== true) return null
+  if (process.env.TAIJI_VERIFY_PAGE_RETRY === '1') return null
+  const marked = ev.steps.filter((s) => s.step === 'scenario.interruption')
+  const last = marked[marked.length - 1]
+  if (!last || last.stats?.kind !== 'page-navigation' || last.stats?.retryable !== true) return null
+  return last.stats
+})()
+if (pageInterruption !== null) {
+  log(`页面导航中断（cause=${pageInterruption.cause}）：按 meta.retryOnPageInterruption 重试一次（全新实例与证据目录）`)
+  for (const f of ['verdict.json', 'report.md', 'summary.jsonl', 'assertions.jsonl']) {
+    const src = path.join(runBase, f)
+    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(runBase, f.replace(/\.(?=[^.]+$)/, '.attempt-1.')))
+  }
+  const retry = spawnSync(process.execPath, process.argv.slice(1), {
+    cwd: process.cwd(),
+    stdio: 'inherit',
+    env: { ...process.env, TAIJI_VERIFY_PAGE_RETRY: '1' },
+  })
+  const retryVerdictFile = path.join(runBase, 'verdict.json')
+  if (retry.status === 0 && fs.existsSync(retryVerdictFile)) {
+    try {
+      const parsedRetry = JSON.parse(fs.readFileSync(retryVerdictFile, 'utf8'))
+      if (parsedRetry && typeof parsedRetry === 'object' && Array.isArray(parsedRetry.deviations)) {
+        parsedRetry.deviations.push(
+          `首轮运行（runId=${runId}）被页面导航中断（cause=${pageInterruption.cause}），重试一次通过；首轮证据：${runDir}`,
+        )
+        fs.writeFileSync(retryVerdictFile, `${JSON.stringify(parsedRetry, null, 2)}\n`, 'utf8')
+      }
+    } catch {
+      /* 重试轮 verdict 不可解析时不动它：退出码已表达结果 */
+    }
+  }
+  process.exit(retry.status ?? 1)
+}
 process.exit(exitCode)

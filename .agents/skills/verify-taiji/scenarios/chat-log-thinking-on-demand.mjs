@@ -26,6 +26,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pollUntil } from './lib-conn-datasync.mjs'
+import { activateSession, notePageInterruption, watchPageNavigations } from './lib-chat-log-ui.mjs'
 
 
 let page0 = null
@@ -61,6 +62,9 @@ export const meta = {
   covers: ['chat.send', 'chat.stream', 'render.thinking'],
   requires: ['faux'],
   estimateSec: 360,
+  // 页面被整页重载 / 导航打断时由 runner 原样重跑一次（渲染进程崩溃不重试，见 lib-chat-log-ui
+  // notePageInterruption）：这类中断不是被测行为的断言结果。
+  retryOnPageInterruption: true,
   env: { TAIJI_FAUX_TPS: '20' },
   faux: {
     responses: [
@@ -201,6 +205,10 @@ export async function run(ctx) {
   const page = await instance.page()
   const { captureConsole } = await loadSamplingLib(repo)
   const consoleCapture = captureConsole(page)
+  // 主框架导航 / 渲染进程崩溃事件的时间线：剧本中途被整页重载打断时，它是归因的主证据。
+  const navigations = watchPageNavigations(page)
+  /** 当前段名（中断取证用：scenario.interruption 步骤记下被打断的是哪一段）。 */
+  let stage = 'session.create'
   // ensureCardExpanded / ensureThinkingRowVisible 的闭包绑定（模块级 helper 不持 ctx）
   page0 = page
   ui0 = ui
@@ -218,16 +226,13 @@ export async function run(ctx) {
     await protocol.subscribe(sid)
     ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sid, cwd } })
 
-    try {
-      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
-    } catch {
-      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
-      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
-    }
-    await ui.click(`css=.session-item:has-text("chatlog-P4-main")`, { timeoutMs: 20_000 })
-    ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
+    // 就绪事实 = 目标会话行可见（按 session id 定位）。默认项目区默认收起，「有任意会话行可见」
+    // 只在项目表加载在途的降级形态里成立，不能拿来判就绪（见 lib-chat-log-ui activateSession 注）。
+    const activation = await activateSession(ui, page, { sid, label: 'chatlog-P4-main' })
+    ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid, via: activation.via } })
 
     // ── 段 2：发送（真实用户路径）──────────────────────────────────────
+    stage = 'chat.send'
     const since = protocol.events.length
     await page.click('[data-testid="composer-box"] [contenteditable="true"]', { timeoutMs: 20_000 })
     await page.keyboard.type(`THD-PROMPT 开始思考链按需验收 ${PROMPT_SENTINEL}`, { delay: 8 })
@@ -235,20 +240,27 @@ export async function run(ctx) {
     ev.step({ step: 'chat.send', channel: 'A', exitCode: 0, stats: { via: 'composer-send-btn' } })
 
     // ── 段 3：流式期·未点开 —— header + 进度 chip，DOM 无正文 ───────────
+    stage = 'streaming-shape'
     await ui.expectVisible('testid=agg-tape', { timeoutMs: 60_000 })
     await ensureThinkingRowVisible()
 
-    // 进度 chip 随第一批 thinking delta 到达（40 tps ≈ 25ms 一拍）——轮询而非一次性快照，
-    // 防「行刚可见、首批增量未到」的竞态把红灯判成缺陷。
-    const progressText = await pollUntil(
-      async () => {
-        const text = await page.evaluate(
-          () => document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
-        )
-        return text !== '' ? text : null
-      },
-      { timeoutMs: 30_000, intervalMs: 200, label: '思考进度 chip 文本到场' },
-    ).then((text) => text).catch(() => '')
+    // 进度 chip 随 message.delta_batch 的 progress 段到场（20 tps ≈ 50ms 一拍）——轮询而非一次性
+    // 快照，防「行刚可见、首批增量未到」的竞态把红灯判成缺陷。等待的上限绑定「思考块仍在流式」
+    // 这个协议侧事实：块闭合（block_end{thinking}）后 chip 永不再上场，等到超时只是把「流式窗口内
+    // 没等到」拖成一句裸超时；块已闭合还没等到，断言的 actual 直接说明是哪一种。
+    const thinkingBlockEnded = () => protocol.events.slice(since).some((event) => event.type === 'message.block_end'
+      && event.payload?.sessionId === sid
+      && event.payload?.type === 'thinking')
+    const progressTextOf = () => page.evaluate(
+      () => document.querySelector('[data-testid="agg-thinking-progress"]')?.textContent ?? '',
+    )
+    const chipDeadline = Date.now() + 30_000
+    let progressText = await progressTextOf()
+    while (progressText === '' && Date.now() < chipDeadline && !thinkingBlockEnded()) {
+      await new Promise((r) => setTimeout(r, 200))
+      progressText = await progressTextOf()
+    }
+    const blockEndedBeforeChip = progressText === '' && thinkingBlockEnded()
 
     const progressEvents = protocol.events.slice(since)
       .filter((event) => event.type === 'message.delta_batch' && event.payload?.sessionId === sid)
@@ -265,6 +277,8 @@ export async function run(ctx) {
       }
     })
     streamingShape.progressText = progressText
+    streamingShape.blockEndedBeforeChip = blockEndedBeforeChip
+    streamingShape.progressFrameCount = progressEvents.length
     ev.assert('A: 流式期思考卡有 header（toggle）与运行态词', streamingShape.hasToggle && streamingShape.hasRunning, {
       channel: 'A',
       expected: 'toggle + running',
@@ -272,7 +286,7 @@ export async function run(ctx) {
     })
     ev.assert('A: 流式期思考卡有进度 chip', streamingShape.hasProgress, {
       channel: 'A',
-      expected: 'agg-thinking-progress 在场',
+      expected: 'agg-thinking-progress 在场（思考块流式中；协议侧 progress 帧已到）',
       actual: streamingShape,
     })
     ev.assert('A: 流式期未点开 → DOM 无思考正文（agg-thinking-text 不在场）', streamingShape.hasBody === false, {
@@ -284,9 +298,17 @@ export async function run(ctx) {
     await page.screenshot({ path: path.join(ev.runDir, 'p4-streaming-collapsed.png') })
 
     // ── 段 4：点开 → body.subscribe 推来正文并持续增长 ──────────────────
+    stage = 'thinking-expand'
     await clickThinkingToggle()
     await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 30_000 })
-    const firstLen = await readBodyLen()
+    // 正文节点随展开即渲染，内容要等 body.subscribe 回执——节点可见 ≠ 正文进场。等到有字符为止，
+    // 不在节点刚可见时抢读（F-P4 实证：过载下抢读到 0，回执稍后才到）。
+    const firstLen = await pollUntil(async () => {
+      const len = await readBodyLen()
+      return len > 0 ? len : null
+    }, { timeoutMs: 30_000, intervalMs: 200, label: '思考正文进场（body.subscribe 回执到达）' })
+      .then((len) => len)
+      .catch(() => readBodyLen())
     ev.assert('A: 点开后正文进场（body.snapshot 推来全量体）', firstLen > 0, {
       channel: 'A',
       expected: '> 0 chars',
@@ -309,29 +331,30 @@ export async function run(ctx) {
     }, { timeoutMs: 30_000 })
     const baseLen = typeof snapshot.text === 'string' ? snapshot.text.length : 0
     const growthCursor = protocol.events.length
-    let secondLen = baseLen
-    const growthDeadline = Date.now() + 60_000
-    while (Date.now() < growthDeadline && secondLen <= Math.max(baseLen, firstLen)) {
-      await page.waitForTimeout(400)
+    const growthFloor = Math.max(baseLen, firstLen)
+    const grownLen = await pollUntil(async () => {
       const grown = baseLen + thinkingDeltaCharsSince(protocol.events.slice(growthCursor), sid, anchor)
-      if (grown > secondLen) secondLen = grown
-    }
-    ev.assert('A: 点开后正文随流式持续增长', secondLen > Math.max(baseLen, firstLen), {
+      return grown > growthFloor ? grown : null
+    }, { timeoutMs: 60_000, intervalMs: 250, label: '思考正文随流式持续增长（协议侧同块 delta）' })
+      .then((grown) => grown)
+      .catch(() => growthFloor)
+    const secondLen = grownLen
+    ev.assert('A: 点开后正文随流式持续增长', secondLen > growthFloor, {
       channel: 'A',
-      expected: `> ${Math.max(baseLen, firstLen)}`,
+      expected: `> ${growthFloor}`,
       actual: { snapshotLen: baseLen, domLen: firstLen, grownLen: secondLen, anchor },
     })
     ev.attach('body-growth', JSON.stringify({ firstLen, baseLen, secondLen, anchor }))
     await page.screenshot({ path: path.join(ev.runDir, 'p4-thinking-expanded.png') })
 
     // ── 段 5：等回合结束 → block_end 权威全量体 + 折叠卡含全文 ──────────
+    stage = 'turn-end-fold'
     const end = await protocol.waitTurnEnd(sid, { since, timeoutMs: 240_000 })
     ev.assert('A: 回合正常落成（message.complete 非 error）', end.ok === true, {
       channel: 'A',
       expected: 'message.complete',
       actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
     })
-    await page.waitForTimeout(1500)
 
     const blockEndEvents = protocol.events.filter((event) => event.type === 'message.block_end'
       && event.payload?.sessionId === sid
@@ -343,14 +366,21 @@ export async function run(ctx) {
       actual: { count: blockEndEvents.length, len: thinkingTextOnRecord[0]?.length ?? 0 },
     })
 
-    // 折叠态：正文不在 DOM（收起 = 现行产品形态）；展开后含全文
-    const collapsedHasBody = await page.evaluate(
+    // 折叠态：正文不在 DOM（收起 = 现行产品形态）；展开后含全文。
+    // 折叠是回合落成后的产品行为，到位要经过几帧渲染——等「正文节点离场」这个事实（10s 上限），
+    // 再隔一个轮询间隔复读一次确认它保持离场；不在固定 sleep 后一次性读数（过载下 1.5s 未必到位）。
+    const bodyNodePresent = () => page.evaluate(
       () => document.querySelector('[data-testid="agg-thinking-text"]') !== null,
     )
+    const foldSeen = await pollUntil(async () => ((await bodyNodePresent()) ? null : true), {
+      timeoutMs: 10_000, intervalMs: 250, label: '回合落成后思考行回到折叠态（正文节点离场）',
+    }).then(() => true).catch(() => false)
+    if (foldSeen) await new Promise((r) => setTimeout(r, 250))
+    const collapsedHasBody = foldSeen ? await bodyNodePresent() : true
     ev.assert('A: 回合落成后思考行回到折叠态（无正文节点）', collapsedHasBody === false, {
       channel: 'A',
-      expected: '折叠态无正文',
-      actual: collapsedHasBody,
+      expected: '折叠态无正文（回合落成后 10s 内到位并保持）',
+      actual: { collapsedHasBody, foldSeen },
     })
     // 回合落成后折叠是现行产品形态 → 过程卡不在 DOM，先展开回合再展开思考行
     await ensureThinkingRowVisible()
@@ -368,6 +398,7 @@ export async function run(ctx) {
     })
 
     // ── 段 6：重开 session 仍在 ─────────────────────────────────────────
+    stage = 'reopen-snapshot'
     //
     // 断言口径：重开（切走切回 / 重载 / 重连）的投影收敛入口恒为 `session.history` 快照
     // （core applySnapshot 是唯一快照路径），故在快照 messages 里断思考全文在场——断的是
@@ -401,6 +432,10 @@ export async function run(ctx) {
     console.log(`[p4] firstLen=${firstLen} secondLen=${secondLen} recordLen=${recordLen} reopenedLen=${reopenedLen}`)
     console.log('THINKING_ON_DEMAND_OK')
     return { firstLen, secondLen, recordLen, reopenedLen }
+  } catch (e) {
+    // 页面被整页重载 / 渲染进程崩溃打断：先归类落证（runner 据此决定是否重跑一次），再照常抛出。
+    notePageInterruption({ ev, dataDir, error: e, navigations, stage })
+    throw e
   } finally {
     void dataDir
   }
