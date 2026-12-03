@@ -14,6 +14,7 @@
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 
 const argv = process.argv.slice(2)
@@ -114,12 +115,78 @@ if (printed.status !== 0) {
 // ── 2. 端口归属 ─────────────────────────────────────────────────
 function portOwners(port) {
   if (!port) return []
-  const r = spawnSync('lsof', ['-ti', `:${port}`, '-P'], { encoding: 'utf8', timeout: 10_000 })
+  // 只认 LISTEN 监听者：不限状态会把 runner/waitReady 对 vite 的 ESTABLISHED 客户端
+  // 连接也算成「占用者」，而客户端进程不在装配器子树里 → 被误判外来占用（2026-12-04
+  // pinst-boot 实测）。端口归属语义 = 谁在监听。
+  const r = spawnSync('lsof', ['-ti', `:${port}`, '-sTCP:LISTEN', '-P'], { encoding: 'utf8', timeout: 10_000 })
   return r.status === 0 ? r.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : []
 }
 function cmdOf(pid) {
   const r = spawnSync('ps', ['-o', 'command=', '-p', pid], { encoding: 'utf8', timeout: 10_000 })
   return r.status === 0 ? r.stdout.trim() : ''
+}
+
+// ── 本实例进程树判定 ─────────────────────────────────────────────
+// 背景（2026-12-04 pinst 撞车实证）：派生端口被其他 worktree 进程占用时，strictPort 的
+// vite 静默退出 + waitForVite 直通，Electron 静默加载占用者的页面而 doctor 全绿——
+// 「有占用者」不再等价「本实例在跑」，必须判占用者是否属于本实例进程树。
+
+/** 全量进程表：pid → {ppid, command}（一次性事实查询，非轮询；ps 失败 = null）。 */
+function processTable() {
+  const r = spawnSync('ps', ['axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', timeout: 10_000 })
+  if (r.status !== 0) return null
+  const table = new Map()
+  for (const line of r.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/)
+    if (m) table.set(m[1], { ppid: m[2], command: m[3] })
+  }
+  return table
+}
+
+/** 进程 cwd（lsof -Fn；不可得 = null）。 */
+function cwdOf(pid) {
+  const r = spawnSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: 10_000 })
+  if (r.status !== 0) return null
+  const line = r.stdout.split('\n').find((l) => l.startsWith('n'))
+  return line ? line.slice(1) : null
+}
+
+/**
+ * 本实例装配器（dev-instance.mjs）PID 集合——launch 链根，常驻实例生命周期：
+ * 显式 --data-dir 启动按路径边界匹配 cmdline；默认名裸启动无该 flag，其数据目录
+ * 按 cwd 派生（<homedir>/.taiji-dev/instances/<basename(cwd)>），cwd 还原命中同一
+ * 目录即同一实例（数据目录即实例身份，与审查 C M9/M10 同源语义）。
+ */
+function instanceLauncherPids(table, dataDir, instancesParent = path.join(os.homedir(), '.taiji-dev', 'instances')) {
+  const pids = []
+  const flag = `--data-dir ${dataDir}`
+  for (const [pid, info] of table) {
+    if (!info.command.includes('dev-instance.mjs')) continue
+    const i = info.command.indexOf(flag)
+    if (i >= 0) {
+      const after = info.command[i + flag.length]
+      if (after === undefined || /\s/.test(after)) {
+        pids.push(pid)
+        continue
+      }
+      continue // 同前缀不同目录（--data-dir X vs XY）：非本实例
+    }
+    if (info.command.includes('--data-dir')) continue // 显式目录 ≠ 本实例目录
+    const cwd = cwdOf(pid)
+    if (cwd && path.join(instancesParent, path.basename(cwd)) === dataDir) pids.push(pid)
+  }
+  return pids
+}
+
+/** 占用者是否命中目标集（沿祖先链上溯，有界防环；进程表不可得 = 不命中）。 */
+function hasAncestorIn(pid, targets, table, maxDepth = 25) {
+  if (!table) return false
+  let cur = String(pid)
+  for (let i = 0; i < maxDepth && table.has(cur); i++) {
+    if (targets.has(cur)) return true
+    cur = table.get(cur).ppid
+  }
+  return targets.has(cur)
 }
 const viteOwners = portOwners(vitePort)
 const cdpOwners = portOwners(cdpPort)
@@ -164,10 +231,23 @@ if (metaPorts && (metaPorts.vitePort !== vitePort || metaPorts.cdpPort !== cdpPo
 } else if (viteOwners.length === 0 && cdpOwners.length === 0) {
   pass('端口归属', `vite:${vitePort} cdp:${cdpPort} 均未被占用（实例未启动）`)
 } else {
-  const owners = [...new Set([...viteOwners, ...cdpOwners])]
-    .map((pid) => `PID ${pid}: ${cmdOf(pid).slice(0, 120)}`)
-    .join(' | ')
-  pass('端口归属', `vite:${vitePort}=${viteOwners.length} 个占用者, cdp:${cdpPort}=${cdpOwners.length} 个占用者 → ${owners}`)
+  // 占用者必须全部属于本实例进程树才 PASS：外来占用者会让启动静默加载占用者页面。
+  // 判定 = 占用 PID 沿祖先链回溯到本实例装配器（launch 链根）；装配器找不到（含 ps
+  // 失败）一律按外来 FAIL——fail-closed，宁可误报给人裁决也不放过撞车。
+  const table = processTable()
+  const launchers = new Set(table ? instanceLauncherPids(table, dataDir) : [])
+  const owners = [...new Set([...viteOwners, ...cdpOwners])].map(String)
+  const foreign = owners.filter((pid) => !hasAncestorIn(pid, launchers, table))
+  if (foreign.length > 0) {
+    const detail = foreign.map((pid) => `PID ${pid}: ${cmdOf(pid).slice(0, 120)}`).join(' | ')
+    fail(
+      '端口归属',
+      `vite:${vitePort}=${viteOwners.length} 个占用者, cdp:${cdpPort}=${cdpOwners.length} 个占用者，其中外来占用者（非本实例进程树）→ ${detail}`,
+      '外来进程占用派生端口时，实例启动会静默加载占用者的页面。恢复：换实例名（--name <新名>）重派端口或等占用者退出后复跑 doctor；不要杀他人进程。',
+    )
+  } else {
+    pass('端口归属', `vite:${vitePort}=${viteOwners.length} 个占用者, cdp:${cdpPort}=${cdpOwners.length} 个占用者，均属本实例进程树（装配器 PID: ${[...launchers].join(', ') || '未找到'}）`)
+  }
 }
 
 // ── 3. CDP 指向（防连错实例看旧代码）────────────────────────────
