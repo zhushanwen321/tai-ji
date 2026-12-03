@@ -26,7 +26,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pollUntil } from './lib-conn-datasync.mjs'
-import { activateSession, notePageInterruption, watchPageNavigations } from './lib-chat-log-ui.mjs'
+import { activateSession, notePageInterruption, onPollTimeout, watchPageNavigations } from './lib-chat-log-ui.mjs'
 
 
 let page0 = null
@@ -308,7 +308,7 @@ export async function run(ctx) {
       return len > 0 ? len : null
     }, { timeoutMs: 30_000, intervalMs: 200, label: '思考正文进场（body.subscribe 回执到达）' })
       .then((len) => len)
-      .catch(() => readBodyLen())
+      .catch(onPollTimeout(() => readBodyLen()))
     ev.assert('A: 点开后正文进场（body.snapshot 推来全量体）', firstLen > 0, {
       channel: 'A',
       expected: '> 0 chars',
@@ -337,7 +337,7 @@ export async function run(ctx) {
       return grown > growthFloor ? grown : null
     }, { timeoutMs: 60_000, intervalMs: 250, label: '思考正文随流式持续增长（协议侧同块 delta）' })
       .then((grown) => grown)
-      .catch(() => growthFloor)
+      .catch(onPollTimeout(growthFloor))
     const secondLen = grownLen
     ev.assert('A: 点开后正文随流式持续增长', secondLen > growthFloor, {
       channel: 'A',
@@ -374,7 +374,7 @@ export async function run(ctx) {
     )
     const foldSeen = await pollUntil(async () => ((await bodyNodePresent()) ? null : true), {
       timeoutMs: 10_000, intervalMs: 250, label: '回合落成后思考行回到折叠态（正文节点离场）',
-    }).then(() => true).catch(() => false)
+    }).then(() => true).catch(onPollTimeout(false))
     if (foldSeen) await new Promise((r) => setTimeout(r, 250))
     const collapsedHasBody = foldSeen ? await bodyNodePresent() : true
     ev.assert('A: 回合落成后思考行回到折叠态（无正文节点）', collapsedHasBody === false, {
@@ -393,7 +393,7 @@ export async function run(ctx) {
       return len >= recordLen && recordLen > 0 ? len : null
     }, { timeoutMs: 30_000, intervalMs: 200, label: '展开后正文长度达到 block_end 权威体' })
       .then((len) => len)
-      .catch(() => readBodyLen())
+      .catch(onPollTimeout(() => readBodyLen()))
     ev.assert('A: 折叠卡含全文（展开后正文 = block_end 权威体）', finalLen >= recordLen && recordLen > 0, {
       channel: 'A',
       expected: `>= ${recordLen}`,

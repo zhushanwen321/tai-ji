@@ -30,7 +30,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { pollUntil, readRuntimeLog } from './lib-conn-datasync.mjs'
-import { activateSession, notePageInterruption, watchPageNavigations } from './lib-chat-log-ui.mjs'
+import { activateSession, notePageInterruption, onPollTimeout, watchPageNavigations } from './lib-chat-log-ui.mjs'
 
 /** 脚本步数（faux responses 长度）= 过程卡（聚合段）计数的期望值。 */
 const STEP_COUNT = 5
@@ -268,7 +268,7 @@ export async function run(ctx) {
     // 分级定位：先用户气泡（投递记录投影）→ 再 assistant 正文（流式记录投影）
     const userBubble = await pollBody(page, (h) => h.includes('SWB-PROMPT'), { timeoutMs: 60_000, label: '用户气泡在场' })
       .then(() => true)
-      .catch(() => false)
+      .catch(onPollTimeout(false))
     ev.assert('A: 用户气泡在场（投递记录投影）', userBubble, {
       channel: 'A', expected: 'SWB-PROMPT 在 DOM', actual: `hit=${userBubble}`,
     })
@@ -325,7 +325,7 @@ export async function run(ctx) {
       page,
       (h) => h.includes('SWB-TEXT-1') && (h.includes('activity-strip') || h.includes('（进行中）')),
       { timeoutMs: 30_000, label: '切回后仍在生成中（活动条/进行中标记）' },
-    ).then(() => true).catch(() => false)
+    ).then(() => true).catch(onPollTimeout(false))
     ev.assert('A: 切回后回合仍在生成中（活动条或「（进行中）」在场）', liveAfterBack, {
       channel: 'A', expected: '流式进行中的 DOM 信号', actual: `hit=${liveAfterBack}`,
     })
@@ -348,7 +348,7 @@ export async function run(ctx) {
     const grew = await pollUntil(
       async () => ((await textLenOf()) > lenAtBack ? true : null),
       { timeoutMs: 60_000, intervalMs: 250, label: '在飞正文继续增长' },
-    ).then(() => true).catch(() => false)
+    ).then(() => true).catch(onPollTimeout(false))
     ev.assert('A: 在飞消息仍在且流继续（切回后正文长度增长）', grew, {
       channel: 'A', expected: `> ${lenAtBack}`, actual: grew ? 'grew' : 'no growth',
     })

@@ -23,7 +23,7 @@ import { deflateSync } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
 
 import { pollUntil, readRuntimeLog } from './lib-conn-datasync.mjs'
-import { activateSession, loadSnapshot, notePageInterruption, watchPageNavigations, withinLoadCondition } from './lib-chat-log-ui.mjs'
+import { activateSession, loadSnapshot, notePageInterruption, onPollTimeout, watchPageNavigations, withinLoadCondition } from './lib-chat-log-ui.mjs'
 
 const TAIL_READ_INLINE_MAX_BYTES = 256 * 1024
 /** 含图回合数 = 常规拍轮数 = 超阈值拍最少样本数。 */
@@ -199,8 +199,8 @@ export async function run(ctx) {
       ev.assert(name, false, { channel: 'C', expected: `${expected}；成立条件：${LOAD_CONDITION}`, actual: { ...actual, load } })
       return false
     }
-    const loadText = `5 分钟负载 ${load.load5} / 1 分钟负载 ${load.load1} ≥ 逻辑核数 ${cpus}`
-    uncovered.push(`${name}：读数越线（${expected}），但负载条件不成立（${loadText}），本次不作判定；机器空载后重跑`)
+    const loadText = `5 分钟负载 ${load.before.load5}→${load.after.load5}、1 分钟负载 ${load.before.load1}→${load.after.load1}，逻辑核数 ${cpus}`
+    uncovered.push(`${name}：读数越线（${expected}），但负载条件不成立（${loadText}；需两端 5 分钟负载 < 核数），本次不作判定；机器空载后重跑`)
     ev.step({ step: 'budget.not-judged', channel: 'C', exitCode: 1, stats: { name, expected, loadCondition: LOAD_CONDITION, ...actual, load } })
     return false
   }
@@ -235,7 +235,9 @@ export async function run(ctx) {
       const samplesAfter = runtimeSamples(readRuntimeLog(dataDir)).length
       const load = loadSnapshot()
       ev.assert(`A: 含图工具回合 ${index} 正常落成`, end.ok === true, {
-        channel: 'A', expected: 'message.complete', actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`, load,
+        channel: 'A',
+        expected: 'message.complete',
+        actual: { type: end.type, stopReason: end.payload?.stopReason ?? null, load },
       })
       turnWindows.push({ index, samplesBefore, samplesAfter, since: sinceTurn, load })
     }
@@ -286,7 +288,7 @@ export async function run(ctx) {
         timeoutMs: 10_000,
         intervalMs: 250,
         label: '聚合工具行展开',
-      }).catch(() => false)
+      }).catch(onPollTimeout(false))
       const toolRows = page.locator('[data-testid="agg-tool-row"]')
       for (let index = 0; index < await toolRows.count(); index += 1) {
         await toolRows.nth(index).dispatchEvent('click').catch(() => {})
@@ -299,7 +301,7 @@ export async function run(ctx) {
       timeoutMs: 10_000,
       intervalMs: 250,
       label: '含图工具结果在对话流显示',
-    }).then((surface) => surface).catch(() => null)
+    }).then((surface) => surface).catch(onPollTimeout(null))
     await ui.screenshot('f-n1-image-diag')
     ev.attach('image-dom-diag', JSON.stringify(await page.evaluate(() => ({
       turnToggles: document.querySelectorAll('button.turn-meta').length,
@@ -317,7 +319,7 @@ export async function run(ctx) {
       timeoutMs: 10_000,
       intervalMs: 250,
       label: '工具详情面板在场',
-    }).then(() => true).catch(() => false)
+    }).then(() => true).catch(onPollTimeout(false))
     ev.assert('A: 含图工具结果仍在对话流投影与详情入口在场', imageProjected && detailVisible, {
       channel: 'A',
       expected: 'history.toolCalls.images≥1 且 tool-call-detail 面板在场',

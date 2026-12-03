@@ -20,7 +20,21 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { pollUntil, readLaunchLog, readMainLog } from './lib-conn-datasync.mjs'
+import { LibError, pollUntil, readLaunchLog, readMainLog } from './lib-conn-datasync.mjs'
+
+/**
+ * 轮询超时的回落（`.catch(onPollTimeout(兜底值或兜底函数))`）：只吞 pollUntil 的超时，其它错误——
+ * 页面被整页重载 / 崩溃、读取失败——原样抛出。`.catch(() => 兜底值)` 会把页面中断吞成一条
+ * 「行不在场」的假红，notePageInterruption 与 runner 的中断重试也就认不出来。
+ */
+export function onPollTimeout(fallback) {
+  return (error) => {
+    if (error instanceof LibError && String(error.message).startsWith('轮询超时')) {
+      return typeof fallback === 'function' ? fallback() : fallback
+    }
+    throw error
+  }
+}
 
 /** 默认项目区头行：data-expanded 是开合态的事实源（DefaultProjectHead.vue）。 */
 const DEFAULT_ZONE_HEAD_COLLAPSED = 'css=[data-testid="default-project-head"][data-expanded="false"]'
@@ -55,7 +69,8 @@ function sessionItemSelector({ sid, label }) {
 }
 
 async function sessionItemVisible(page, selector) {
-  return page.locator(selector).first().isVisible().catch(() => false)
+  // 不吞错误：locator 不存在时 isVisible 本就返回 false，会抛的只有页面中断类错误，那要原样上浮。
+  return page.locator(selector).first().isVisible()
 }
 
 async function waitForSessionItem(page, selector, timeoutMs) {
@@ -63,7 +78,7 @@ async function waitForSessionItem(page, selector, timeoutMs) {
     timeoutMs,
     intervalMs: POLL_INTERVAL_MS,
     label: `会话行可见 ${selector}`,
-  }).then(() => true).catch(() => false)
+  }).then(() => true).catch(onPollTimeout(false))
 }
 
 /**
@@ -96,9 +111,13 @@ export function loadSnapshot() {
   return { load1: Number(load1.toFixed(2)), load5: Number(load5.toFixed(2)), load15: Number(load15.toFixed(2)), cpus: os.cpus().length }
 }
 
-/** 负载条件 = 1 分钟负载低于逻辑核数（运行队列平均长度不超过核数 = 没有 CPU 超订）。 */
+/**
+ * 预算断言的负载成立条件：5 分钟平均负载低于逻辑核数（运行队列平均长度不超过核数 = 没有 CPU 超订）。
+ * 取 5 分钟而非 1 分钟：1 分钟均值被验收实例自身的启动 / 构建尖峰抬高，量的是实验自己；5 分钟均值
+ * 量的是外部会话的持续背景负载，正是要声明的那个条件。
+ */
 export function withinLoadCondition(load, cpus = os.cpus().length) {
-  return load.load1 < cpus
+  return load.load5 < cpus
 }
 
 /**

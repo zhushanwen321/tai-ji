@@ -53,7 +53,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { pollUntil, readRuntimeLog, readRuntimePort } from './lib-conn-datasync.mjs'
-import { activateSession, notePageInterruption, watchPageNavigations } from './lib-chat-log-ui.mjs'
+import { activateSession, notePageInterruption, onPollTimeout, watchPageNavigations } from './lib-chat-log-ui.mjs'
 import { spawnSync } from 'node:child_process'
 
 /** 失效 skill 名（同 T1/T2 的 F3 口径）：走 `skill_missing` 降级分支产 notice{skill} 记录。 */
@@ -323,7 +323,7 @@ export async function run(ctx) {
       await pollUntil(
         async () => (readRuntimeLog(dataDir).slice(logLen).includes('"reason":"switch-back"') ? true : null),
         { timeoutMs: 60_000, intervalMs: 200, label: '切回快照来自 runtime 日志（reason=switch-back）' },
-      ).then(() => true).catch(() => false)
+      ).then(() => true).catch(onPollTimeout(false))
       ev.step({ step: 'ui.switch.back', channel: 'A', exitCode: 0, stats: { label } })
     }
 
@@ -375,7 +375,7 @@ export async function run(ctx) {
         return done(rows) ? last : null
       }, { timeoutMs: 60_000, intervalMs: 250, label })
         .then((hit) => hit)
-        .catch(() => last)
+        .catch(onPollTimeout(() => last))
     }
 
     /** 虚拟化首末视口分别覆盖前段 bash/变更集与末段停止/后台通知；逐视口等确定性 DOM 信号。 */
@@ -526,7 +526,7 @@ export async function run(ctx) {
           return face.skillItems >= 1 && n >= 1 ? { n, items: face.skillItems } : null
         },
         { timeoutMs: 30_000, intervalMs: 250 },
-      ).then((v) => v).catch(() => ({ n: -1, items: -1 }))
+      ).then((v) => v).catch(onPollTimeout({ n: -1, items: -1 }))
       const bottom = await pollUntil(
         async () => {
           await scrollMessageStream(page, 'bottom')
@@ -534,7 +534,7 @@ export async function run(ctx) {
           return n >= 1 ? n : null
         },
         { timeoutMs: 8_000, intervalMs: 250 },
-      ).catch(() => 0)
+      ).catch(onPollTimeout(0))
       return { rows: Math.max(top.n, bottom), items: Math.max(top.items, -1) }
     }
 
@@ -569,7 +569,7 @@ export async function run(ctx) {
       await pollUntil(async () => {
         last = await countRow(page, selector)
         return last >= 1 ? last : null
-      }, { timeoutMs: 10_000, intervalMs: 250, label }).catch(() => undefined)
+      }, { timeoutMs: 10_000, intervalMs: 250, label }).catch(onPollTimeout(undefined))
       return last
     }
 
@@ -583,7 +583,7 @@ export async function run(ctx) {
         return rows >= 1 ? rows : null
       },
       { timeoutMs: 60_000, intervalMs: 250, label: 'composer bash 执行行在场（bash-output-block）' },
-    ).then((n) => n).catch(() => -1)
+    ).then((n) => n).catch(onPollTimeout(-1))
     ev.assert('A: composer bash 执行行在场（bash-output-block）', bashResult >= 1, {
       channel: 'A', expected: '>=1 行', actual: `${bashResult} 行`,
     })
@@ -614,7 +614,7 @@ export async function run(ctx) {
     const changeSetLive = await pollUntil(
       async () => ((await countRow(page, ROW_SELECTOR.changeset)) >= 1 ? true : null),
       { timeoutMs: 60_000, intervalMs: 250, label: '变更集卡在场（change-set-card）' },
-    ).then(() => true).catch(() => false)
+    ).then(() => true).catch(onPollTimeout(false))
     const changeSetRecords = await sampleRecords()
     ev.attach('changeset-records-live', JSON.stringify(changeSetRecords))
     ev.assert('A: 变更集卡在场（change-set-card）', changeSetLive, {
@@ -653,7 +653,7 @@ export async function run(ctx) {
         return phraseInStream ? { rows, phraseInStream } : null
       },
       { timeoutMs: 60_000, intervalMs: 250, label: 'background-bash 结构化行在场（收纳行 + 完成短语）' },
-    ).then((m) => m).catch(() => null)
+    ).then((m) => m).catch(onPollTimeout(null))
     ev.assert('A: background-bash 结构化行在场（收纳行 + 完成短语）', bgBashLive !== null, {
       channel: 'A', expected: '收纳行 >=1 且消息流含「后台命令已完成」', actual: bgBashLive ? JSON.stringify(bgBashLive) : '未出现（60s 超时）',
     })
@@ -700,7 +700,7 @@ export async function run(ctx) {
     const stoppedLive = await pollUntil(
       async () => ((await countSystemNoticeText(page, STOPPED_NOTICE_TEXT)) >= 1 ? true : null),
       { timeoutMs: 60_000, intervalMs: 250, label: '「已停止：回复尚未开始」行在场' },
-    ).then(() => true).catch(() => false)
+    ).then(() => true).catch(onPollTimeout(false))
     ev.assert('A: dispatching 窗口点停止的提示行在场（「已停止：回复尚未开始」）', stoppedLive, {
       channel: 'A', expected: '>=1 行', actual: `${await countSystemNoticeText(page, STOPPED_NOTICE_TEXT)} 行`,
     })
@@ -730,7 +730,7 @@ export async function run(ctx) {
     const forkLive = await pollUntil(
       async () => ((await countRow(page, ROW_SELECTOR.fork)) >= 1 ? true : null),
       { timeoutMs: 60_000, intervalMs: 250, label: 'fork 成功反馈行在场（fork-notice-view）' },
-    ).then(() => true).catch(() => false)
+    ).then(() => true).catch(onPollTimeout(false))
     ev.assert('A: fork 成功反馈行在场（fork-notice-view）', forkLive, {
       channel: 'A', expected: '>=1 行', actual: `${await countRow(page, ROW_SELECTOR.fork)} 行`,
     })
@@ -752,7 +752,7 @@ export async function run(ctx) {
     activeServerLegs.clear()
     ev.step({ step: 'ws.severed', channel: 'C', exitCode: 0, stats: { legs: legsAtSever.length } })
     const severedScreen = await pollBody(page, (h) => h.includes('connecting-screen'), { timeoutMs: 30_000, label: '断连过渡屏' })
-      .then(() => true).catch(() => false)
+      .then(() => true).catch(onPollTimeout(false))
     ev.assert('A: 断连窗口页面切连接过渡屏（断连成立的用户可见面）', severedScreen, {
       channel: 'A', expected: 'connecting-screen', actual: `present=${severedScreen}`,
     })
@@ -768,7 +768,7 @@ export async function run(ctx) {
     await pollUntil(
       async () => (readRuntimeLog(dataDir).slice(logLenReconnect).includes('"reason":"switch-back"') ? true : null),
       { timeoutMs: 60_000, intervalMs: 200, label: '重连后切回的快照来自 runtime 日志' },
-    ).then(() => true).catch(() => false)
+    ).then(() => true).catch(onPollTimeout(false))
     stage = 'reconnect-rows'
     const reconnectRows = await sampleRowsAcrossViewport()
     const rowsAfterReconnect = reconnectRows.merged
