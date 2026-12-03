@@ -43,6 +43,8 @@ node apps/electron/scripts/dev-instance.mjs --data-dir ~/.taiji-dev/verify-<run-
   1. `<dataDir>/runtime.port` 文件出现（runtime 已完成 spawn + 健康检查 + 写端口文件）；
   2. CDP `http://localhost:<cdpPort>/json/list` 出现页面，且页面 URL 属于本实例的 `http://localhost:<vitePort>/`（连错实例看旧代码是已知坑，必须核对 URL）；
   3. `<dataDir>/logs/runtime-*.log` 出现 `resolved N extensions from M sources` 且 N ≥ 8（扩展装载完成；端口在位但扩展没装载完时建 session 会缺命令/工具）。
+- **执行者身份 env 不带入被测实例（R-7）**：被测实例是验收对象，不是验证执行者。runner 在所有起实例 / 探测子进程的 spawn 点（launch 的装配器、`--print`、`seed-faux`、`doctor`）经 `lib/instance.mjs` 的 `withoutExecutorIdentity()` 剥掉三类身份：`PI_SUBAGENT_*` + `TAIJI_AGENT_SUBAGENT` + `TAIJI_SUBAGENT_CONTROL_*`（派发身份，继承会让 subagent-workflow 的 `isDispatchedChildProcess()` / ext-guards 的 `isSubagentProcess()` 误判，实例静默缺少工具族）、`PI_SESSION_ID` / `PI_SESSION_FILE` / `PI_MODEL` / `PI_PROVIDER` / `PI_REASONING_LEVEL` / `PI_CODING_AGENT_DIR` / `PI_WORKFLOW_SCHEMA`（执行者的会话与配置身份）、以及进程生命周期三键 + 引擎二键 + `TAIJI_AGENT_DATA_DIR`（陈旧值会触发 prod 数据目录准入检查、把引擎发现指到 packaged 位置）。scenario 显式 `env` 仍可覆盖。手工裸起实例时同理：`env -u PI_SUBAGENT_SELF_RECORD_ID -u TAIJI_AGENT_SUBAGENT ...`
+- **dispose 的两个预算各有其职**：进程退出窗 45s（超时后逐级升级，只对自己创建的 PID）；端口释放窗 120s（独立常量 `PORT_RELEASE_TIMEOUT_MS`，条件轮询 lsof 事实，超时只报错并附残留 PID，不杀进程）。宿主高负载下 Electron 子进程树的端口释放尾延迟可达数十秒，别把端口窗调回与进程窗同值——那样会重新引入假红。
 - 端口、数据目录按 worktree 名 hash 派生，每次用 `node .agents/skills/verify-taiji/scripts/doctor.mjs <repo> [--data-dir <dir>]` 查实际值，不背数字。
 - **同实例名同时只能有一个实例**（Vite strictPort：第二个实例静默失败加载旧代码）。多验收窗共用一个实例：主会话持有生命周期，各验收方只经 CDP 接入，不重启不杀；全部跑完由主会话按 PID 收尾。
 - **端口被占但实例不属自己**（他人 dev 实例 / 打包版）：不要杀，用 `TAIJI_DEV_INSTANCE_NAME=<独立名>`（或 `--name`）给验收实例派生独立端口段，配合 `--data-dir` 指向自己的数据目录并行跑。

@@ -21,7 +21,9 @@
 1. `resolveRepo(repo)`：校验 worktree 根含 `apps/electron/scripts/dev-instance.mjs`（否则立即失败）。
 2. `printInstance({ repo, name, dataDir })`：跑 `--print` 解析 banner（`parseBanner`），拿权威 `vitePort / cdpPort / runtimePortRange / dataDir / instanceName`。**不自行推导端口**。
 3. faux 装配（可选）：先 seed 再 `--print`（顺序反了会被模板种子的 `settings.json` 挡住）；faux 模式额外删除 `agent/auto-rename-enabled`（防自动标题消耗 faux 队列）。
-4. spawn：`node apps/electron/scripts/dev-instance.mjs --data-dir <dir> --name <name>`，env 至少含 `TAIJI_DEV_BACKGROUND=1`；faux 模式加 `TAIJI_FAUX_SCRIPT` + `TAIJI_EXTENSION_PATHS=<repo>/e2e/fixtures/faux-provider-ext`。
+4. spawn：`node apps/electron/scripts/dev-instance.mjs --data-dir <dir> --name <name>`，env = `withoutExecutorIdentity(process.env)` 叠 scenario 显式 env，至少含 `TAIJI_DEV_BACKGROUND=1`；faux 模式加 `TAIJI_FAUX_SCRIPT` + `TAIJI_EXTENSION_PATHS=<repo>/e2e/fixtures/faux-provider-ext`。
+
+   **执行者身份剥离（R-7）**：被测实例是验收对象，不是验证执行者。`withoutExecutorIdentity()` 剔除 `PI_SUBAGENT_*` / `TAIJI_AGENT_SUBAGENT` / `TAIJI_SUBAGENT_CONTROL_*`（派发身份：继承会让 `isDispatchedChildProcess()` / `isSubagentProcess()` 误判，实例静默缺整族工具）、`PI_SESSION_ID` / `PI_SESSION_FILE` / `PI_MODEL` / `PI_PROVIDER` / `PI_REASONING_LEVEL` / `PI_CODING_AGENT_DIR` / `PI_WORKFLOW_SCHEMA`（执行者的会话与配置身份）、`TAIJI_AGENT_PACKAGED` / `TAIJI_RUNTIME_ID` / `TAIJI_RUNTIME_TOKEN` / `TAIJI_AGENT_ENGINE_NODE` / `TAIJI_AGENT_ENGINE_ROOTS` / `TAIJI_AGENT_DATA_DIR`（进程生命周期与引擎定位；陈旧 `TAIJI_AGENT_DATA_DIR=~/.taiji` 会触发 C-proc-26 prod 准入 fail-fast）。同一函数也作用于 `--print` / `seed-faux` / `doctor` 三个 spawn 点。名单与逐条理由见 `lib/instance.mjs` 的 `EXECUTOR_IDENTITY_ENV_*` 常量注释。
 5. 返回 `{ pid, vitePort, cdpPort, runtimePort?, runtimePortRange, dataDir, instanceName }`。
 
 ## 断言（期望终态 / 失败信号）
@@ -165,6 +167,8 @@ node .agents/skills/verify-taiji/scripts/vp.mjs env.doctor --repo <repo> --data-
 ## 入口
 
 - `await instance.stop({ timeoutMs=45_000 })`：只 `kill <自己的 PID>`（SIGTERM），等端口释放（条件轮询）。
+  - 两个预算分工：`timeoutMs`（默认 45s）管「等到本实例容器进程退出多久后才升级」；端口释放另有独立窗 `PORT_RELEASE_TIMEOUT_MS`（120s）——端口占用者是子进程树里的 Electron / runtime / pi，其退出没有任何通向本进程的事件，OS 也不广播端口释放，因此只能是 lsof 快照 + 上限。宿主高负载下尾延迟可达数十秒（2026-12-03 实测一次 dispose 46300ms，其中 45000ms 全花在旧端口窗上，launcher 1.3s 内已退），两窗不要合并。
+  - 超时语义：只报错并附残留 `:port → PID` 明细，不杀进程、不做自动处置（收终归人，按 PID 核对）。
 - `await instance.dispose()`：`stop()` + 关闭 CDP/WS + 删除**自建** `verify-*` 数据目录；幂等。
 - 手工核对：
   ```bash
@@ -176,7 +180,7 @@ node .agents/skills/verify-taiji/scripts/vp.mjs env.doctor --repo <repo> --data-
 ## 驱动
 
 1. SIGTERM → 装配器把信号转发给整个子进程组（runtime stop → 销毁 pi → 应用退出）。
-2. 轮询 `<vitePort>/<cdpPort>/<runtimePort>` 的 `lsof` 直到全空；超时抛错并附残留 `:port → PID` 明细。
+2. 轮询 `<vitePort>/<cdpPort>/<runtimePort>` 的 `lsof` 直到全空（上限 = `PORT_RELEASE_TIMEOUT_MS` 120s）；超时抛错并附残留 `:port → PID` 明细。
 3. `dispose` 关闭 Playwright CDP 连接与协议 WS（keepalive 定时器随 `close()` 清理）。
 4. 仅当数据目录是自建且 basename 以 `verify-` 开头才 `rm -rf`；调用方传入的 dataDir 不删。
 5. runner 在 dispose 后重新 stat `runDir`（`summary.jsonl` / `assertions.jsonl` / 截图），缺失即判 fail。
