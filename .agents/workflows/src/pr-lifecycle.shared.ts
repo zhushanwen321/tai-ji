@@ -2184,7 +2184,13 @@ async function runGrowthGateOnce(baseRef: string): Promise<GrowthGateVerdict> {
     const needsHuman = detail.split("\n").some((l) => NEEDS_HUMAN_RE.test(l));
     return { state: needsHuman ? "needs-human" : "fail", detail };
   }
-  throw new Error(`test-growth 门输出不可解析（exit ${r.exitCode}，status=${status || "缺失"}）：\n${tailLines(detail, 15)}\n工具错误，不自动重试`);
+  throw new Error(
+    [
+      `test-growth 门输出不可解析（exit ${r.exitCode}，status=${status || "缺失"}）：`,
+      tailLines(detail, 15),
+      "pr-cr-fix 侧 test-growth 记录缺失的最常见根因 = worktree 的 quality-gates.mjs 版本过旧（未含 pr-cr-fix 侧接线）——本侧不做披露跳过降级（标准通道静默跳过防劣化门 = P0-1 洞型），恢复：源 worktree git merge <当前活跃 dev 集成线或 main> 吸收新版门脚本后重新发起",
+    ].join("\n"),
+  );
 }
 /** SKIP 复跑一次的裁决入口（负载型 SKIP 的单次重试窗口；两次 SKIP = 门未执行）。 */
 async function judgeGrowthGate(baseRef: string): Promise<GrowthGateVerdict> {
@@ -2221,11 +2227,9 @@ async function headShaNow(): Promise<string> {
   }
   return r.stdout.trim();
 }
-/** 机械防放宽（F5'.1）：提示词禁令之外的第二道机械防线。判据双通道——
- *  ① 工作区通道：快照当前脏（未提交的放宽立刻改变下一轮门判定，且会被终态清扫提交推出）；
- *  ② 提交通道：beforeSha..HEAD 区间内触及快照且 subject 不以校准前缀开头的 commit。
- *  触及即抛（本 workflow 失败），处置交人工。 */
-async function guardGrowthSnapshot(beforeSha: string): Promise<void> {
+/** 工作区通道：快照当前脏 = 未提交的放宽已生效（门按工作树文件读基线），且该残留会被
+ *  终态清扫原样提交推出——触及即抛（本 workflow 失败）。 */
+async function guardGrowthSnapshotDirty(): Promise<void> {
   const dirty = await dirtyWorktree();
   const dirtySnap = dirty === "" ? [] : dirty.split("\n").map(porcelainPath).filter((p) => p === GROWTH_SNAPSHOT_REL);
   if (dirtySnap.length > 0) {
@@ -2236,6 +2240,13 @@ async function guardGrowthSnapshot(beforeSha: string): Promise<void> {
       ].join("\n"),
     );
   }
+}
+/** 机械防放宽（F5'.1）：提示词禁令之外的第二道机械防线。判据双通道——
+ *  ① 工作区通道（guardGrowthSnapshotDirty）；
+ *  ② 提交通道：beforeSha..HEAD 区间内触及快照且 subject 不以校准前缀开头的 commit。
+ *  触及即抛（本 workflow 失败），处置交人工。 */
+async function guardGrowthSnapshot(beforeSha: string): Promise<void> {
+  await guardGrowthSnapshotDirty();
   const gl = await runSh("git", ["log", "--format=%s", `${beforeSha}..HEAD`, "--", GROWTH_SNAPSHOT_REL]);
   if (gl.exitCode !== 0) {
     throw new Error(`增长快照防放宽检查工具错误（git log exit ${gl.exitCode}）：${tailLines(gl.stderr, 3)}；人工核对 ${beforeSha}..HEAD 区间是否触及 ${GROWTH_SNAPSHOT_REL} 后重新发起`);
@@ -2625,6 +2636,9 @@ await step("final-gates", async () => {
     async () => `${await coverageFixContext(false)}${lastGrowth !== null && lastGrowth.state === "fail" ? `\n${growthGateFixContext(lastGrowth)}` : ""}\n注：本 step 四动作（coverage → metrics → test-growth → pre-merge --test-result）每轮从 ① 头部重跑。`,
   );
   void out;
+  // 终态清扫前防放宽收尾检查：cr-fix / simplify 等未经 fixer 轮守卫的 agent 残留若触及快照，
+  // 在被清扫提交推出前拦截（工作区通道；提交通道由各 fixer 轮的 guardGrowthSnapshot 覆盖）
+  await guardGrowthSnapshotDirty();
   // 终态清扫（2026-09-30 轻量裁决）：唯一提交保证点——把所有残留显式路径提交，使 HEAD ==
   // 门禁刚验证过的工作树（push 推出的就是门禁验证的字节）；清单进 sweptFiles 随终态披露
   sweptFiles = await sweepResidualChanges();

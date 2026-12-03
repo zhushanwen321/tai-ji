@@ -42,7 +42,7 @@ async function runGateSuite(deps) {
   const slice = extractGateSuiteSlice(readFileSync(SHARED, "utf8"));
   const harnessTs = `
 async function __harness(deps) {
-  const { runSh, existsViaNode, runNode, readJsonViaNode, readCoverageJson, coverageFixContext, coveragePctOf, sharedSrcArgs, log, step, agent, dirtyWorktree, gates, skippedSteps, prReviewDir, base, baseHash, crFixBranch } = deps;
+  const { runSh, existsViaNode, runNode, readJsonViaNode, readCoverageJson, coverageFixContext, coveragePctOf, sharedSrcArgs, log, step, agent, dirtyWorktree, gates, skippedSteps, prReviewDir, base, baseHash, crFixBranch, porcelainPath } = deps;
   const shq = (s) => "'" + s.replace(/'/g, "'\\\\''") + "'";
   const tailLines = (text, n) => String(text || "").trimEnd().split("\\n").slice(-n).join("\\n");
   const READ_METRICS_SLIM = "slim";
@@ -58,6 +58,14 @@ return __harness;
   return harness(deps);
 }
 
+// ── test-growth 门桩应答组装（quality-gates --only test-growth --json 形态）──
+const growthResponse = (status, detail, exitCode) => ({
+  exitCode,
+  stdout: JSON.stringify({ verdict: exitCode === 0 ? "pass" : "fail", gates: [{ name: "test-growth", status, detail }] }),
+  stderr: "",
+});
+const GROWTH_PASS = growthResponse("PASS", "", 0);
+
 const COVERAGE_JSON = {
   verdict: "pass",
   packages: { "packages/renderer": { status: "OK" } },
@@ -65,13 +73,24 @@ const COVERAGE_JSON = {
 };
 const METRICS_JSON = { verdict: "pass", fail: [], warn: [], timing: { total_wall_seconds: 11 } };
 
-/** 组装一轮 gate-suite 的桩环境。gateExit / checker / registry 按用例注入。 */
-function makeDeps({ registryExists = true, coverageExit = 0, metricsExit = 0, checker, coverageJson = COVERAGE_JSON, metricsJson = METRICS_JSON } = {}) {
-  const calls = { checker: [], agent: [], log: [] };
+/** 组装一轮 gate-suite 的桩环境。gateExit / checker / growth / registry / gitLog 按用例注入。 */
+function makeDeps({
+  registryExists = true,
+  coverageExit = 0,
+  metricsExit = 0,
+  checker,
+  growth,
+  growthScripts = true,
+  gitLog,
+  dirtyAfterAgent = "",
+  coverageJson = COVERAGE_JSON,
+  metricsJson = METRICS_JSON,
+} = {}) {
+  const calls = { checker: [], growth: [], agent: [], snapshotCommits: [], log: [] };
   let round = 0;
   return {
     calls,
-    gates: { coverage: null, metrics: null, premerge: null, testBudget: null },
+    gates: { coverage: null, metrics: null, premerge: null, testBudget: null, testGrowth: null },
     skippedSteps: [],
     prReviewDir: "/tmp/prl-selftest-review",
     base: "main",
@@ -83,12 +102,33 @@ function makeDeps({ registryExists = true, coverageExit = 0, metricsExit = 0, ch
     coverageFixContext: async () => "coverage 上下文桩",
     coveragePctOf: () => null,
     readCoverageJson: async () => coverageJson,
-    dirtyWorktree: async () => "",
-    existsViaNode: async (path) => (path === "scripts/test-budgets.json" ? registryExists : false),
+    dirtyWorktree: async () => (calls.agent.length > 0 ? dirtyAfterAgent : ""),
+    // 三个存在性探测：耗时预算登记 + test-growth 门脚本两件套
+    existsViaNode: async (path) => {
+      if (path === "scripts/test-budgets.json") return registryExists;
+      if (path === "scripts/test-growth-gate.mjs" || path === "scripts/quality-gates.mjs") return growthScripts;
+      return false;
+    },
     readJsonViaNode: async (path) => (String(path).endsWith("metrics.json") ? metricsJson : null),
-    // 两道 gate：coverage-gate / metrics-gate 的包装命令（runGateCapped → bash -c 脚本）
+    // porcelain 行 → 路径（与单源 porcelainPath 同构的桩；防放宽工作区通道消费）
+    porcelainPath: (line) => {
+      let p = String(line).slice(3).trim().replace(/^"|"$/g, "");
+      const arrow = p.indexOf(" -> ");
+      if (arrow >= 0) p = p.slice(arrow + 4).trim().replace(/^"|"$/g, "");
+      return p;
+    },
+    // 两道 gate：coverage-gate / metrics-gate 的包装命令（runGateCapped → bash -c 脚本）；
+    // git 桩：rev-parse 供防放宽区间基线，log 供快照触及核查（gitLog 注入违规形态）
     runSh: async (cmd, args) => {
-      if (cmd === "git") return { exitCode: 0, stdout: "", stderr: "" };
+      if (cmd === "git") {
+        const sub = String(args?.[0] ?? "");
+        if (sub === "rev-parse") return { exitCode: 0, stdout: "fakeheadsha0000", stderr: "" };
+        if (sub === "log") {
+          calls.snapshotCommits.push(args);
+          return gitLog ? gitLog(args) : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
       const script = String(args?.[1] ?? "");
       if (script.includes("coverage-gate.py")) {
         round += 1;
@@ -98,8 +138,14 @@ function makeDeps({ registryExists = true, coverageExit = 0, metricsExit = 0, ch
       if (script.includes("metrics-gate.py")) return { exitCode: metricsExit, stdout: "metrics ok", stderr: "" };
       return { exitCode: 1, stdout: "", stderr: "selftest-mock: 命令不可用" };
     },
-    // 检查器调用（runNode）：按用例给的应答函数返回 { exitCode, stdout, stderr }
+    // node 调用（runNode）按目标路由：check-slow-tests → checker（既有断言通道）；
+    // quality-gates（--only test-growth）→ growth 桩（缺省恒 PASS）
     runNode: async (args) => {
+      const target = String(args?.[0] ?? "");
+      if (target.endsWith("quality-gates.mjs")) {
+        calls.growth.push(args);
+        return growth ? growth(calls.growth.length) : GROWTH_PASS;
+      }
       calls.checker.push(args);
       return checker ? checker(args, calls.checker.length) : { exitCode: 0, stdout: JSON.stringify({ verdict: "pass", lines: [] }), stderr: "" };
     },
@@ -118,6 +164,11 @@ test("接线存在：单源 gate-suite 段含检查器调用、注册表常量�
   assert.match(slice, /runNode\(\["scripts\/check-slow-tests\.mjs", "--budgets", \.\.\.argv\]\)/);
   assert.match(slice, /禁止抬高任何超时或预算数字/);
   assert.match(slice, /用例必须真实执行/);
+  // test-growth 门接线（F1'）：quality-gates 定向消费 + needs-human 协议 + 放宽禁令 + 机械防放宽
+  assert.match(slice, /runNode\(\["scripts\/quality-gates\.mjs", "--side", "pr-cr-fix", "--base", baseRef, "--only", "test-growth", "--json"\]\)/);
+  assert.match(slice, /NEEDS_HUMAN_RE/);
+  assert.match(slice, /禁止执行 test-growth 门的 --accept \/ --calibrate 参数/);
+  assert.match(slice, /guardGrowthSnapshot\(beforeSha\)/);
   // 判定读结构字段 verdict，不在输出文本上搜证据（防回潮门禁同款约束）
   assert.doesNotMatch(slice, /stdout\.(includes|indexOf|match)\(/);
 });
@@ -230,4 +281,91 @@ test("gate 产物缺 timing 节（旧版 gate 脚本）→ 无证据可对账，
   assert.equal(deps.calls.checker.length, 0);
   assert.equal(out.gates.testBudget, "skip");
   assert.match(out.skippedSteps[0].reason, /缺 timing 节/);
+});
+
+// ══ test-growth 增长快照门接线（修补方案 v2 F1'/F5'.1；P0-1 标准通道接入）══
+
+test("test-growth FAIL → 进既有修复子循环：任务书带门明细与放宽禁令，修复后复跑转 PASS 收敛", async () => {
+  const deps = makeDeps({
+    growth: (n) => (n === 1 ? growthResponse("FAIL", "[test-growth-gate] status=FAIL\npackages/renderer wallSeconds +1.2s 超 0.5s 棘轮", 1) : GROWTH_PASS),
+  });
+  const out = await runGateSuite(deps);
+  assert.equal(deps.calls.agent.length, 1, "growth FAIL 轮派一次修复 agent，复跑转 PASS 收敛");
+  const prompt = deps.calls.agent[0].prompt;
+  assert.match(prompt, /增长快照门超限明细/);
+  assert.match(prompt, /wallSeconds \+1\.2s 超 0\.5s 棘轮/);
+  assert.match(prompt, /5\. 禁止执行 test-growth 门的 --accept \/ --calibrate 参数，禁止修改 scripts\/test-growth-snapshot\.json/);
+  assert.equal(out.gates.testGrowth, "pass");
+  assert.ok(deps.calls.snapshotCommits.length >= 1, "修复 agent 后执行快照触及核查（git log 区间）");
+  assert.match(deps.calls.log.join("\n"), /test-growth=pass/);
+});
+
+test("test-growth needs-human → 短路交人工：不派修复 agent，错误含裁决与校准指引", async () => {
+  const deps = makeDeps({
+    growth: () => growthResponse("FAIL", "首见包 packages/newpkg 无基线\nneeds-human: 需人工裁决是否登记基线\n[test-growth-gate] status=FAIL", 1),
+  });
+  await assert.rejects(runGateSuite(deps), (err) => {
+    assert.match(err.message, /test-growth 门 FAIL 且需人工裁决（needs-human）/);
+    assert.match(err.message, /needs-human: 需人工裁决是否登记基线/);
+    assert.match(err.message, /校准轮/);
+    return true;
+  });
+  assert.equal(deps.calls.agent.length, 0, "needs-human 短路不烧 fixer 轮");
+});
+
+test("test-growth SKIP 复跑一次仍 SKIP → 门未执行独立披露：不当 PASS，不阻塞其余门放行", async () => {
+  const deps = makeDeps({ growth: () => growthResponse("SKIP", "status=SKIP 快照未校准（machineClass=PENDING-CALIBRATION）", 0) });
+  const out = await runGateSuite(deps);
+  assert.equal(deps.calls.agent.length, 0);
+  assert.equal(deps.calls.growth.length, 2, "SKIP 后定向复跑一次（共 2 次调用）");
+  assert.equal(out.gates.testGrowth, "skip（门未执行，已披露）");
+  const skipEntry = out.skippedSteps.find((s) => s.step === "gate-suite/test-growth");
+  assert.ok(skipEntry, "SKIP×2 应有 skippedSteps 独立披露");
+  assert.match(skipEntry.reason, /门未执行，不当 PASS 处理/);
+  assert.match(deps.calls.log.join("\n"), /test-growth=skip（门未执行，已披露）/);
+});
+
+test("test-growth 门脚本缺失（旧分支）→ 披露跳过，不调门脚本", async () => {
+  const deps = makeDeps({ growthScripts: false });
+  const out = await runGateSuite(deps);
+  assert.equal(deps.calls.growth.length, 0);
+  const skipEntry = out.skippedSteps.find((s) => s.step === "gate-suite/test-growth");
+  assert.ok(skipEntry);
+  assert.match(skipEntry.reason, /不存在（旧分支未含门脚本 commit）/);
+  assert.equal(out.gates.testGrowth, "未执行（门脚本缺失，已披露）");
+});
+
+test("机械防放宽：修复提交触及快照（非校准 subject）→ workflow 失败", async () => {
+  const deps = makeDeps({
+    growth: (n) => (n === 1 ? growthResponse("FAIL", "wallSeconds 超限", 1) : GROWTH_PASS),
+    gitLog: () => ({ exitCode: 0, stdout: "fix: gate-suite round 1\n", stderr: "" }),
+  });
+  await assert.rejects(runGateSuite(deps), (err) => {
+    assert.match(err.message, /增长快照防放宽触发：修复 agent 的提交修改了 scripts\/test-growth-snapshot\.json/);
+    assert.match(err.message, /违规提交 subject：fix: gate-suite round 1/);
+    assert.match(err.message, /校准轮/);
+    return true;
+  });
+});
+
+test("机械防放宽：校准 subject（chore(test): calibrate growth snapshot）放行", async () => {
+  const deps = makeDeps({
+    growth: (n) => (n === 1 ? growthResponse("FAIL", "wallSeconds 超限", 1) : GROWTH_PASS),
+    gitLog: () => ({ exitCode: 0, stdout: "chore(test): calibrate growth snapshot\n", stderr: "" }),
+  });
+  const out = await runGateSuite(deps);
+  assert.equal(out.gates.testGrowth, "pass");
+  assert.equal(deps.calls.agent.length, 1);
+});
+
+test("机械防放宽：修复 agent 留下未提交快照改动（工作区通道）→ workflow 失败", async () => {
+  const deps = makeDeps({
+    growth: (n) => (n === 1 ? growthResponse("FAIL", "wallSeconds 超限", 1) : GROWTH_PASS),
+    dirtyAfterAgent: " M scripts/test-growth-snapshot.json",
+  });
+  await assert.rejects(runGateSuite(deps), (err) => {
+    assert.match(err.message, /增长快照防放宽触发：修复 agent 在工作区留下了未提交的 scripts\/test-growth-snapshot\.json 改动/);
+    return true;
+  });
+  assert.equal(deps.calls.agent.length, 1);
 });
