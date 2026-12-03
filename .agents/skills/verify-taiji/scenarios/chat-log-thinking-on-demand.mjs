@@ -386,11 +386,14 @@ export async function run(ctx) {
     await ensureThinkingRowVisible()
     await clickThinkingToggle()
     await ui.expectVisible('testid=agg-thinking-text', { timeoutMs: 20_000 })
-    const finalLen = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="agg-thinking-text"]')
-      return (el?.textContent ?? '').length
-    })
     const recordLen = thinkingTextOnRecord[0]?.length ?? 0
+    // 同段 4：节点可见 ≠ 正文到场。等到长度达到权威体为止（30s 上限），超时取末次读数入 actual。
+    const finalLen = await pollUntil(async () => {
+      const len = await readBodyLen()
+      return len >= recordLen && recordLen > 0 ? len : null
+    }, { timeoutMs: 30_000, intervalMs: 200, label: '展开后正文长度达到 block_end 权威体' })
+      .then((len) => len)
+      .catch(() => readBodyLen())
     ev.assert('A: 折叠卡含全文（展开后正文 = block_end 权威体）', finalLen >= recordLen && recordLen > 0, {
       channel: 'A',
       expected: `>= ${recordLen}`,

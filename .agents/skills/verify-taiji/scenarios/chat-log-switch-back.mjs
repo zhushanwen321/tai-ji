@@ -30,6 +30,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { pollUntil, readRuntimeLog } from './lib-conn-datasync.mjs'
+import { activateSession, notePageInterruption, watchPageNavigations } from './lib-chat-log-ui.mjs'
 
 /** 脚本步数（faux responses 长度）= 过程卡（聚合段）计数的期望值。 */
 const STEP_COUNT = 5
@@ -54,6 +55,9 @@ export const meta = {
   covers: ['chat.send', 'chat.stream', 'session.switch', 'session.history', 'render.tool-call', 'evidence.logs'],
   requires: ['faux'],
   estimateSec: 360,
+  // 页面被整页重载 / 导航打断时由 runner 原样重跑一次（渲染进程崩溃不重试，见 lib-chat-log-ui
+  // notePageInterruption）：这类中断不是被测行为的断言结果。
+  retryOnPageInterruption: true,
   faux: {
     // 低速流式：把「长回合生成中」的窗口稳定拉开，切走/切回动作可可靠落在窗口内
     tps: 6,
@@ -209,11 +213,6 @@ async function pollBody(page, predicate, { timeoutMs = 90_000, intervalMs = 250,
   )
 }
 
-/** 在侧栏点击指定 label 的 session 行（真实用户路径）。 */
-async function clickSessionItem(ui, label) {
-  await ui.click(`css=.session-item:has-text("${label}")`, { timeoutMs: 20_000 })
-}
-
 export async function run(ctx) {
   const { protocol, ev, log, instance, dataDir } = ctx
   const gotchas = [
@@ -222,10 +221,16 @@ export async function run(ctx) {
     '哨兵收集根 = message-stream：TurnRail 的 agent 摘要（第一条非空 assistant 正文）是合法产品表面，按 body 收会把摘要算成消息重复',
     'bash 行按容器（turn-inline-bash）计：command 与 output 是同一行的两个元素，按含哨兵元素数计会翻倍',
     'skill 覆盖面用失效 skill（chat-log-probe-missing）：成功注入按 D8 静默不产提示；含 <taiji-skill/> 的文本不走投递标记 → 提示行只有 toast + notice 记录，没有内联行',
-    '切换走侧栏 .session-item 点击；分组可能折叠，未现时先点 default-project-head 展开',
+    '切换走侧栏会话行点击（按 session id 定位）；默认项目区默认收起，目标行不在场时先展开（lib-chat-log-ui activateSession）',
   ]
   const ui = ctx.ui
   const page = await instance.page()
+  // 主框架导航 / 渲染进程崩溃事件的时间线：剧本中途被整页重载打断时，它是归因的主证据。
+  const navigations = watchPageNavigations(page)
+  /** 当前段名（中断取证用：scenario.interruption 步骤记下被打断的是哪一段）。 */
+  let stage = 'session.create'
+  /** 切换到指定会话（真实用户路径；行被折叠时先展开所在区）。 */
+  const switchTo = async (sid) => activateSession(ui, page, { sid })
 
   // ── 段 0：临时 cwd（skill 覆盖面用失效 skill，不落项目级 skill 目录）────────
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-chatlog-swb-'))
@@ -242,15 +247,12 @@ export async function run(ctx) {
     await protocol.subscribe(sidB)
     ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sidA, sidB, cwd } })
 
-    // 侧栏可见 + 激活 A（组可能折叠）
-    try {
-      await ui.expectVisible('css=.session-item', { timeoutMs: 10_000 })
-    } catch {
-      await ui.click('css=[data-testid="default-project-head"]', { timeoutMs: 10_000 })
-      await ui.expectVisible('css=.session-item', { timeoutMs: 30_000 })
-    }
-    await clickSessionItem(ui, 'chatlog-A')
-    ev.step({ step: 'ui.activate.A', channel: 'A', exitCode: 0, stats: { sidA } })
+    // 激活 A。就绪事实 = 目标会话行可见（按 session id 定位），行不在场时先展开默认项目区：
+    // 「有任意 .session-item 可见」只在项目表加载在途的降级形态里成立，不能拿来判就绪
+    // （见 lib-chat-log-ui activateSession 注；历次通过轮都是首探超时 10s 后才走展开分支）。
+    stage = 'activate.A'
+    const activation = await switchTo(sidA)
+    ev.step({ step: 'ui.activate.A', channel: 'A', exitCode: 0, stats: { sidA, via: activation.via } })
 
     // ── 段 2：composer 发送（真实用户路径）→ 等流式启动 ──────────────────
     // 走 composer 而非协议直发：skill 注入提示行的内联锚点是 renderer 的乐观气泡 id
@@ -275,7 +277,8 @@ export async function run(ctx) {
     ev.step({ step: 'chat.stream.started', channel: 'A', exitCode: 0, stats: { sidA } })
 
     // ── 段 3：生成中切到 B（切走）──────────────────────────────────────
-    await clickSessionItem(ui, 'chatlog-B')
+    stage = 'switch-away:B'
+    await switchTo(sidB)
     await pollBody(page, (h) => !h.includes('SWB-TEXT-1'), { timeoutMs: 30_000, label: '面板切到 B（A 的正文不在场）' })
     // 确认 A 的回合仍在生成（协议侧无终态帧）
     const turnEnded = protocol.events.slice(since).some((e) => e.type === 'message.complete' || e.type === 'message.error')
@@ -295,7 +298,8 @@ export async function run(ctx) {
     }
     const fileLineCount = () => fs.readFileSync(sessionFile, 'utf8').split('\n').filter((line) => line.trim() !== '').length
     const beforeSwitchHistory = await protocol.call('session.history', { sessionId: sidA, reason: 'switch-back' }, { timeoutMs: 60_000 })
-    await clickSessionItem(ui, 'chatlog-A')
+    stage = 'switch-back:A'
+    await switchTo(sidA)
     await pollBody(page, (h) => h.includes('SWB-TEXT-1'), { timeoutMs: 60_000, label: '切回后 A 的正文回场' })
     const afterSwitchHistory = await protocol.call('session.history', { sessionId: sidA, reason: 'switch-back' }, { timeoutMs: 60_000 })
     const linesAtSnapshot = fileLineCount()
@@ -314,6 +318,7 @@ export async function run(ctx) {
       channel: 'C', expected: `${idsBefore.length} 个稳定 id`, actual: `${idsAfter.length} 个 id`,
     })
     ev.step({ step: 'ui.switch.back', channel: 'A', exitCode: 0, stats: { logLenBeforeSwitchBack } })
+    stage = 'switch-back-window-evidence'
 
     // 在飞消息仍在：切回瞬间应能看到流式中的正文（活动条 / 进行中标记）
     const liveAfterBack = await pollBody(
@@ -392,6 +397,7 @@ export async function run(ctx) {
     })
 
     // ── 段 6：等回合结束 ───────────────────────────────────────────────
+    stage = 'turn-end'
     const end = await protocol.waitTurnEnd(sidA, { since, timeoutMs: 240_000 })
     ev.assert('A: 回合正常落成（message.complete 非 error）', end.ok === true, {
       channel: 'A', expected: 'message.complete', actual: `${end.type} ${JSON.stringify(end.payload?.stopReason ?? '')}`,
@@ -429,6 +435,7 @@ export async function run(ctx) {
     })
 
     // ── 段 7：落成态断言（折叠态 = 现行产品形态）+ 轮头 tokens ─────────────
+    stage = 'settled-state'
     // F1 第一步：折叠态。chat-turn-fold-redesign（2026-11-08 裁决）后非工作回合的 trace 区
     // 只渲染末位正文块，中间正文与聚合段不产出渲染单元——折叠是现行形态，不得回退。
     const lastSentinel = TEXT_SENTINELS[TEXT_SENTINELS.length - 1]
@@ -478,10 +485,12 @@ export async function run(ctx) {
     })
 
     // ── 段 8：live ≡ reload（切走再切回 vs session.history 快照）────────
+    stage = 'live-reload-switch:B'
     const liveBefore = await orderedSentinels(page, TEXT_SENTINELS)
-    await clickSessionItem(ui, 'chatlog-B')
+    await switchTo(sidB)
     await pollBody(page, (h) => !h.includes('SWB-TEXT-1'), { timeoutMs: 30_000, label: '再次切到 B' })
-    await clickSessionItem(ui, 'chatlog-A')
+    stage = 'live-reload-switch:A'
+    await switchTo(sidA)
     await pollBody(page, (h) => h.includes('SWB-FINAL'), { timeoutMs: 60_000, label: '再次切回 A（末段正文在场）' })
     // 回合稳定键随首条消息身份重算（快照整体替换后 user 消息换文件侧身份）→ 展开态不跨快照
     // 保持，重新点开后再比序列（折叠态只有末位正文，无从比序）。
@@ -509,6 +518,7 @@ export async function run(ctx) {
     })
 
     // ── 段 9：bash 执行行 + 失效 skill 注入提示行（切回后仍在、不重复）────────
+    stage = 'bash-and-skill-coverage'
     const bashSince = protocol.events.length
     await protocol.call(
       'message.bash',
@@ -525,10 +535,12 @@ export async function run(ctx) {
 
     // 失效 skill 注入提示行（段 2.5 已立「在场」；此处对账切回后仍在且不重复）
     // 切走再切回：两个覆盖面的行都应在场且恰好一份
-    await clickSessionItem(ui, 'chatlog-B')
+    stage = 'coverage-switch:B'
+    await switchTo(sidB)
     await pollBody(page, (h) => !h.includes('SWB-FINAL'), { timeoutMs: 30_000, label: '覆盖面部切到 B' })
     const logLenBeforeFinalBack = readRuntimeLog(dataDir).length
-    await clickSessionItem(ui, 'chatlog-A')
+    stage = 'coverage-switch:A'
+    await switchTo(sidA)
     await pollBody(page, (h) => h.includes(BASH_SENTINEL), { timeoutMs: 60_000, label: '覆盖面切回 A' })
 
     const bashAfter = await countBashRows(page, BASH_SENTINEL)
@@ -560,6 +572,7 @@ export async function run(ctx) {
     })
     void bashSince
 
+    stage = 'final-evidence'
     await ui.screenshot('t1-final')
     const domShape = await page.evaluate(() => {
       const units = Array.from(document.querySelectorAll('.trace-blk')).map((n) => ({
@@ -600,6 +613,8 @@ export async function run(ctx) {
     log('ALIAS_STABLE')
     return { uncovered: [], gotchas }
   } catch (e) {
+    // 页面被整页重载 / 渲染进程崩溃打断：先归类落证（runner 据此决定是否重跑一次），再走原有诊断。
+    notePageInterruption({ ev, dataDir, error: e, navigations, stage })
     try {
       const diag = await page.evaluate(() => ({
         url: location.href,
