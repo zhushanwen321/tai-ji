@@ -186,24 +186,27 @@ export async function run(ctx) {
   /**
    * 预算裁决（带负载成立条件）。返回是否判定为达标。
    * - 达标：任何负载下都成立，直接判绿。
-   * - 越线且负载条件成立：判红，成立条件写进 expected。
+   * - 越线且负载条件成立（loadConditionMet）：判红，成立条件写进 expected。
    * - 越线但负载条件不成立：本次读数不构成判定——记 uncovered（runner 判 degraded），
    *   不写断言、不打 OK 标记。
    */
-  const judgeBudget = ({ name, met, load, expected, actual }) => {
+  const judgeBudget = ({ name, met, loadConditionMet, load, expected, actual }) => {
     if (met) {
       ev.assert(name, true, { channel: 'C', expected, actual: { ...actual, load } })
       return true
     }
-    if (withinLoadCondition(load, cpus)) {
+    if (loadConditionMet) {
       ev.assert(name, false, { channel: 'C', expected: `${expected}；成立条件：${LOAD_CONDITION}`, actual: { ...actual, load } })
       return false
     }
-    const reason = `${name}：读数越线（${expected}），但负载条件不成立（5 分钟负载 ${load.load5} / 1 分钟负载 ${load.load1} ≥ 逻辑核数 ${cpus}），本次不作判定；机器空载后重跑`
-    uncovered.push(reason)
+    const loadText = `5 分钟负载 ${load.load5} / 1 分钟负载 ${load.load1} ≥ 逻辑核数 ${cpus}`
+    uncovered.push(`${name}：读数越线（${expected}），但负载条件不成立（${loadText}），本次不作判定；机器空载后重跑`)
     ev.step({ step: 'budget.not-judged', channel: 'C', exitCode: 1, stats: { name, expected, loadCondition: LOAD_CONDITION, ...actual, load } })
     return false
   }
+
+  /** 窗口两端的负载快照都要满足成立条件才叫「采样窗口在声明的负载条件下」。 */
+  const windowLoadConditionMet = ({ before, after }) => withinLoadCondition(before, cpus) && withinLoadCondition(after, cpus)
 
   try {
     for (let index = 1; index <= IMAGE_TURN_COUNT; index += 1) {
@@ -438,11 +441,11 @@ export async function run(ctx) {
     // 预算①：常规拍按回合分轮，各轮 p99 取轮间中位数（3 轮 = 去首尾）。
     const regularRoundP99 = tickRounds.map((round) => summarizeSamples(round.regular.map((sample) => sample.ms)).p99Ms)
     const regularP99 = median(regularRoundP99)
-    const tailLoadMet = withinLoadCondition(tailLoadBefore, cpus) && withinLoadCondition(tailLoadAfter, cpus)
     const tailBudgetMet = judgeBudget({
       name: 'C: 常规拍尾读 p99 < 2ms（3 回合取轮间中位数）',
       met: tickRounds.every((round) => round.regular.length > 0) && regularP99 < TICK_BUDGET_MS,
-      load: tailLoadMet ? tailLoadAfter : tailLoadAfter,
+      loadConditionMet: windowLoadConditionMet({ before: tailLoadBefore, after: tailLoadAfter }),
+      load: { before: tailLoadBefore, after: tailLoadAfter },
       expected: `轮间中位数 < ${TICK_BUDGET_MS}ms`,
       actual: { regularRoundP99, medianMs: Number(regularP99.toFixed(3)), counts: tickRounds.map((round) => round.regular.length) },
     })
@@ -451,7 +454,8 @@ export async function run(ctx) {
     const oversizeBudgetMet = judgeBudget({
       name: 'C: 超阈值拍尾读中位数 < 2ms（≥3 拍）',
       met: oversizeSamples.length >= IMAGE_TURN_COUNT && oversizeMedianMs < TICK_BUDGET_MS,
-      load: tailLoadAfter,
+      loadConditionMet: windowLoadConditionMet({ before: tailLoadBefore, after: tailLoadAfter }),
+      load: { before: tailLoadBefore, after: tailLoadAfter },
       expected: `中位数 < ${TICK_BUDGET_MS}ms（样本 ≥${IMAGE_TURN_COUNT}）`,
       actual: {
         samples: oversizeSamples.map((sample) => ({ ms: sample.ms, readMs: sample.readMs, parseMs: sample.parseMs, bytes: sample.bytes, trigger: sample.trigger })),
@@ -481,11 +485,11 @@ export async function run(ctx) {
     // 预算③：history 往返 p95，各轮取轮间中位数，对基线 × 1.5。
     const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'))
     const historyBudgetMs = baseline.p95Ms * 1.5
-    const historyLoadMet = withinLoadCondition(historyLoadBefore, cpus) && withinLoadCondition(historyLoadAfter, cpus)
     const historyBudgetMet = judgeBudget({
       name: 'C: session.history p95 不超过基线 × 1.5（3 轮取轮间中位数）',
       met: latency.p95Ms <= historyBudgetMs,
-      load: historyLoadAfter,
+      loadConditionMet: windowLoadConditionMet({ before: historyLoadBefore, after: historyLoadAfter }),
+      load: { before: historyLoadBefore, after: historyLoadAfter },
       expected: `≤ ${historyBudgetMs.toFixed(3)}ms（baseline=${baseline.p95Ms.toFixed(3)}ms）`,
       actual: {
         roundP95: historyRounds.map((round) => Number(round.p95Ms.toFixed(3))),
@@ -493,7 +497,6 @@ export async function run(ctx) {
         p95Ms: Number(latency.p95Ms.toFixed(3)),
       },
     })
-    void historyLoadMet
 
     await ui.screenshot('f-n1-final')
     if (tailBudgetMet && oversizeBudgetMet) log('TAIL_READ_BUDGET_OK')
