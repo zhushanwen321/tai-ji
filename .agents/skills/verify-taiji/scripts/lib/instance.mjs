@@ -488,6 +488,13 @@ export function createInstance(options = {}) {
     Object.assign(env, extraEnv)
     if (background) env.TAIJI_DEV_BACKGROUND = '1'
     env.TAIJI_DEV_INSTANCE_NAME = name
+    // 钥匙串隔离（2026-12-03 真机事故）：CLI 会话后台拉起的 dev 实例首触 safeStorage 时
+    // SecurityAgent 弹系统框（「@taiji/electron Key 找不到钥匙串」），case 卡死到超时。
+    // --use-mock-keychain = Chromium 内存 mock 钥匙串：safeStorage 语义保持
+    //（isEncryptStringAvailable=true，加解密可用，仅不持久），被测实例与系统钥匙串零接触。
+    // 经 dev-electron.mjs 既有逃生舱注入并幂等去重（extraEnv 显式传值不会被覆盖）。
+    const extraFlags = (process.env.TAIJI_DEV_EXTRA_CHROMIUM_FLAGS ?? '').split(/\s+/).filter(Boolean)
+    env.TAIJI_DEV_EXTRA_CHROMIUM_FLAGS = [...new Set(['--use-mock-keychain', ...extraFlags])].join(' ')
     if (faux) {
       env.TAIJI_FAUX_SCRIPT = path.join(dir, 'agent', 'faux-responses.json')
       env.TAIJI_EXTENSION_PATHS = path.join(repo, 'e2e', 'fixtures', 'faux-provider-ext')
