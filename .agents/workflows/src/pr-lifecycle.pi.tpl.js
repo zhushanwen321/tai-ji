@@ -6,7 +6,7 @@ description: >-
   重建入口 node .agents/workflows/scripts/build-workflows.mjs）
 when: zcode 之外的 pi 主 agent 执行 pr-cr-fix skill 的完整 PR 生命周期
 notFor: 只跑 review+fix 循环不进门禁不开 PR 的场景（用内置 review-fix-loop）与非 taiji 仓库
-phases: ['发起前检查', '静态门禁', 'PR 元数据起草与 changeset 复核', '约束加载与覆盖率/度量门禁', '条件评审修复循环', '并行多维审查（4 个一批）', '聚合去重与修复分组', '分组并行修复（3 个一批）', '代码简化', '终局三道门禁']
+phases: ['发起前检查', '静态门禁', 'PR 元数据起草与 changeset 复核', '约束加载与覆盖率/度量门禁', '条件评审修复循环', '并行多维审查（4 个一批）', '聚合去重与修复分组', '分组并行修复（3 个一批）', '代码简化', '终局门禁']
 parameters:
   type: object
   properties:
