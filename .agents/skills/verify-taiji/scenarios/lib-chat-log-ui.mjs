@@ -36,15 +36,19 @@ export function onPollTimeout(fallback) {
   }
 }
 
+// 选择器一律写裸 CSS：page.locator 只认裸选择器；ui.click / ui.expectVisible 两种形态都收（lib/ui.mjs resolveSelector）。
+
 /** 默认项目区头行：data-expanded 是开合态的事实源（DefaultProjectHead.vue）。 */
-const DEFAULT_ZONE_HEAD_COLLAPSED = 'css=[data-testid="default-project-head"][data-expanded="false"]'
+const DEFAULT_ZONE_HEAD_COLLAPSED = '[data-testid="default-project-head"][data-expanded="false"]'
 
 /** 收起态的命名项目组头（ProjectGroup.vue 的 aria-expanded）。 */
-const COLLAPSED_PROJECT_GROUP_TOGGLE = 'css=[data-testid="project-group-toggle"][aria-expanded="false"]'
+const COLLAPSED_PROJECT_GROUP_TOGGLE = '[data-testid="project-group-toggle"][aria-expanded="false"]'
 
 /** 探目标行 / 展开后的等待窗：侧栏收到 config.sessions 广播后渲染，正常在 1s 内；过载下放宽到这个上限。 */
 const SESSION_ITEM_WAIT_MS = 10_000
 const POLL_INTERVAL_MS = 250
+/** 「探行 → 不在则展开 → 等行」的轮数上限；行确实不在侧栏时按 UIError 失败。 */
+const ACTIVATION_ATTEMPTS = 3
 
 /** Playwright 在主文档被替换 / 渲染进程崩溃时抛出的错误形态。 */
 const PAGE_INTERRUPTION_ERROR_RE = /Execution context was destroyed|most likely because of a navigation|Target page, context or browser has been closed|Target crashed|frame was detached/i
@@ -61,11 +65,11 @@ export function isPageInterruptionError(error) {
 
 /** 目标会话行的选择器：优先 session id（SessionItem.vue 的 data-session-id），退回 label 子串匹配。 */
 function sessionItemSelector({ sid, label }) {
-  if (typeof sid === 'string' && sid !== '') return `css=.session-item[data-session-id="${sid}"]`
+  if (typeof sid === 'string' && sid !== '') return `.session-item[data-session-id="${sid}"]`
   if (typeof label !== 'string' || label === '') {
     throw new Error('activateSession 需要 sid 或 label 之一')
   }
-  return `css=.session-item:has-text("${label}")`
+  return `.session-item:has-text("${label}")`
 }
 
 async function sessionItemVisible(page, selector) {
@@ -82,27 +86,43 @@ async function waitForSessionItem(page, selector, timeoutMs) {
 }
 
 /**
- * 在侧栏点击指定会话行（真实用户路径）；行不在场时先把它所在的折叠区展开。
- * @returns {Promise<{ via: 'direct' | 'default-zone-expanded' | 'project-groups-expanded' }>}
+ * 在侧栏点击指定会话行（真实用户路径）；行不在场时先把它所在的折叠区展开再点。
+ *
+ * 探到行可见与点到它之间，列表可能正好从降级形态切到分组形态（默认区随之收起），点击会等满一个
+ * 等待窗后超时——所以点击失败按「行不在场」处理：展开所在区、等行回来、再点，至多
+ * ACTIVATION_ATTEMPTS 轮。点击失败不吞页面中断：下一轮探测会把它原样抛出。
+ *
+ * @returns {Promise<{ via: 'direct' | 'default-zone-expanded' | 'project-groups-expanded', attempts: number }>}
+ *   via = 目标行靠哪种方式才可见。
  */
 export async function activateSession(ui, page, { sid, label } = {}) {
   const item = sessionItemSelector({ sid, label })
-  if (await sessionItemVisible(page, item)) {
-    await ui.click(item, { timeoutMs: SESSION_ITEM_WAIT_MS })
-    return { via: 'direct' }
-  }
-  await ui.click(DEFAULT_ZONE_HEAD_COLLAPSED, { timeoutMs: SESSION_ITEM_WAIT_MS }).catch(() => {})
-  if (await waitForSessionItem(page, item, SESSION_ITEM_WAIT_MS)) {
-    await ui.click(item, { timeoutMs: SESSION_ITEM_WAIT_MS })
-    return { via: 'default-zone-expanded' }
-  }
-  const collapsedGroups = page.locator(COLLAPSED_PROJECT_GROUP_TOGGLE)
-  for (let index = 0; index < await collapsedGroups.count(); index += 1) {
-    await collapsedGroups.nth(index).click({ timeoutMs: SESSION_ITEM_WAIT_MS, force: true }).catch(() => {})
+  let via = 'direct'
+  for (let attempt = 1; attempt <= ACTIVATION_ATTEMPTS; attempt += 1) {
+    if (await sessionItemVisible(page, item)) {
+      const clicked = await ui.click(item, { timeoutMs: SESSION_ITEM_WAIT_MS }).then(() => true).catch(() => false)
+      if (clicked) return { via, attempts: attempt }
+    }
+    // 先探「收起态的区头」是否在场再点：不在场（项目表仍在加载的降级形态）时不为一次注定超时的
+    // 点击白等一个等待窗，直接等行渲染。
+    if ((await page.locator(DEFAULT_ZONE_HEAD_COLLAPSED).count()) > 0) {
+      via = 'default-zone-expanded'
+      await ui.click(DEFAULT_ZONE_HEAD_COLLAPSED, { timeoutMs: SESSION_ITEM_WAIT_MS }).catch(() => {})
+    } else {
+      const collapsedGroups = page.locator(COLLAPSED_PROJECT_GROUP_TOGGLE)
+      const count = await collapsedGroups.count()
+      if (count > 0) {
+        via = 'project-groups-expanded'
+        for (let index = 0; index < count; index += 1) {
+          await collapsedGroups.nth(index).click({ timeoutMs: SESSION_ITEM_WAIT_MS, force: true }).catch(() => {})
+        }
+      }
+    }
+    if (await waitForSessionItem(page, item, SESSION_ITEM_WAIT_MS)) continue
   }
   await ui.expectVisible(item, { timeoutMs: SESSION_ITEM_WAIT_MS })
   await ui.click(item, { timeoutMs: SESSION_ITEM_WAIT_MS })
-  return { via: 'project-groups-expanded' }
+  return { via, attempts: ACTIVATION_ATTEMPTS }
 }
 
 /** 负载事实（计时类断言的成立条件与失败归因都要带上它）：1 / 5 / 15 分钟负载 + 逻辑核数。 */
