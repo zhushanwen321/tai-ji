@@ -113,6 +113,14 @@ const WRITE_RUN_JSON =
   "fs.writeFileSync(process.argv[1],JSON.stringify(incoming,null,2))";
 const GATES_SCRIPT = "scripts/quality-gates.mjs";
 const CHANGESET_SCRIPT = "scripts/changeset-check.mjs";
+// 增长快照门（test-growth，L4'）修补常量（P1-7 / P1-8 / F5'.1）：SKIP 是「门未执行」不是
+// PASS，须独立披露；快照基线只许校准轮经用户裁决更新，修复 agent 无权放宽——提示词禁令 +
+// 提交机械检查双防线，校准例外 = subject 以 GROWTH_CALIBRATE_PREFIX 开头的用户校准提交
+const GROWTH_SNAPSHOT_REL = "scripts/test-growth-snapshot.json";
+const GROWTH_CALIBRATE_PREFIX = "chore(test): calibrate growth snapshot";
+// test-growth-gate.mjs 输出协议（单源 = 门脚本，经 quality-gates 门记录 detail 字段透传）：
+// FAIL 且 detail 含此前缀行 = 需人工裁决类（首见包/零转非零），短路不进 fixer
+const NEEDS_HUMAN_RE = /^needs-human: /;
 // skill 实体脚本（workspace 根共享 + worktree 内 symlink 即时生效，不入 git、无介质错速窗口）；
 // 缺失 = skill 实体损坏，fail-fast 不静默跳过
 const SMOKE_SCRIPT = ".agents/skills/dev-merge/scripts/pi-extension-smoke.mjs";
@@ -418,6 +426,65 @@ function gatesFailSummary(json: GatesJsonResult | null, raw: string): string {
       return `- ${String(g.name ?? "?")}: FAIL\n${body}`;
     })
     .join("\n");
+}
+
+// ── test-growth 门记录消费（P1-7/P1-8 修补：SKIP 独立披露、needs-human 短路）──
+// quality-gates --json 的 gates[] 内 name="test-growth" 记录（status 映射单源在
+// quality-gates.mjs runTestGrowthGate）；无记录 = 旧版脚本（该分支未含门接线 commit）
+function growthGateRecord(json: GatesJsonResult | null): { status: string; detail: string } | null {
+  if (!Array.isArray(json?.gates)) return null;
+  for (const g of json.gates as unknown[]) {
+    if (isRecord(g) && g.name === "test-growth") {
+      return {
+        status: typeof g.status === "string" ? g.status : "",
+        detail: typeof g.detail === "string" ? g.detail : "",
+      };
+    }
+  }
+  return null;
+}
+/** detail 是否含 needs-human 协议行（逐行前缀匹配——detail 是门输出尾部透传）。 */
+function growthDetailNeedsHuman(detail: string): boolean {
+  return detail.split("\n").some((l) => NEEDS_HUMAN_RE.test(l));
+}
+/** needs-human 短路文案：标记需人工裁决、不进修复子循环（首见包/零转非零类无基线可比，
+ *  自动修复唯一出路是放宽基线 = 防劣化门失效）。 */
+function growthNeedsHumanError(detail: string): Error {
+  return new Error(
+    [
+      "test-growth 门 FAIL 且需人工裁决（needs-human）：",
+      tailLines(detail, 20),
+      `首见包/零转非零类超限不由 gate fixer 自动处置（自动放宽基线 = 防劣化门失效）。人工裁决后重新发起本 workflow；确需上调基线走校准轮（用户裁决，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头）。`,
+    ].join("\n"),
+  );
+}
+/** HEAD sha（机械防放宽的区间基线；空输出/失败 = 工具错误抛出，不静默降级）。 */
+async function headShaNow(): Promise<string> {
+  const r = await runSh("git", ["rev-parse", "HEAD"]);
+  if (r.exitCode !== 0 || r.stdout.trim() === "") {
+    throw new Error(`git rev-parse HEAD 失败（exit ${r.exitCode}）：${tailLines(r.stderr, 3)}`);
+  }
+  return r.stdout.trim();
+}
+// 机械防放宽（F5'.1）：gate fixer 的提交触及快照文件 = 放宽基线 → 本 workflow 失败。
+// 只查提交通道：发起前预检已保证干净区（脏区 fail-fast），fixer 残留必经统一提交落为
+// commit（runUnifiedCommit 三分类失败即 workflow 终止）——本 workflow 无「残留不提交」通道，
+// 提交区间核查全覆盖。校准例外 = 用户手动跑 --calibrate 的提交（subject 前缀放行）。
+async function guardGrowthSnapshotCommits(beforeSha: string): Promise<void> {
+  const gl = await runSh("git", ["log", "--format=%s", `${beforeSha}..HEAD`, "--", GROWTH_SNAPSHOT_REL]);
+  if (gl.exitCode !== 0) {
+    throw new Error(`增长快照防放宽检查工具错误（git log exit ${gl.exitCode}）：${tailLines(gl.stderr, 3)}；人工核对 ${beforeSha}..HEAD 区间是否触及 ${GROWTH_SNAPSHOT_REL} 后重新发起本 workflow`);
+  }
+  const offenders = gl.stdout.split("\n").map((s) => s.trim()).filter((s) => s !== "" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));
+  if (offenders.length > 0) {
+    throw new Error(
+      [
+        `增长快照防放宽触发：gate fixer 的提交修改了 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新，修复 agent 无权放宽；提示词禁令 + 机械检查双防线）。`,
+        `违规提交 subject：${offenders.join("；")}`,
+        `处置：人工还原快照改动并 commit 后重新发起本 workflow；确需上调基线走校准轮（用户裁决，subject 以「${GROWTH_CALIBRATE_PREFIX}」开头放行）。`,
+      ].join("\n"),
+    );
+  }
 }
 
 /** 修复分组确定性校验（不信任 LLM 分组自觉；语义照抄 review-fix-loop reconcileGroups）：
@@ -927,11 +994,63 @@ async function main(): Promise<Record<string, unknown>> {
       // 真机耗时在分钟级，300s 默认上限会把正常执行误判为超时拒绝（连续两跑实证）
       const last = await runSh("node", [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"], { timeoutMs: 1_800_000 });
       const lastJson = parseGatesJson(last.stdout);
-      if (last.exitCode === 0) {
-        gatesStatus = "pass";
-        break;
+      // test-growth 独立消费（P1-7/P1-8 修补）：needs-human 短路先于一切 exit 码分支——
+      // 混合失败轮里只要 test-growth 标需人工裁决，整轮即短路交人工（不烧 fixer 轮）
+      const growth0 = growthGateRecord(lastJson);
+      if (growth0 !== null && growth0.status === "FAIL" && growthDetailNeedsHuman(growth0.detail)) {
+        throw growthNeedsHumanError(growth0.detail);
       }
-      if (last.exitCode === 2) {
+      if (last.exitCode === 0) {
+        // exit 0 = 无 FAIL 门；test-growth 的 SKIP 计在其中（SKIP 不计 FAIL 但也不是 PASS）——
+        // PASS / 无记录（旧版脚本）直接收；SKIP 定向复跑一次（--only test-growth），仍 SKIP =
+        // 门未执行独立披露，复跑转 FAIL 转下方修复分支
+        const rec = growthGateRecord(lastJson);
+        if (rec === null) {
+          disclosures.push({ item: "test-growth", reason: "quality-gates 输出无 test-growth 门记录（旧版脚本未含门接线），增长快照门未执行——不当 PASS 处理并披露" });
+          log("[gates] test-growth 门记录缺失（旧版脚本），门未执行——独立披露");
+          gatesStatus = "pass";
+          break;
+        }
+        if (rec.status === "PASS") {
+          gatesStatus = "pass";
+          break;
+        }
+        if (rec.status === "SKIP") {
+          const rerun = await runSh("node", [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--only", "test-growth", "--json"], { timeoutMs: 1_800_000 });
+          if (rerun.exitCode === 2) {
+            throw new Error(`test-growth 定向复跑 exit 2（用法/环境错误，不自动重试）：\n${tailLines(`${rerun.stderr}\n${rerun.stdout}`, 15)}\n按输出指引处置后重新发起本 workflow`);
+          }
+          const rerunJson = parseGatesJson(rerun.stdout);
+          const rerunRec = growthGateRecord(rerunJson);
+          const rerunStatus = rerunRec?.status ?? "";
+          const rerunDetail = rerunRec?.detail ?? "";
+          if (rerunStatus === "FAIL" && growthDetailNeedsHuman(rerunDetail)) {
+            throw growthNeedsHumanError(rerunDetail);
+          }
+          if (rerunStatus === "FAIL") {
+            // 复跑转 FAIL：按门失败处置（进入修复分支，摘要用复跑输出组装——首跑 SKIP 无失败明细）
+            lastSummary = gatesFailSummary(rerunJson, `${rerun.stderr}\n${rerun.stdout}`);
+            roundFailGateNames.push(`第 ${round} 轮 FAIL 门：test-growth（SKIP 定向复跑转 FAIL）`);
+          } else if (rerunStatus === "PASS") {
+            log("[gates] test-growth 首轮 SKIP、定向复跑 PASS（瞬时运行条件恢复）——照常收");
+            gatesStatus = "pass";
+            break;
+          } else {
+            const stillNote = rerunStatus === "SKIP" ? "复跑一次仍 SKIP" : "复跑输出无 test-growth 门记录";
+            disclosures.push({
+              item: "test-growth",
+              reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）；${stillNote}——不当 PASS 处理，等安静窗（负载回落，实测 40-55s）后重跑或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
+            });
+            log("[gates] test-growth SKIP ×2 → 门未执行，独立披露（其余门全绿照常放行）");
+            gatesStatus = "pass";
+            break;
+          }
+        } else {
+          // 契约外形态（exit 0 与 FAIL 记录并存——脚本语义违约）：fail-safe 按失败处置
+          lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
+          roundFailGateNames.push(`第 ${round} 轮 FAIL 门：test-growth（exit 0 与 FAIL 记录并存，脚本语义违约）`);
+        }
+      } else if (last.exitCode === 2) {
         const err = lastJson?.error ?? null;
         throw new Error(
           [
@@ -945,10 +1064,13 @@ async function main(): Promise<Record<string, unknown>> {
             .filter((l) => l !== "")
             .join("\n"),
         );
+      } else {
+        lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
+        roundFailGateNames.push(`第 ${round} 轮 FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
       }
-      lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
-      roundFailGateNames.push(`第 ${round} 轮 FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
       if (round === MAX_GATE_ROUNDS) break;
+      // 机械防放宽基线：fixer 发起前锁 HEAD（残留统一提交入库后核查区间内快照提交）
+      const beforeSha = await headShaNow();
       const fixer = agent(
         `dmg-gate-fix-r${round}`,
         "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。",
@@ -965,6 +1087,7 @@ async function main(): Promise<Record<string, unknown>> {
           `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge gates round ${round}"。`,
           "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
           "4. 修不完的部分在回复中明确说明，不要静默跳过。",
+          `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
         ].join("\n"),
       );
       log(`[gates] 第 ${round} 轮 gate fixer 回复（末 20 行）：\n${tailLines(typeof reply === "string" ? reply : "", 20)}`);
@@ -980,6 +1103,10 @@ async function main(): Promise<Record<string, unknown>> {
         }
         log(`[gates] 第 ${round} 轮 gate fixer 残留 ${dirt.length} 文件经统一提交 agent 三分类处置入库`);
       }
+      // 机械防放宽（F5'.1）：fixer 残留已统一提交入库，核查本区间提交是否触及快照
+      //（触及即本 workflow 失败；本 workflow 发起前预检保证干净区，无「残留不提交」通道，
+      // 提交区间核查全覆盖；工作区通道由发起前预检承担）
+      await guardGrowthSnapshotCommits(beforeSha);
     }
     if (gatesStatus === null) {
       throw new Error(
