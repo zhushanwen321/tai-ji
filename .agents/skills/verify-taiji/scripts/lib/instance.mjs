@@ -460,7 +460,13 @@ export function createInstance(options = {}) {
     fs.writeFileSync(tmpResponses, JSON.stringify(faux.responses ?? []))
     const args = [seedScript, repo, dir, tmpResponses]
     if (faux.force) args.push('--force')
-    const r = spawnSync(process.execPath, args, { cwd: repo, encoding: 'utf8', timeout: 120_000 })
+    const r = spawnSync(process.execPath, args, {
+      cwd: repo,
+      encoding: 'utf8',
+      timeout: 120_000,
+      // 同 R-7：seed-faux 只读写产物目录，不需要执行者身份。
+      env: withoutExecutorIdentity(process.env),
+    })
     try {
       fs.rmSync(tmpResponses, { force: true })
     } catch {
@@ -801,7 +807,13 @@ export function createInstance(options = {}) {
       ensureParams()
       const dir = dataDir()
       const args = [script, repo, '--data-dir', dir, '--name', instanceName, '--json']
-      const r = spawnSync(process.execPath, args, { cwd: repo, encoding: 'utf8', timeout: 120_000 })
+      const r = spawnSync(process.execPath, args, {
+        cwd: repo,
+        encoding: 'utf8',
+        timeout: 120_000,
+        // 同 R-7：doctor 看的是被测实例，不带执行者身份。
+        env: withoutExecutorIdentity(process.env),
+      })
       let payload = null
       try {
         payload = JSON.parse(r.stdout)
