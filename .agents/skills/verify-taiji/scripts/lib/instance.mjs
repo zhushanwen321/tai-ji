@@ -48,6 +48,96 @@ const DEFAULT_READY_TIMEOUT_MS = 180_000
  */
 const ESCALATION_GRACE_MS = 10_000
 
+/**
+ * 端口释放的观察窗（验证基建的收尾观察，不是产品运行时的判死）。
+ *
+ * 判据 = 事实查询（lsof 端口占用者为空 + 本实例孤儿 Electron 已退出），条件轮询判定；
+ * 超时只「报错并附残留 PID 清单」，不杀任何进程、不做任何自动处置——收终归人（按 PID 核对）。
+ * 因此不落入 ADR-0190「时间阈值判死」禁令：那条禁的是「等 N 秒就杀进程 / 判任务失败」的
+ * 产品语义，这里等的是 OS 收尾事实，且不存在任何被时间催动的终止动作。
+ *
+ * 为什么与进程退出窗分开：进程退出是即时事实（exitInfo / kill -0），端口释放滞后于进程
+ * 退出——Electron 子进程树、runtime、pi 各层要依次走优雅链。宿主高负载下尾延迟可达数十秒
+ * （2026-12-03 实测：35~51 个并行实例、load 44~62，实例 dispose 实测 46.3s，其中 launcher
+ * 1.3s 内已退、47s 全花在端口释放上，击穿 45s 预算判假红，而核心断言全过）。
+ * 本窗只定义「最多观察多久」，不放宽任何断言、不改判定条件。
+ *
+ * 量级取 120s = 实测最坏 47s 的 2.5 倍：容错方向刻意偏大——偏小会重新引入假红（浪费整轮
+ * 复跑并把归因引向错误方向），偏大只让真挂死的报告晚到；真挂死无论如何都要人工按 PID 收尾。
+ *
+ * 为什么最终仍是「轮询 + 上限」而不是纯事件驱动：容器进程（launcher）退出有 exit 事件，
+ * 但端口释放没有——占用者是子进程树里的 Electron / runtime / pi，它们的退出没有任何通向
+ * 本进程的可观测事件，OS 也不广播「端口已释放」。可行的事实查询只有 lsof 快照，所以形态
+ * 必须是轮询；能改的只有上限。
+ */
+const PORT_RELEASE_TIMEOUT_MS = 120_000
+
+/**
+ * 不得由被测实例继承的执行者身份 env（R-7）。
+ *
+ * 原则：被测实例是「验收对象」，不是「验证执行者」——执行者的进程身份、会话身份、
+ * 派发标记都属于执行者，一旦随 spawn 链继承进实例，会让实例里的扩展按「我是被派发的
+ * 子代理」错误降级，且静默无报错：
+ * - `PI_SUBAGENT_*`：pi 引擎派发子进程的身份族。其中 `PI_SUBAGENT_SELF_RECORD_ID` 是
+ *   subagent-workflow 的 `isDispatchedChildProcess()` 唯一判据——命中即只装 identity、
+ *   不装 7 个工具与注入器（trunk 执行者经 bash → runner → dev → runtime → pi 全链继承时
+ *   实测发生，subagent 工具整族缺席）。
+ * - `TAIJI_AGENT_SUBAGENT`：引擎族 subagent 标记，ext-guards `isSubagentProcess()` 的唯一
+ *   判据（base-tool-enhance 后台降级 / smart-context 不注册工具）——同一类误判。
+ * - `TAIJI_SUBAGENT_CONTROL_*`：指向执行者 runtime 的 subagent 控制通道。实例继承会把
+ *   自己的引擎 transport 接到别人的 socket 上。
+ * - `PI_SESSION_ID` / `PI_SESSION_FILE` / `PI_MODEL` / `PI_PROVIDER` /
+ *   `PI_REASONING_LEVEL`：执行者自己的会话身份与模型选择（pi 给内置 bash 前会删这几键，
+ *   说明它们只描述「发起方」；这里对整条 launch 链做同样的隔离）。
+ * - `PI_CODING_AGENT_DIR`：执行者的 agent 目录（典型值 = prod 的 `~/.taiji/agent`）。实例的
+ *   agent 目录必须由自己的数据目录推导，继承会读到执行者的真实配置/凭据。
+ * - `PI_WORKFLOW_SCHEMA`：执行者所在 workflow 的单次运行 schema。继承会让实例里的
+ *   structured-output 误入 workflow 模式（工具面被替换）。
+ * - `TAIJI_AGENT_PACKAGED` / `TAIJI_RUNTIME_ID` / `TAIJI_RUNTIME_TOKEN`：进程生命周期标志
+ *   （spawn-env-contract 的「不出站」族）。陈旧的 PACKAGED=1 会让 dev 实例的 isPackaged()
+ *   误判为打包态；runtime 标识/令牌则是已死实例的凭证。
+ * - `TAIJI_AGENT_ENGINE_NODE` / `TAIJI_AGENT_ENGINE_ROOTS`：打包宿主注入的引擎执行器与
+ *   staged 引擎根。dev 实例应走自己的 `<repo>/resources/engines`（runtime 只在未设时补齐），
+ *   继承会让引擎发现指向被验证 worktree 之外的 packaged 引擎。
+ * - `TAIJI_AGENT_DATA_DIR`：执行者的数据根（典型值 = prod 的 `~/.taiji`）。装配器
+ *   buildDevEnv 会用 `--data-dir` 权威覆盖，但中间若干进程在覆盖前即已继承——非 PACKAGED
+ *   进程持有 prod 值会触发 C-proc-26 的 fail-fast；这里从源头剥掉，避免依赖覆盖时序。
+ */
+const EXECUTOR_IDENTITY_ENV_PREFIXES = ['PI_SUBAGENT_']
+const EXECUTOR_IDENTITY_ENV_KEYS = [
+  'PI_SESSION_ID',
+  'PI_SESSION_FILE',
+  'PI_MODEL',
+  'PI_PROVIDER',
+  'PI_REASONING_LEVEL',
+  'PI_CODING_AGENT_DIR',
+  'PI_WORKFLOW_SCHEMA',
+  'TAIJI_AGENT_SUBAGENT',
+  'TAIJI_SUBAGENT_CONTROL_SOCKET',
+  'TAIJI_SUBAGENT_CONTROL_ROOT_SESSION_ID',
+  'TAIJI_AGENT_PACKAGED',
+  'TAIJI_RUNTIME_ID',
+  'TAIJI_RUNTIME_TOKEN',
+  'TAIJI_AGENT_ENGINE_NODE',
+  'TAIJI_AGENT_ENGINE_ROOTS',
+  'TAIJI_AGENT_DATA_DIR',
+]
+
+/**
+ * 复制一份剥掉执行者身份 env 的 env（不 mutate 入参）。
+ *
+ * 唯一使用点 = 本文件内一切「为被测实例起进程」的 spawn（launch 的装配器、--print 的探测）。
+ * 名单与理由见上方 EXECUTOR_IDENTITY_ENV_* 常量。
+ */
+function withoutExecutorIdentity(source) {
+  const env = { ...source }
+  for (const key of Object.keys(env)) {
+    if (EXECUTOR_IDENTITY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) delete env[key]
+  }
+  for (const key of EXECUTOR_IDENTITY_ENV_KEYS) delete env[key]
+  return env
+}
+
 export class InstanceError extends Error {
   constructor(message, { hint, evidence } = {}) {
     super(message)
@@ -145,7 +235,13 @@ export function printInstance({ repo, name, dataDir }) {
   const args = ['apps/electron/scripts/dev-instance.mjs', '--print']
   if (dataDir) args.push('--data-dir', dataDir)
   if (name) args.push('--name', name)
-  const printed = spawnSync('node', args, { cwd: repo, encoding: 'utf8', timeout: 60_000 })
+  const printed = spawnSync('node', args, {
+    cwd: repo,
+    encoding: 'utf8',
+    timeout: 60_000,
+    // 同 R-7：探测子进程也不得携带执行者身份（它跑在 worktree 内、会读 agent 目录配置）。
+    env: withoutExecutorIdentity(process.env),
+  })
   if (printed.status !== 0) {
     throw new InstanceError(`dev-instance.mjs --print 退出码 ${printed.status}`, {
       hint: '先在 worktree 根跑 `node apps/electron/scripts/dev-instance.mjs --print` 看完整输出',
@@ -379,7 +475,10 @@ export function createInstance(options = {}) {
   }
 
   function buildLaunchEnv(dir, name) {
-    const env = { ...process.env, ...extraEnv }
+    // R-7：先剥执行者身份（名单与理由见 EXECUTOR_IDENTITY_ENV_* 常量），再叠 scenario 显式
+    // env——显式 env 是「验收剧本要注入给实例」的意图，允许覆盖（如实测需要某个标记）。
+    const env = withoutExecutorIdentity(process.env)
+    Object.assign(env, extraEnv)
     if (background) env.TAIJI_DEV_BACKGROUND = '1'
     env.TAIJI_DEV_INSTANCE_NAME = name
     if (faux) {
@@ -796,6 +895,9 @@ export function createInstance(options = {}) {
      */
     async stop(opts = {}) {
       if (state === 'stopped' || state === 'disposed') return
+      // 该预算约束「优雅链观察到多久后才本级升级」——升级对象只有本实例自己创建的 PID
+      // （signalOwn / ownedElectronPids 双重筛选），属于验证基建对自己资源的收尾动作，
+      // 不是对产品任务的判死（ADR-0190 禁的是后者）。端口释放另有独立观察窗，见常量注释。
       const timeoutMs = opts.timeoutMs ?? 45_000
       const dir = parsed?.dataDir ?? ''
       const runtimePort = readRuntimePort(dir)
@@ -871,13 +973,14 @@ export function createInstance(options = {}) {
         const orphansExited = orphanPids.every((owner) => !isAlive(Number(owner)))
         return portsFree && orphansExited
       }
-      let freed = await pollUntil(portsFreeState, { timeoutMs, intervalMs: 400 })
+      let freed = await pollUntil(portsFreeState, { timeoutMs: PORT_RELEASE_TIMEOUT_MS, intervalMs: 400 })
       if (!freed) {
         // 孤儿 Electron 吞掉 SIGTERM 时只认强杀；强杀对象仍限 ownedElectronPids 的筛选结果。
         const stubborn = orphanPids.filter((owner) => isAlive(Number(owner)))
         if (stubborn.length > 0) {
           escalation.push(`孤儿 Electron ${stubborn.join(',')} SIGTERM 未生效 → SIGKILL`)
           for (const owner of stubborn) signalOwn(Number(owner), 'SIGKILL', `kill orphan Electron ${owner}`)
+          // 强杀之后端口释放只取决于进程消亡（不再等优雅链），沿用短宽限即可。
           freed = await pollUntil(portsFreeState, { timeoutMs: ESCALATION_GRACE_MS, intervalMs: 400 })
         }
       }
@@ -887,7 +990,7 @@ export function createInstance(options = {}) {
           .filter((x) => x.pids.length > 0)
           .map((x) => `:${x.port} → PID ${x.pids.join(',')}`)
         residual.push(...orphanPids.filter((owner) => isAlive(Number(owner))).map((owner) => `PID ${owner} 仍存活（SIGTERM 未生效）`))
-        throw new InstanceError(`端口未在 ${timeoutMs}ms 内释放`, {
+        throw new InstanceError(`端口未在 ${PORT_RELEASE_TIMEOUT_MS}ms 内释放`, {
           hint: '按残留 PID 逐个核对命令行（只杀自己实例的 PID；禁 pkill）',
           evidence: { residual, pid, orphanPids, escalation, logTail: api.logTail(60) },
         })
