@@ -798,6 +798,28 @@ export function createInstance(options = {}) {
       }
       readyReport = report
       if (!ok) {
+        // 装配期 lsof 预检与 vite bind 之间有竞态窗口：另一 worktree 的 vite 抢注派生端口后
+        // strictPort 静默退出，Electron 连到外占页面，三条件永不满足、超时不可归因。
+        // 超时归因把撞车变成 fail-visible，上层按「派生端口被占用」标记重试。
+        const foreignOwners = portOwners(parsed.vitePort)
+          .map((ownerPid) => ({ pid: ownerPid, cmd: cmdOf(ownerPid) }))
+          .filter(({ cmd }) => {
+            // 边界判定同 ownedElectronPids：命令行含 repo 根路径视为己方，否则外占
+            const i = cmd.indexOf(repo)
+            const after = i < 0 ? undefined : cmd[i + repo.length]
+            const mine = i >= 0 && (after === undefined || after === path.sep || /\s/.test(after))
+            return !mine
+          })
+        if (foreignOwners.length > 0) {
+          const ownerSummary = foreignOwners.map((o) => `pid=${o.pid} cmd=…${o.cmd.slice(-200)}`).join('；')
+          throw new InstanceError(
+            `派生端口被占用（就绪超时归因）：vitePort=${parsed.vitePort}，外占 ${ownerSummary}`,
+            {
+              hint: '另一 worktree 的 vite 在装配预检后抢注派生端口（竞态窗口）；等其释放后重试，或换 --name 避开',
+              evidence: { conditions, foreignOwners, logTail: api.logTail(80), dataDir: dir },
+            },
+          )
+        }
         throw new InstanceError(
           `实例未在 ${timeoutMs}ms 内就绪（第 ${conditions.findIndex((c) => !c.ok) + 1} 项未过）`,
           {
