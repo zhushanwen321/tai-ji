@@ -38,6 +38,11 @@
 口径说明：
 - 分母 = 新增行中出现在 lcov DA 记录里的行（可执行行；注释/空行/类型声明不计）
 - 分子 = 其中被至少一个测试命中（DA hits > 0）的行
+- 池内轨道分桶（2026-12-04 用户裁决：分类不折算）：专属测试在集成池登记
+  （test-guard/integration-fs-pool.json，机器判据 = mkdtemp 闭包，扫描器唯一同源）
+  的新增行退出分母并逐文件随 entry.pool_track 披露——默认档口径 = CI 口径不被稀释，
+  池内行的执行通道是集成池（其 CI 作业缺口是已登记债，不以折算掩盖）。分桶数据
+  fail-strict：扫描器失败/登记表缺失一律无豁免并出声。
 - 与 renderer 全量 thresholds gate（vitest.config 内，防线不同）互补：全量阈值防整体
   退化，增量阈值防「新代码不写测试」。TEST-STRATEGY.md §7「以增量覆盖率为准」的
   工具化落地。
@@ -135,6 +140,37 @@ def debug(msg: str) -> None:
 
 def sh(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+POOL_REGISTRY_REL = "test-guard/integration-fs-pool.json"
+POOL_SCAN_SCRIPT_REL = "scripts/integration-fs-pool-scan.mjs"
+
+
+def load_pool_subjects(repo_root: Path) -> tuple[frozenset[str], list[str]]:
+    """池内轨道分桶数据（2026-12-04 用户裁决口径：分类不折算）。
+
+    数据源 = 池扫描器 --subjects 导出（唯一同源：judgeTestFile 成员判定 + resolveSpecifier
+    一阶解析，与登记表生成器/漂移检查器同一实现）。返回 repo 相对源码路径全集（跨包闭包
+    已摊平——A 包池内测试可驱动 B 包源文件）。登记表文件只作启用开关：缺失 = 本仓未启用
+    集成池，分桶关闭（无豁免，方向严格）。扫描器失败/输出非法同样关闭分桶并出声——
+    宁可严格不放水（门禁严格性裁决：任何环境不出假结果）。
+    """
+    if not (repo_root / POOL_REGISTRY_REL).is_file():
+        return frozenset(), [f"{POOL_REGISTRY_REL} 不存在——池内轨道分桶关闭（本仓未启用集成池），分母维持默认档口径"]
+    res = sh(["node", str(repo_root / POOL_SCAN_SCRIPT_REL), "--subjects", str(repo_root)], cwd=repo_root)
+    if res.returncode != 0:
+        tail = (res.stderr or res.stdout).strip()[:200]
+        return frozenset(), [f"池扫描器失败 exit {res.returncode}——分桶关闭（fail-strict）：{tail}"]
+    try:
+        data = json.loads(res.stdout)
+        raw = data["packages"]
+        subjects: set[str] = set()
+        for pkg, tests in raw.items():
+            for refs in tests.values():
+                subjects.update(f"{pkg}/{s}" for s in refs)
+        return frozenset(subjects), []
+    except (json.JSONDecodeError, KeyError, AttributeError, TypeError) as exc:
+        return frozenset(), [f"池扫描器输出非法（{exc}）——分桶关闭（fail-strict）"]
 
 
 def load_exempt_files(repo_root: Path) -> dict[str, str]:
@@ -521,19 +557,29 @@ def added_lines(repo_root: Path, base: str, files: list[str]) -> dict[str, set[i
 
 
 def incremental_pct(coverage: dict[str, dict[int, int]], pkg: str,
-                    added: dict[str, set[int]]) -> tuple[float, int, int, list[str], list[str], list[dict]]:
-    """(增量覆盖率%, 覆盖行数, 可执行新增行数, 未覆盖文件清单, 无 lcov 记录文件清单, 文件级明细)。
+                    added: dict[str, set[int]],
+                    pool_files: frozenset[str] = frozenset(),
+                    ) -> tuple[float, int, int, list[str], list[str], list[dict], list[dict]]:
+    """(增量覆盖率%, 覆盖行数, 可执行新增行数, 未覆盖文件清单, 无 lcov 记录文件清单,
+    文件级明细, 池内轨道桶明细)。
 
     lcov SF 是包相对路径（SF:src/App.vue），added 是 repo 相对（packages/<pkg>/src/App.vue）：
     去包前缀后全字符串精确匹配。禁止 basename 兜底——同名文件（多个 index.ts）会拿错
     hits_map（2026-08-21 假 pass 根因 #2）。无 lcov 记录的新文件不入分母（无可执行行或
     未被任何测试加载），但列出供 debug。文件级明细（S4）= 每个有可执行新增行的文件的
     executable/hit/pct，供文件级门槛消费——包百分比会稀释单文件零覆盖盲区。
+
+    池内轨道分桶（2026-12-04 用户裁决口径）：rel_file ∈ pool_files 的文件不进默认档
+    分母——其专属测试在集成池登记（默认档被 FS_POOL_EXCLUDE 排除，默认档零执行是
+    测量通道与双轨测试架构的错位，不是测试缺失）。分类不折算：不把池内执行折成默认档
+    覆盖（默认档口径 = CI 口径，不被稀释），桶逐文件随 entry.pool_track 披露，文件级
+    门槛同步跳过（file_details 带 pool_track 标记）。
     """
     covered = total = 0
     uncovered_files: list[str] = []
     no_lcov: list[str] = []
     file_details: list[dict] = []
+    pool_entries: list[dict] = []
     for rel_file, lines in added.items():
         sf_key = rel_file[len(pkg) + 1:] if rel_file.startswith(pkg + "/") else rel_file
         hits_map = coverage.get(sf_key)
@@ -544,6 +590,14 @@ def incremental_pct(coverage: dict[str, dict[int, int]], pkg: str,
         if not executable:
             continue
         hit = sum(1 for n in executable if hits_map[n] > 0)
+        if pool_files and rel_file in pool_files:
+            pool_entries.append({
+                "file": rel_file, "executable": len(executable), "hit": hit,
+                "uncovered": len(executable) - hit,
+                "pct": round(hit / len(executable) * 100, 1),
+            })
+            debug(f"pool-track {rel_file}: executable={len(executable)} hit={hit}")
+            continue
         if hit < len(executable):
             # 条目语义 = 未覆盖行数/总可执行行（I-13 修正：旧格式 (hit/total) 是已覆盖数，
             # 与字段名 uncovered 直觉相反，下游按「未覆盖 X 行」消费会系统性夸大缺口）。
@@ -556,7 +610,7 @@ def incremental_pct(coverage: dict[str, dict[int, int]], pkg: str,
         total += len(executable)
         debug(f"match {rel_file}: executable={len(executable)} hit={hit}")
     pct = (covered / total * 100) if total else 100.0
-    return pct, covered, total, uncovered_files, no_lcov, file_details
+    return pct, covered, total, uncovered_files, no_lcov, file_details, pool_entries
 
 
 # argv 契约：--flag value 空格分隔取值。等号写法（--base=develop）与本脚本无关，
@@ -710,6 +764,11 @@ def main() -> None:
     report: dict[str, dict] = {}
     verdict = "pass"
     npx_cmd = resolve_npx()
+    # 池内轨道分桶（2026-12-04 用户裁决：分类不折算——默认档口径 = CI 口径不被稀释，
+    # 池内专属测试覆盖的新增行退出分母并逐文件披露）。装载失败 fail-strict：无豁免只出声。
+    pool_subjects, pool_notes = load_pool_subjects(repo_root)
+    for note in pool_notes:
+        print(f"  POOL-TRACK: {note}")
     # 耗时记录（coverage.json timing 节）：逐包 vitest 墙钟与是否触发过竞态自愈
     pkg_timing: dict[str, dict] = {}
     # 全文件级真实覆盖率（repo 相对路径 → executable/hit/pct），供 Gate-1.5 metrics-gate
@@ -754,14 +813,16 @@ def main() -> None:
                 "pct": round(hit / executable * 100, 1) if executable else 100.0,
             }
         added = added_lines(repo_root, base, files)
-        pct, covered, total, unc, no_lcov, file_details = incremental_pct(cov, pkg, added)
+        pct, covered, total, unc, no_lcov, file_details, pool_entries = incremental_pct(
+            cov, pkg, added, pool_files=pool_subjects)
         # S4 文件级门槛：新增可执行行 ≥ min_file_lines 的文件，自身增量 < min_file_pct 即
         # 违规（包整体过线不能稀释单文件盲区）。违规不覆盖包级判定——两者独立，任一红即红。
         # 豁免机制（manifest 登记式）：scripts/coverage-file-exempt.json（路径→理由）
         # 唯一判定源（load_exempt_files 装载）→ 该文件退出文件级门槛（包级仍卡），
         # 报告登记为 exempt（可见不静默）——适用面：组合根装配接线（单测不可达，
         # 行为由 e2e/bundle 验证承载）、跨环境分支（本轨结构性不可达，另轨由专项守卫
-        # 覆盖）、workflow 构建产物（生成物不测）。
+        # 覆盖）、workflow 构建产物（生成物不测）。池内轨道桶文件天然不进本门槛——
+        # 它们走独立的 pool_entries 桶（不进 file_details，见 incremental_pct docstring）。
         raw_violations = [f for f in file_details
                           if f["executable"] >= min_file_lines and f["pct"] < min_file_pct]
         file_violations = []
@@ -792,7 +853,18 @@ def main() -> None:
                           "violations": [{"file": v["file"], "pct": v["pct"],
                                           "executable": v["executable"]} for v in file_violations],
                           "exempt": file_exempt},
+            # 池内轨道桶（2026-12-04 用户裁决：分类不折算）：逐文件披露，退出默认档分母
+            "pool_track": {"lines": sum(e["executable"] for e in pool_entries),
+                           "covered": sum(e["hit"] for e in pool_entries),
+                           "files": [{"file": e["file"], "executable": e["executable"],
+                                      "hit": e["hit"], "uncovered": e["uncovered"]}
+                                     for e in pool_entries]},
         })
+        if not total and pool_entries:
+            # 分母全为池内轨道行：默认档无新增可执行行可评，非覆盖满格——显式标注防误读
+            entry["pool_track_only"] = True
+            entry["note"] = (f"全部 {sum(e['executable'] for e in pool_entries)} 可执行新增行属池内轨道"
+                             "（默认档零评量；执行通道 = 集成池，CI 池作业为已登记债）")
         if pct < min_pct:
             entry["status"] = "FAIL"
             entry["reason"] = f"增量覆盖率 {pct:.1f}% < {min_pct}%"
@@ -808,7 +880,9 @@ def main() -> None:
             )
             verdict = "fail"
         report[pkg] = entry
-        print(f"  {entry['status']:<4} {pkg}: 增量 {pct:.1f}% ({covered}/{total} 可执行新增行) {overall}")
+        pool_txt = (f" [池内轨道 {len(pool_entries)} 文件 {sum(e['executable'] for e in pool_entries)} 行退出分母]"
+                    if pool_entries else "")
+        print(f"  {entry['status']:<4} {pkg}: 增量 {pct:.1f}% ({covered}/{total} 可执行新增行){pool_txt} {overall}")
 
     # 记账闭合：每个进入迭代的包必须产出 report 条目，堵住任何静默路径
     if len(report) != len(pkgs):
@@ -829,6 +903,8 @@ def main() -> None:
     out = {"verdict": verdict, "base": base, "headCommit": head_commit,
            "min_incremental": min_pct,
            "min_file_incremental": min_file_pct, "file_gate_min_lines": min_file_lines,
+           "pool_track_meta": {"registry": POOL_REGISTRY_REL, "enabled": bool(pool_subjects),
+                               "subject_files": len(pool_subjects), "notes": pool_notes},
            "packages": report, "files": file_cov, "unmeasured": unmeasured,
            "timing": {"max_workers": resolve_max_workers(),
                       "total_wall_seconds": round(time.monotonic() - _T0, 1),
