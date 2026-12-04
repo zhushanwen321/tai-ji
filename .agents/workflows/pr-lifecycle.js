@@ -617,7 +617,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-e339964e"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-820379a5"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -813,6 +813,10 @@ const CR_FIX_MAX_ATTEMPTS = 2; // cr-fix 环境类失败自动重试 1 次（同
 // content 类 commit 拦截的补修子循环上限（最多派 2 个补修 agent，超限 fix-failure 交人工；
 // 对齐 dev-merge-gates 同名常量语义——设计 commit-content-self-heal §3.1）
 const MAX_COMMIT_REPAIRS = 2;
+// test-growth 门快照路径。声明必须在 preamble：static-gate 与 gate-suite 共用的 gate 修复
+// prompt 模板内插本常量，而模板在 static-gate 段执行——早于 gate-suite 段的声明点执行
+// 会触发 TDZ（Cannot access before initialization，2026-12-04 dev-0.13.8 链实爆）。
+const GROWTH_SNAPSHOT_REL = "scripts/test-growth-snapshot.json";
 // node -e 通道（脚本无 fs/process：写盘/读 JSON/存在性探测走 world.run，argv 传参无 shell 注入面）
 const WRITE_FILE = "require('fs').mkdirSync(require('path').dirname(process.argv[1]),{recursive:true});require('fs').writeFileSync(process.argv[1],process.argv[2])";
 const READ_FILE_QUIET = "try{process.stdout.write(require('fs').readFileSync(process.argv[1],'utf8'))}catch{}";
@@ -2492,8 +2496,7 @@ function testBudgetFixContext(report) {
 // 机械防放宽（F5'.1）：修复 agent 的提交/工作区改动触及快照文件 = 放宽基线，workflow 直接
 // 失败；例外 = 校准提交（subject 以 GROWTH_CALIBRATE_PREFIX 开头，用户手动跑 --calibrate 的
 // 留痕形态）。工作区通道必须查：未提交的放宽不改门读数路径即生效（门按工作树文件读基线），
-// 且会被终态清扫原样提交推出。
-const GROWTH_SNAPSHOT_REL = "scripts/test-growth-snapshot.json";
+// 且会被终态清扫原样提交推出。（快照路径常量 GROWTH_SNAPSHOT_REL 提升至 preamble 常量区）
 const GROWTH_CALIBRATE_PREFIX = "chore(test): calibrate growth snapshot";
 const NEEDS_HUMAN_RE = /^needs-human: /;
 async function growthGateScriptPresent() {

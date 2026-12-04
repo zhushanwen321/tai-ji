@@ -158,139 +158,139 @@
    "enum-check"
   ],
   [
-   308,
+   312,
    "const arrow = p.indexOf(\" -> \");",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   325,
+   329,
    "return !p.startsWith(\".review/\") && !p.startsWith(\".tmp/\");",
-   "path-set"
+   "unclassified"
   ],
   [
-   671,
+   675,
    "if (fi.some((f) => fj.includes(f))) {",
-   "path-set"
+   "unclassified"
   ],
   [
-   701,
+   705,
    "if (name.includes(\"monorepo-impact\")) return diffStats.pkgCount / SLOW_PKG_THRESHOLD;",
-   "enum-check"
+   "unclassified"
   ],
   [
-   702,
+   706,
    "if (name.includes(\"business-logic\")) return diffStats.churnLines / SLOW_CHURN_THRESHOLD;",
-   "enum-check"
+   "unclassified"
   ],
   [
-   716,
+   720,
    "if (typeof items[i]!.name === \"string\" && items[i]!.name.includes(k)) {",
-   "enum-check"
+   "unclassified"
   ],
   [
-   740,
+   744,
    "const slowDrifter = batch1.find((it) => DRIFTER_POOL.some((k) => it.name.includes(k))) ?? null;",
-   "enum-check"
+   "unclassified"
   ],
   [
-   751,
+   755,
    "const m = line.match(/^(\\d+|-)\\s+(\\d+|-)\\s+(.+)$/);",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   1175,
+   1179,
    "if (prev && prev.files.filter((f) => i.files.includes(f)).length === 0 && prev.files.length > 0 && i.files.length > 0) {",
-   "path-set"
+   "unclassified"
   ],
   [
-   1330,
+   1334,
    "const groupIssues = active.filter((it) => g.issueIds.includes(it.id));",
-   "enum-check"
+   "unclassified"
   ],
   [
-   1452,
+   1456,
    "if (p && !paths.includes(p)) paths.push(p);",
-   "enum-check"
+   "unclassified"
   ],
   [
-   1568,
+   1572,
    "const undeclared = actualNew.filter((f) => !declared.includes(f));",
-   "path-set"
+   "unclassified"
   ],
   [
-   1573,
+   1577,
    "for (const f of roundRepairFiles) if (!allRepairFiles.includes(f)) allRepairFiles.push(f);",
-   "enum-check"
+   "unclassified"
   ],
   [
-   1661,
+   1665,
    "if (p.startsWith(\"/\")) {",
-   "path-set"
+   "unclassified"
   ],
   [
-   1685,
+   1689,
    "if (wt === \"\" && /not a git repository/i.test(topRes.stderr)) {",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1694,
+   1698,
    "if (home === \"\" || !/^.+-[0-9a-f]{8}$/.test(slug)) {",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1780,
+   1784,
    "const legacyHit = pr === null || pr.changeset === null ? /WARN changeset-check/.test(out.stdout) : false;",
-   "legacy-fallback"
+   "unclassified"
   ],
   [
-   1792,
+   1796,
    "const skillFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => f.startsWith(\".agents/skills/\"));",
-   "path-set"
+   "unclassified"
   ],
   [
-   1811,
+   1815,
    "if (parseErr instanceof Error && parseErr.message.startsWith(\"skill YAML 校验\")) throw parseErr;",
-   "enum-check"
+   "unclassified"
   ],
   [
-   1834,
+   1838,
    "const changesetFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => /^\\.changeset\\/.+\\.md$/.test(f));",
-   "path-set"
+   "unclassified"
   ],
   [
-   1903,
+   1907,
    "const illegal = declared.filter((f) => !f.trim().startsWith(\".changeset/\"));",
-   "path-set"
+   "unclassified"
   ],
   [
-   2006,
+   2010,
    "return /(?:^|\\n)packages\\/shared\\/(?:.+\\/*\\/)?src\\//.test(`\\n${names.stdout}`)",
-   "path-set"
+   "unclassified"
   ],
   [
-   2184,
+   2187,
    "const needsHuman = detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   2254,
+   2257,
    "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   2420,
+   2423,
    "const relReviewers = (await runSh(\"sh\", [\"-c\", shq(nodeAbs) + \" -e \" + shq(\"const fs=require('fs'),d='.agents/skills/dev-merge/agents';try{process.stdout.write(",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   2424,
+   2427,
    "picked = relReviewers.filter((f) => reviewers.some((kw) => f.includes(kw)));",
-   "enum-check"
+   "unclassified"
   ],
   [
-   2475,
+   2478,
    "const reportRef = last.aggregatedFile && last.aggregatedFile.startsWith(last.runDir)",
-   "path-set"
+   "unclassified"
   ]
  ],
  ".agents/workflows/src/wait-until.shared.ts": [
