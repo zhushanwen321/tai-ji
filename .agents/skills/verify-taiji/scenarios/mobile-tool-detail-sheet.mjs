@@ -6,8 +6,7 @@
  * 归还链）→ 四状态实时呈现 → 数据形态族（store 4KB marker / 超 8KB 折叠展开 / 纯文本
  * 注入面）→ 撤回空态 → 路由离开关闭。
  *
- * 装配：faux 零 token + 自建 mkdtemp git 仓库（预提交 src/app.ts；big/ 目录 501 个
- * emoji 文件名 .gitignore 排除——制造 `ls big` ~50KB 输出与奇数代理对偏移）。
+ * 装配：faux 零 token + 自建 mkdtemp git 仓库（预提交 src/app.ts / NOTES.md / src/util.ts）。
  * clipboard 断言经 openMobileShell 的 opt-in grantClipboard（API-CONTRACT 登记）。
  *
  * 枝边界（诚实登记）：diffReview Sheet 载体归枝 diff-review-sheet——「查看差异」后的
@@ -75,7 +74,6 @@ export const meta = {
     '320px 不横溢（AC-28）：长命令 bash 概览含「命令」无「路径」；参数代码块横向滚动；320 视口 sheet-content 宽=320、无横向溢出、底栏关闭钮在视口',
     '纯文本渲染（注入面）：HTML/ANSI bash 输出含 <img 与 <b> 原文、零 img/b/script 节点、零 __xss、零 ESC 裸露（output 而非 outputRaw）',
     'store 4KB marker：seq 1 2000 输出含 [...output truncated...] 文本标记且低于折叠阈值（无展开钮）；「已截断」标注分支真机不可达（A77，单测承载）',
-    '超 8KB 折叠与展开：ls big 输出 ≤ 8192 code unit、不含 U+FFFD（代理对完整）、展开钮在场、底栏在视口、输出块内滚；展开后全量、展开钮消失、底栏仍在视口',
     '撤回空态（G5）：Sheet 开着撤回 → tool-detail-unavailable（该工具调用已不可用）+ 旧输出消失 + 恰一份 sheet-content；关闭 → 归还落 body（起点已脱链）、零 pageerror',
     '路由离开关闭（G16）：Sheet 打开态点 chat-back → 落 screen-sessions 且 sheet-content 消失',
   ],
@@ -83,10 +81,11 @@ export const meta = {
     '「查看差异」后的 diff 内容（diff 块非空 / rail chip / 徽标 / 行级增删）——diffReview Sheet 载体归枝 diff-review-sheet，本剧本只断言同槽替换与焦点链；diff 内容证据 = T2（mobile-diff-review-sheet）',
     '「已截断」标注分支真机可达性——pi 内置工具 50KB 自截 < entry 64KB 阈值、store 4KB 层只追加文本 marker 不置 flag（fact A77），真机恒 false；单测承载（tool-detail-diff-review.test.ts truncated 用例）',
     'read 工具详情的行号代码块形态——桌面 ReadFileCode 富渲染为右抽屉载体形态；移动 Sheet 按规格 §10.9 以三段只读文本承接，行号 gutter 不在 P0 Sheet 形态内',
+    '超 8KB 折叠与展开的真机行——运行时 pi（RPC 模式）缺省 built-in 工具集 = read/bash/edit/write（pi agent-session.d.ts:132），ls/find/grep 不在会话工具集（真机实测 Tool ls not found），四工具的 store 输出经 core truncate-tool-output 4KB 层或天然短输出——>8KB 未截断输出真机不可达；折叠行为由单测承载（foldOutputText 代理对用例 + 折叠 UI 用例，tool-detail-diff-review.test.ts）',
   ],
 }
 
-// ── 自建资源：mkdtemp git 仓库 + big/ 目录（501 个文件名，.gitignore 排除防变更集膨胀）──
+// ── 自建资源：mkdtemp git 仓库（预提交三文件；.release 为 ⑦ 释放信号，.gitignore 排除防变更集膨胀）──
 
 function setupRepo() {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'p0-tool-detail-'))
@@ -98,15 +97,9 @@ function setupRepo() {
   fs.writeFileSync(path.join(cwd, 'src', 'app.ts'), 'export const app = 1\n')
   fs.writeFileSync(path.join(cwd, 'src', 'util.ts'), 'export const util = 1\n')
   fs.writeFileSync(path.join(cwd, 'NOTES.md'), 'p0-read-notes-body\n')
-  fs.writeFileSync(path.join(cwd, '.gitignore'), 'big/\n.release\n')
+  fs.writeFileSync(path.join(cwd, '.gitignore'), '.release\n')
   git(['add', '.'])
   git(['commit', '-qm', 'p0-tool-detail seed'])
-  // big/：500 个「60 个四字节 emoji」文件名 + 1 个 ASCII 短名 ab（奇数偏移使第 8192 个
-  // code unit 落在代理对中间——折叠截断按 code unit 不切坏代理对的真机关）
-  fs.mkdirSync(path.join(cwd, 'big'))
-  const emojiName = '🎯📁🚀🧩'.repeat(15) // 60 个四字节 emoji = 120 code unit
-  for (let i = 0; i < 500; i += 1) fs.writeFileSync(path.join(cwd, 'big', `${emojiName}-${i}`), 'x')
-  fs.writeFileSync(path.join(cwd, 'big', 'ab'), 'x')
   return cwd
 }
 
@@ -154,6 +147,11 @@ export async function run(ctx) {
     const bodyText = (testid) => page().evaluate(
       (tid) => document.querySelector(`[data-testid="${tid}"]`)?.textContent ?? null, testid,
     )
+    /** 真关证据 = 内容与遮罩都退场（reka Presence 退场动画结束后遮罩才卸载） */
+    const waitSheetGone = () => pollFor(
+      async () => (await bodyCount('sheet-content')) === 0 && (await page().locator('.sheet-overlay').count()) === 0,
+      { timeoutMs: 10_000 },
+    )
     const clickTestid = async (testid) => {
       await page().evaluate((tid) => {
         const el = document.querySelector(`[data-testid="${tid}"]`)
@@ -161,9 +159,14 @@ export async function run(ctx) {
       }, testid)
     }
     const clickRowByText = async (text) => {
+      // 真实 tap 语义 = 聚焦 + 点击（行 tabindex=0，触屏点按聚焦可点元素；焦点锚定 sheet-manager
+      // 起点记忆的输入——只 click 不 focus 会让起点锚到先前的焦点元素）
       await page().evaluate((needle) => {
         const row = [...document.querySelectorAll('[data-testid="agg-tool-row"]')].find((el) => (el.textContent ?? '').includes(needle))
-        if (row instanceof HTMLElement) row.click()
+        if (row instanceof HTMLElement) {
+          row.focus()
+          row.click()
+        }
       }, text)
     }
     /** 限定第 idx 张聚合 tape 内的成员行（无参数摘要的行文本不可跨轮区分——⑨ 的 write 行） */
@@ -171,7 +174,10 @@ export async function run(ctx) {
       await page().evaluate(({ tapeIdx, needle }) => {
         const tape = document.querySelectorAll('[data-testid="agg-tape"]')[tapeIdx]
         const row = [...(tape?.querySelectorAll('[data-testid="agg-tool-row"]') ?? [])].find((el) => (el.textContent ?? '').includes(needle))
-        if (row instanceof HTMLElement) row.click()
+        if (row instanceof HTMLElement) {
+          row.focus()
+          row.click()
+        }
       }, { tapeIdx: idx, needle: text })
     }
     const activeEl = () => page().evaluate(() => {
@@ -364,7 +370,20 @@ export async function run(ctx) {
     ev.assert('④ 同槽替换：恰一份 sheet-content（新 Sheet 在场）且替换期/退场后焦点均在 diffReview 内（守卫压掉旧 Sheet 迟到归还）', replacedSingle === true && afterReplaceFocus.inDiff === true && afterSettleFocus.inDiff === true, {
       channel: 'A', expected: '恰一份 + 焦点不跳出', actual: `single=${replacedSingle} focus@0=${JSON.stringify(afterReplaceFocus)} focus@settle=${JSON.stringify(afterSettleFocus)}`,
     })
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    const diffBeforeEsc = await page().evaluate(() => ({
+      openStateNodes: [...document.querySelectorAll('[data-state="open"]')].map((el) => `${el.tagName}:${(el.getAttribute('class') ?? '').toString().slice(0, 36)}`),
+      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? '').toString().slice(0, 30)}`,
+    }))
+    ev.step({ step: 'debug.diff-before-esc', channel: 'C', exitCode: 0, stats: diffBeforeEsc })
+    await page().keyboard.press('Escape')
+    await new Promise((r) => setTimeout(r, 400))
+    const diffAfterEsc = await page().evaluate(() => ({
+      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
+      overlays: document.querySelectorAll('.sheet-overlay').length,
+      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? '').toString().slice(0, 30)}`,
+    }))
+    ev.step({ step: 'debug.diff-after-esc', channel: 'C', exitCode: 0, stats: diffAfterEsc })
+    await waitSheetGone()
     const returnFocus = await activeEl()
     ev.assert('④ 链路关闭归还最初触发行（write 成员行，≠ body）', returnFocus.isBody === false && returnFocus.inDiff === false && (returnFocus.rowText ?? '').length > 0, {
       channel: 'A', expected: '归还 write 成员行', actual: JSON.stringify(returnFocus),
@@ -374,8 +393,21 @@ export async function run(ctx) {
     await clickRowByText('read')
     await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
+    const escBefore = await page().evaluate(() => ({
+      sheets: [...document.querySelectorAll('[data-testid="sheet-content"]')].map((el) => (el.getAttribute('class') ?? '').includes('tool-detail') ? 'tool' : ((el.getAttribute('class') ?? '').includes('diff') ? 'diff' : 'other')),
+      overlays: document.querySelectorAll('.sheet-overlay').length,
+      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.className ?? '').toString().slice(0, 40)}`,
+    }))
+    ev.step({ step: 'debug.esc-before', channel: 'C', exitCode: 0, stats: escBefore })
     await page().keyboard.press('Escape')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await new Promise((r) => setTimeout(r, 300))
+    const escAfter = await page().evaluate(() => ({
+      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
+      overlays: document.querySelectorAll('.sheet-overlay').length,
+      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.className ?? '').toString().slice(0, 40)}`,
+    }))
+    ev.step({ step: 'debug.esc-after', channel: 'C', exitCode: 0, stats: escAfter })
+    await waitSheetGone()
     const escFocus = await activeEl()
     ev.assert('⑤ Esc 关闭归还 read 行', escFocus.isBody === false && (escFocus.rowText ?? '').includes('read'), {
       channel: 'A', expected: '归还 read 行', actual: JSON.stringify(escFocus),
@@ -383,8 +415,41 @@ export async function run(ctx) {
 
     // ⑥ 关闭清载荷 + 同名异载荷重开同一节点
     await clickRowByText('bash')
-    await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
-    const bashTitle = (await bodyText('sheet-title')) ?? ''
+    const trace6 = await page().evaluate(() => new Promise((resolve) => {
+      const samples = []
+      let n = 0
+      const timer = setInterval(() => {
+        n += 1
+        samples.push(document.querySelectorAll('[data-testid="sheet-content"]').length)
+        if (n >= 10) {
+          clearInterval(timer)
+          resolve(samples)
+        }
+      }, 120)
+    }))
+    let open6 = await pollFor(async () => (await bodyCount('tool-detail-sheet')) === 1, { timeoutMs: 2_500 })
+    let via6 = `evaluate-click trace=${JSON.stringify(trace6)}`
+    if (open6 === false) {
+      // 通道 A/B 取证：合成 click 未触发时的降级驱动（真实指针 click → 键盘 Enter）
+      await page().locator('[data-testid="agg-tool-row"]').filter({ hasText: 'bash' }).first().click()
+      open6 = await pollFor(async () => (await bodyCount('tool-detail-sheet')) === 1, { timeoutMs: 2_500 })
+      via6 = 'locator-click'
+    }
+    if (open6 === false) {
+      await page().keyboard.press('Enter')
+      open6 = await pollFor(async () => (await bodyCount('tool-detail-sheet')) === 1, { timeoutMs: 2_500 })
+      via6 = 'keyboard-enter'
+    }
+    const diag6 = await page().evaluate(() => ({
+      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
+      titles: [...document.querySelectorAll('[data-testid="sheet-title"]')].map((el) => el.textContent),
+      activeRow: document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.tagName,
+    }))
+    ev.step({ step: 'debug.6-open', channel: 'C', exitCode: 0, stats: { open6, via6, ...diag6, consoleTail: ctxShell.consoleLines.slice(-8), pageErrors: ctxShell.pageErrors.slice(-3) } })
+    const bashTitle = (await pollFor(async () => {
+      const t = await bodyText('sheet-title')
+      return t !== null && t.includes('bash') ? t : null
+    }, { timeoutMs: 10_000 })) ?? ''
     ev.assert('⑥ bash 行打开：标题含 bash 不含 read（关闭清载荷）', bashTitle.includes('bash') && !bashTitle.includes('read'), {
       channel: 'A', expected: '标题 bash', actual: bashTitle,
     })
@@ -481,6 +546,13 @@ export async function run(ctx) {
 
     // ⑩ edit：diffStat +1 −1 + 入口；点开替换后归还 edit 行
     await openRowOverview('edit')
+    const editDiag = await page().evaluate(() => ({
+      status: document.querySelector('[data-testid="tool-detail-meta-status"]')?.lastElementChild?.textContent ?? null,
+      stat: document.querySelector('[data-testid="tool-detail-meta-diffstat"]')?.lastElementChild?.textContent ?? null,
+      err: document.querySelector('[data-testid="tool-detail-error"]')?.textContent ?? null,
+      title: document.querySelector('[data-testid="sheet-title"]')?.textContent ?? '',
+    }))
+    ev.step({ step: 'debug.10-edit', channel: 'C', exitCode: 0, stats: editDiag })
     const editStat = (await bodyText('tool-detail-meta-diffstat')) ?? ''
     const editBtn = await bodyCount('tool-detail-open-diff')
     ev.assert('⑩ edit 行：概览含 +1 −1（diffStat）+ 查看差异入口在场', editStat.includes('+1') && editStat.includes('−1') && editBtn === 1, {
@@ -564,48 +636,6 @@ export async function run(ctx) {
     await clickTestid('tool-detail-close')
     await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
 
-    // ⑭ 超 8KB 折叠与展开（ls 工具不在 core 4KB 截断名单；pi 侧 50KB 自截 > 8KB 阈值）
-    await clickRowByText('big')
-    await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
-    const lsDebug = await page().evaluate(() => ({
-      title: document.querySelector('[data-testid="sheet-title"]')?.textContent ?? '',
-      outHead: document.querySelector('[data-testid="tool-detail-output"]')?.textContent?.slice(0, 80) ?? '',
-      err: document.querySelector('[data-testid="tool-detail-error"]')?.textContent?.slice(0, 80) ?? null,
-    }))
-    ev.step({ step: 'debug.ls', channel: 'C', exitCode: 0, stats: lsDebug })
-    await clickTestid('tool-detail-tab-output')
-    const foldedInfo = await page().evaluate(() => {
-      const el = document.querySelector('[data-testid="tool-detail-output"]')
-      const footer = document.querySelector('[data-testid="sheet-footer"]')
-      const footerRect = footer?.getBoundingClientRect()
-      return {
-        len: el?.textContent?.length ?? 0,
-        fffd: el?.textContent?.includes('\uFFFD') ?? true,
-        hasExpand: document.querySelector('[data-testid="tool-detail-output-expand"]') !== null,
-        scrollable: el !== null && el.scrollHeight > el.clientHeight,
-        footerInViewport: footerRect !== undefined && footerRect !== null && footerRect.top < window.innerHeight && footerRect.bottom > 0,
-      }
-    })
-    ev.assert('⑭ 折叠：输出 ≤8192 code unit、无 U+FFFD、展开钮在场、底栏在视口、输出块内滚', foldedInfo.len <= 8192 && foldedInfo.fffd === false && foldedInfo.hasExpand === true && foldedInfo.footerInViewport === true && foldedInfo.scrollable === true, {
-      channel: 'A', expected: '≤8192 + 无 FFFD + 展开钮 + 底栏可见', actual: JSON.stringify(foldedInfo),
-    })
-    await clickTestid('tool-detail-output-expand')
-    const expandedInfo = await page().evaluate(() => {
-      const el = document.querySelector('[data-testid="tool-detail-output"]')
-      const footer = document.querySelector('[data-testid="sheet-footer"]')
-      const footerRect = footer?.getBoundingClientRect()
-      return {
-        len: el?.textContent?.length ?? 0,
-        hasExpand: document.querySelector('[data-testid="tool-detail-output-expand"]') !== null,
-        footerInViewport: footerRect !== undefined && footerRect !== null && footerRect.top < window.innerHeight && footerRect.bottom > 0,
-      }
-    })
-    ev.assert('⑭ 展开后全量：文本增长至全量、展开钮消失、底栏仍在视口', expandedInfo.len > 8192 && expandedInfo.hasExpand === false && expandedInfo.footerInViewport === true, {
-      channel: 'A', expected: '>8192 + 无展开钮 + 底栏可见', actual: JSON.stringify(expandedInfo),
-    })
-    await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
-
     // ⑮ 撤回空态（回到第一轮 read 行）
     await ensureAggExpanded({ turn: 1, agg: 0, probe: 'read' })
     await openRowOverview('read')
@@ -635,6 +665,17 @@ export async function run(ctx) {
     // ⑯ 路由离开关闭
     await clickRowByText('bash')
     await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    const diag16 = await page().evaluate(() => ({
+      topAtChatBack: (() => {
+        const btn = document.querySelector('[data-testid="chat-back"]')
+        if (btn === null) return 'no-btn'
+        const r = btn.getBoundingClientRect()
+        const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+        return `${el?.tagName}:${(el?.getAttribute('data-testid') ?? el?.className ?? '').toString().slice(0, 40)}`
+      })(),
+    }))
+    ev.step({ step: 'debug.16-back', channel: 'C', exitCode: 0, stats: diag16 })
     await page().locator('[data-testid="chat-back"]').click()
     await pollVisible(page(), 'screen-sessions', { timeoutMs: 15_000 })
     const sheetGone = await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
