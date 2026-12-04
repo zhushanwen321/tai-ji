@@ -229,11 +229,6 @@ export async function run(ctx) {
     let since = protocol.events.length
     await protocol.send(sid, '第一轮：读文件再改（p0-detail）')
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 180_000 })
-    const debugStream = await page().evaluate(() => ({
-      text: document.querySelector('[data-testid="mobile-message-stream"]')?.textContent?.slice(0, 300) ?? null,
-      testids: [...document.querySelectorAll('[data-testid="mobile-message-stream"] [data-testid]')].map((el) => el.getAttribute('data-testid')).filter((v, i, arr) => arr.indexOf(v) === i).slice(0, 30),
-    }))
-    ev.step({ step: 'debug.stream', channel: 'C', exitCode: 0, stats: debugStream })
     ev.step({ step: 'round1.turn', channel: 'B', exitCode: 0, stats: {} })
 
     await ensureAggExpanded({ turn: 1, agg: 0, probe: 'read' })
@@ -307,7 +302,7 @@ export async function run(ctx) {
 
     // ③ 步进：首步 prev 禁用 → next 2/3（bash）→ 3/3 尾禁用不回绕；兄弟序 = DOM 行序
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
     await openRowOverview('read')
     const count1 = (await bodyText('tool-detail-count'))?.trim()
     const prevDisabled = await page().evaluate(() => document.querySelector('[data-testid="tool-detail-prev"]')?.disabled ?? null)
@@ -343,7 +338,7 @@ export async function run(ctx) {
 
     // ③ 幂等：同一行再点两次仍恰一份（载荷更新不重放）
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
     await openRowOverview('read')
     await clickRowByText('read')
     await clickRowByText('read')
@@ -353,7 +348,7 @@ export async function run(ctx) {
       channel: 'A', expected: '恰一份', actual: String(idempotentCount),
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
 
     // ④ 查看差异链（write 行）：入口在场 → 同槽替换 → 焦点守卫 → 关闭归还
     await openRowOverview('write')
@@ -370,19 +365,7 @@ export async function run(ctx) {
     ev.assert('④ 同槽替换：恰一份 sheet-content（新 Sheet 在场）且替换期/退场后焦点均在 diffReview 内（守卫压掉旧 Sheet 迟到归还）', replacedSingle === true && afterReplaceFocus.inDiff === true && afterSettleFocus.inDiff === true, {
       channel: 'A', expected: '恰一份 + 焦点不跳出', actual: `single=${replacedSingle} focus@0=${JSON.stringify(afterReplaceFocus)} focus@settle=${JSON.stringify(afterSettleFocus)}`,
     })
-    const diffBeforeEsc = await page().evaluate(() => ({
-      openStateNodes: [...document.querySelectorAll('[data-state="open"]')].map((el) => `${el.tagName}:${(el.getAttribute('class') ?? '').toString().slice(0, 36)}`),
-      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? '').toString().slice(0, 30)}`,
-    }))
-    ev.step({ step: 'debug.diff-before-esc', channel: 'C', exitCode: 0, stats: diffBeforeEsc })
     await page().keyboard.press('Escape')
-    await new Promise((r) => setTimeout(r, 400))
-    const diffAfterEsc = await page().evaluate(() => ({
-      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
-      overlays: document.querySelectorAll('.sheet-overlay').length,
-      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? '').toString().slice(0, 30)}`,
-    }))
-    ev.step({ step: 'debug.diff-after-esc', channel: 'C', exitCode: 0, stats: diffAfterEsc })
     await waitSheetGone()
     const returnFocus = await activeEl()
     ev.assert('④ 链路关闭归还最初触发行（write 成员行，≠ body）', returnFocus.isBody === false && returnFocus.inDiff === false && (returnFocus.rowText ?? '').length > 0, {
@@ -393,71 +376,24 @@ export async function run(ctx) {
     await clickRowByText('read')
     await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
-    const escBefore = await page().evaluate(() => ({
-      sheets: [...document.querySelectorAll('[data-testid="sheet-content"]')].map((el) => (el.getAttribute('class') ?? '').includes('tool-detail') ? 'tool' : ((el.getAttribute('class') ?? '').includes('diff') ? 'diff' : 'other')),
-      overlays: document.querySelectorAll('.sheet-overlay').length,
-      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.className ?? '').toString().slice(0, 40)}`,
-    }))
-    ev.step({ step: 'debug.esc-before', channel: 'C', exitCode: 0, stats: escBefore })
     await page().keyboard.press('Escape')
-    await new Promise((r) => setTimeout(r, 300))
-    const escAfter = await page().evaluate(() => ({
-      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
-      overlays: document.querySelectorAll('.sheet-overlay').length,
-      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.className ?? '').toString().slice(0, 40)}`,
-    }))
-    ev.step({ step: 'debug.esc-after', channel: 'C', exitCode: 0, stats: escAfter })
     await waitSheetGone()
     const escFocus = await activeEl()
     ev.assert('⑤ Esc 关闭归还 read 行', escFocus.isBody === false && (escFocus.rowText ?? '').includes('read'), {
       channel: 'A', expected: '归还 read 行', actual: JSON.stringify(escFocus),
     })
 
-    // ⑥ 关闭清载荷 + 同名异载荷重开同一节点
-    await clickRowByText('bash')
-    const trace6 = await page().evaluate(() => new Promise((resolve) => {
-      const samples = []
-      let n = 0
-      const timer = setInterval(() => {
-        n += 1
-        samples.push(document.querySelectorAll('[data-testid="sheet-content"]').length)
-        if (n >= 10) {
-          clearInterval(timer)
-          resolve(samples)
-        }
-      }, 120)
-    }))
-    let open6 = await pollFor(async () => (await bodyCount('tool-detail-sheet')) === 1, { timeoutMs: 2_500 })
-    let via6 = `evaluate-click trace=${JSON.stringify(trace6)}`
-    if (open6 === false) {
-      // 通道 A/B 取证：合成 click 未触发时的降级驱动（真实指针 click → 键盘 Enter）
-      await page().locator('[data-testid="agg-tool-row"]').filter({ hasText: 'bash' }).first().click()
-      open6 = await pollFor(async () => (await bodyCount('tool-detail-sheet')) === 1, { timeoutMs: 2_500 })
-      via6 = 'locator-click'
-    }
-    if (open6 === false) {
-      await page().keyboard.press('Enter')
-      open6 = await pollFor(async () => (await bodyCount('tool-detail-sheet')) === 1, { timeoutMs: 2_500 })
-      via6 = 'keyboard-enter'
-    }
-    const diag6 = await page().evaluate(() => ({
-      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
-      titles: [...document.querySelectorAll('[data-testid="sheet-title"]')].map((el) => el.textContent),
-      activeRow: document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.tagName,
-    }))
-    ev.step({ step: 'debug.6-open', channel: 'C', exitCode: 0, stats: { open6, via6, ...diag6, consoleTail: ctxShell.consoleLines.slice(-8), pageErrors: ctxShell.pageErrors.slice(-3) } })
-    const bashTitle = (await pollFor(async () => {
-      const t = await bodyText('sheet-title')
-      return t !== null && t.includes('bash') ? t : null
-    }, { timeoutMs: 10_000 })) ?? ''
+    // ⑥ 关闭清载荷 + 同名异载荷重开同一节点（bash 行是命令行行——只渲命令正文不渲染名，
+    //    行定位按命令文本 'p0-detail' 而非工具名）
+    await clickRowByText('p0-detail')
+    await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    const bashTitle = (await bodyText('sheet-title')) ?? ''
     ev.assert('⑥ bash 行打开：标题含 bash 不含 read（关闭清载荷）', bashTitle.includes('bash') && !bashTitle.includes('read'), {
       channel: 'A', expected: '标题 bash', actual: bashTitle,
     })
     await markSheet()
-    await page().evaluate(() => {
-      const row = [...document.querySelectorAll('[data-testid="agg-tool-row"]')].find((el) => (el.textContent ?? '').includes('write'))
-      if (row instanceof HTMLElement) row.click()
-    })
+    await clickRowByText('write')
     await pollFor(async () => ((await bodyText('sheet-title')) ?? '').includes('write'), { timeoutMs: 10_000 })
     await waitSingleSheet()
     const reopenSame = await sheetMarked()
@@ -466,7 +402,7 @@ export async function run(ctx) {
       channel: 'A', expected: '同一节点 + 标题 write', actual: `same=${reopenSame} title=${writeTitle}`,
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
     const focus6 = await activeEl()
     ev.assert('⑥ 关闭归还 = 打开时起点（bash 行），不被同名重开覆盖', (focus6.rowText ?? '').includes('p0-detail') || (focus6.rowText ?? '').includes('echo'), {
       channel: 'A', expected: '归还 bash 行', actual: JSON.stringify(focus6),
@@ -504,7 +440,7 @@ export async function run(ctx) {
       channel: 'A', expected: '已完成 + released-ok + 同节点', actual: `flip=${flipped} same=${sameNodeAfterFlip} out=${doneOutput.slice(0, 40)}`,
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 240_000 })
     ev.step({ step: 'round2.turn', channel: 'B', exitCode: 0, stats: {} })
 
@@ -527,7 +463,7 @@ export async function run(ctx) {
       channel: 'A', expected: '失败 + alert + 退出码 + failed 标记 + 无入口', actual: `status=${errStatus} err=${JSON.stringify(errRow)} out=${errOutput.slice(0, 50)} failed=${boomFailed} btn=${await bodyCount('tool-detail-open-diff')}`,
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
 
     // ⑨ 缺 path 的 write（反面谓词；行内无参数摘要——限定第二轮 tape 定位）
     await clickRowInAgg(1, 'write')
@@ -542,7 +478,7 @@ export async function run(ctx) {
       channel: 'A', expected: '失败 + 有 error 条 + 无入口', actual: `status=${noPathStatus} err=${noPathErr} btn=${noPathBtn}`,
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
 
     // ⑩ edit：diffStat +1 −1 + 入口；点开替换后归还 edit 行
     await openRowOverview('edit')
@@ -565,7 +501,7 @@ export async function run(ctx) {
       const btn = document.querySelector('.mobile-sheet-diff-review [data-testid="sheet-footer"] button')
       if (btn instanceof HTMLElement) btn.click()
     })
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
     const editReturn = await activeEl()
     ev.assert('⑩ edit diff 链归还 edit 行（rail/pressed chip 断言归 T2）', (editReturn.rowText ?? '').includes('edit'), {
       channel: 'A', expected: '归还 edit 行', actual: JSON.stringify(editReturn),
@@ -602,7 +538,7 @@ export async function run(ctx) {
     })
     await page().setViewportSize({ width: 390, height: 844 })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
 
     // ⑫ 纯文本渲染（注入面）
     await clickRowByText('onerror')
@@ -622,7 +558,7 @@ export async function run(ctx) {
       channel: 'A', expected: '原文 + 零注入 + 零 ESC', actual: JSON.stringify(xss)?.slice(0, 200),
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
 
     // ⑬ store 4KB marker
     await clickRowByText('seq 1 2000')
@@ -634,7 +570,7 @@ export async function run(ctx) {
       channel: 'A', expected: 'marker 在场 + 无展开钮', actual: `marker=${seqOut.includes('[...output truncated...]')} expand=${seqExpand} len=${seqOut.length}`,
     })
     await clickTestid('tool-detail-close')
-    await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    await waitSheetGone()
 
     // ⑮ 撤回空态（回到第一轮 read 行）
     await ensureAggExpanded({ turn: 1, agg: 0, probe: 'read' })
@@ -654,7 +590,7 @@ export async function run(ctx) {
         channel: 'A', expected: '空态 + 无输出 + 恰一份', actual: `empty=${emptied} sheets=${stillSingle}`,
       })
       await clickTestid('tool-detail-close')
-      await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+      await waitSheetGone()
       const bodyReturn = await activeEl()
       const pageErrors = ctxShell.pageErrors
       ev.assert('⑮ 关闭归还落 body（起点已脱链放行缺省）+ 零 pageerror', bodyReturn.isBody === true && pageErrors.length === 0, {
@@ -678,7 +614,7 @@ export async function run(ctx) {
     ev.step({ step: 'debug.16-back', channel: 'C', exitCode: 0, stats: diag16 })
     await page().locator('[data-testid="chat-back"]').click()
     await pollVisible(page(), 'screen-sessions', { timeoutMs: 15_000 })
-    const sheetGone = await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000 })
+    const sheetGone = await waitSheetGone()
     ev.assert('⑯ 路由离开：chat-back → screen-sessions 且 sheet-content 消失（消费方关闭，重进不重开）', sheetGone === true, {
       channel: 'A', expected: '列表态 + 无 Sheet', actual: `gone=${sheetGone}`,
     })
