@@ -482,13 +482,6 @@ export async function run(ctx) {
 
     // ⑩ edit：diffStat +1 −1 + 入口；点开替换后归还 edit 行
     await openRowOverview('edit')
-    const editDiag = await page().evaluate(() => ({
-      status: document.querySelector('[data-testid="tool-detail-meta-status"]')?.lastElementChild?.textContent ?? null,
-      stat: document.querySelector('[data-testid="tool-detail-meta-diffstat"]')?.lastElementChild?.textContent ?? null,
-      err: document.querySelector('[data-testid="tool-detail-error"]')?.textContent ?? null,
-      title: document.querySelector('[data-testid="sheet-title"]')?.textContent ?? '',
-    }))
-    ev.step({ step: 'debug.10-edit', channel: 'C', exitCode: 0, stats: editDiag })
     const editStat = (await bodyText('tool-detail-meta-diffstat')) ?? ''
     const editBtn = await bodyCount('tool-detail-open-diff')
     ev.assert('⑩ edit 行：概览含 +1 −1（diffStat）+ 查看差异入口在场', editStat.includes('+1') && editStat.includes('−1') && editBtn === 1, {
@@ -602,16 +595,6 @@ export async function run(ctx) {
     await clickRowByText('bash')
     await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
-    const diag16 = await page().evaluate(() => ({
-      topAtChatBack: (() => {
-        const btn = document.querySelector('[data-testid="chat-back"]')
-        if (btn === null) return 'no-btn'
-        const r = btn.getBoundingClientRect()
-        const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-        return `${el?.tagName}:${(el?.getAttribute('data-testid') ?? el?.className ?? '').toString().slice(0, 40)}`
-      })(),
-    }))
-    ev.step({ step: 'debug.16-back', channel: 'C', exitCode: 0, stats: diag16 })
     await page().locator('[data-testid="chat-back"]').click()
     await pollVisible(page(), 'screen-sessions', { timeoutMs: 15_000 })
     const sheetGone = await waitSheetGone()
