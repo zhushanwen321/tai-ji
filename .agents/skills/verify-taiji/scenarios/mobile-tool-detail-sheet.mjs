@@ -40,7 +40,7 @@ const RESPONSES = [
       { name: 'read', args: { path: 'src/app.ts' } },
       { name: 'bash', args: { command: 'echo boom-detail; exit 3' } },
       { name: 'write', args: { content: 'no-path-content' } },
-      { name: 'edit', args: { path: 'src/util.ts', oldString: 'export const util = 1', newString: 'export const util = 2' } },
+      { name: 'edit', args: { path: 'src/util.ts', edits: [{ oldText: 'export const util = 1', newText: 'export const util = 2' }] } },
       { name: 'bash', args: { command: CMD_300 } },
       { name: 'bash', args: { command: "printf '<img src=x onerror=window.__xss=1><b>b</b>\\033[31mred\\033[0m\\n'" } },
       { name: 'bash', args: { command: 'seq 1 2000' } },
@@ -482,6 +482,12 @@ export async function run(ctx) {
 
     // ⑩ edit：diffStat +1 −1 + 入口；点开替换后归还 edit 行
     await openRowOverview('edit')
+    const editDiag = await page().evaluate(() => ({
+      status: document.querySelector('[data-testid="tool-detail-meta-status"]')?.lastElementChild?.textContent ?? null,
+      err: document.querySelector('[data-testid="tool-detail-error"]')?.textContent?.slice(0, 120) ?? null,
+      title: document.querySelector('[data-testid="sheet-title"]')?.textContent ?? '',
+    }))
+    ev.step({ step: 'debug.10-edit', channel: 'C', exitCode: 0, stats: editDiag })
     const editStat = (await bodyText('tool-detail-meta-diffstat')) ?? ''
     const editBtn = await bodyCount('tool-detail-open-diff')
     ev.assert('⑩ edit 行：概览含 +1 −1（diffStat）+ 查看差异入口在场', editStat.includes('+1') && editStat.includes('−1') && editBtn === 1, {
@@ -490,10 +496,7 @@ export async function run(ctx) {
     await clickTestid('tool-detail-open-diff')
     await pollVisible(page(), 'sheet-diff-review-placeholder', { timeoutMs: 10_000 })
     await waitSingleSheet()
-    await page().evaluate(() => {
-      const btn = document.querySelector('.mobile-sheet-diff-review [data-testid="sheet-footer"] button')
-      if (btn instanceof HTMLElement) btn.click()
-    })
+    await page().keyboard.press('Escape')
     await waitSheetGone()
     const editReturn = await activeEl()
     ev.assert('⑩ edit diff 链归还 edit 行（rail/pressed chip 断言归 T2）', (editReturn.rowText ?? '').includes('edit'), {
@@ -516,12 +519,30 @@ export async function run(ctx) {
     })
     await page().setViewportSize({ width: 320, height: 720 })
     await waitSingleSheet()
+    // 条件轮询等入场动画结算（Chromium 视口 resize 会重放 sheet-in 关键帧——测布局需待
+    // transform 归零；条件谓词非盲等）
+    await pollFor(async () => (await page().evaluate(() => {
+      const el = document.querySelector('[data-testid="sheet-content"]')
+      return el === null ? 'pending' : getComputedStyle(el).transform
+    })) === 'none', { timeoutMs: 5_000 })
     const overflow320 = await page().evaluate(() => {
-      const sheet = document.querySelector('[data-testid="sheet-content"]')
-      const footerBtn = document.querySelector('[data-testid="sheet-footer"] [data-testid="tool-detail-close"], [data-testid="tool-detail-close"]')
+      const sheets = [...document.querySelectorAll('[data-testid="sheet-content"]')]
+      const sheet = sheets.find((el) => el.querySelector('[data-testid="tool-detail-sheet"]')) ?? sheets[0]
+      const footerBtn = sheet?.querySelector('[data-testid="tool-detail-close"]')
       const btnRect = footerBtn?.getBoundingClientRect()
+      const sheetRect = sheet?.getBoundingClientRect()
       return {
-        sheetWidth: sheet?.getBoundingClientRect().width ?? null,
+        sheetCount: sheets.length,
+        sheetRect: sheetRect === undefined ? 'none' : `t${Math.round(sheetRect.top)} b${Math.round(sheetRect.bottom)} w${Math.round(sheetRect.width)}`,
+        sheetStyleAttr: sheet?.getAttribute('style') ?? null,
+        sheetComputedTop: sheet ? getComputedStyle(sheet).top : null,
+        sheetComputedBottom: sheet ? getComputedStyle(sheet).bottom : null,
+        sheetTransform: sheet ? getComputedStyle(sheet).transform : null,
+        bodyTransform: getComputedStyle(document.body).transform,
+        appTransform: getComputedStyle(document.getElementById('app')).transform,
+        footerOffsetParent: footerBtn === null || btnRect === undefined ? 'no-btn' : footerBtn.offsetParent?.getAttribute('data-testid') ?? footerBtn.offsetParent?.tagName ?? 'null',
+        footerRect: footerBtn === null || btnRect === undefined ? 'no-btn' : `${Math.round(btnRect.top)},${Math.round(btnRect.bottom)}`,
+        innerH: window.innerHeight,
         docScrollWidth: document.documentElement.scrollWidth,
         btnInViewport: btnRect !== undefined && btnRect !== null && btnRect.top < window.innerHeight && btnRect.bottom > 0,
       }
@@ -595,7 +616,7 @@ export async function run(ctx) {
     await clickRowByText('bash')
     await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
-    await page().locator('[data-testid="chat-back"]').click()
+    await clickTestid('chat-back')
     await pollVisible(page(), 'screen-sessions', { timeoutMs: 15_000 })
     const sheetGone = await waitSheetGone()
     ev.assert('⑯ 路由离开：chat-back → screen-sessions 且 sheet-content 消失（消费方关闭，重进不重开）', sheetGone === true, {
