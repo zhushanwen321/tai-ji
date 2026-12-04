@@ -139,10 +139,13 @@ export async function run(ctx) {
   const sid = created.session?.id
   // modelId 形态：session.create / state_changed 里是 provider/id 复合串（'faux/faux-1'）；
   // model.switched 回执里是裸 id（runtime 拆解复合串回填，见 switchModel U6 注释）——两形态别混。
-  ev.assert('B: session.create 返回 sessionId 且默认模型 = faux/faux-1', Boolean(sid) && created.session?.modelId === 'faux/faux-1', {
+  // W3（会话架构四层分离）后 SessionSummary 不再承载 modelId / thinkingLevel：状态归
+  // live-state（session.state_changed / get_state 快照），列表只承载导航。故这里只断言
+  // 「create 成功且返回 sessionId」——默认模型生效值改由后续 model.switch 回执链断言。
+  ev.assert('B: session.create 成功且返回 sessionId', Boolean(sid), {
     channel: 'B',
-    expected: 'modelId=faux/faux-1（复合串，无 override 的默认演员）',
-    actual: `sid=${sid} modelId=${created.session?.modelId}`,
+    expected: 'session id 非空',
+    actual: `sid=${sid}`,
   })
   await protocol.subscribe(sid)
 
