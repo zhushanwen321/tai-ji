@@ -146,13 +146,16 @@ export async function probeShellServing(runtimePort) {
  * 打开移动壳页面（Playwright chromium headless + 设备描述符仿真）。
  *
  * @param {{repo:string, runtimePort:number, token:string, deviceName?:string,
- *          locale?:string, timeoutMs?:number}} opts
+ *          locale?:string, timeoutMs?:number, grantClipboard?:boolean}} opts
  *   locale：浏览器 nav 语言（vue-i18n 按 locale 选词表）；缺省 = 设备描述符自带（en-US）。
  *   文案断言的剧本（V9-V11 系）显式传 'zh-CN' 对齐中文用户真机形态。
+ *   grantClipboard：opt-in 授予剪贴板权限（mobile-v3 P0 枝 2 工具详情复制断言；
+ *   现状不授权限——未授权时 writeText / readText 均 NotAllowedError，复制断言需
+ *   context.grantPermissions(['clipboard-read','clipboard-write'])，登记 API-CONTRACT）。
  * @returns console/pageerror 收集器挂在返回值上（白屏归因的第一现场：模块加载 SyntaxError
  *   会以 pageerror 形态出现，是「断链白屏」与「逻辑 bug 白屏」的分辨证据）。
  */
-export async function openMobileShell({ repo, runtimePort, token, deviceName = 'iPhone 13', locale, timeoutMs = 30_000 }) {
+export async function openMobileShell({ repo, runtimePort, token, deviceName = 'iPhone 13', locale, timeoutMs = 30_000, grantClipboard = false }) {
   const { loadPlaywright } = await import('../../scripts/lib/instance.mjs')
   const { chromium, devices } = loadPlaywright(repo)
   const device = devices[deviceName]
@@ -161,6 +164,9 @@ export async function openMobileShell({ repo, runtimePort, token, deviceName = '
   }
   const browser = await chromium.launch({ headless: true })
   const context = await browser.newContext(locale ? { ...device, locale } : { ...device })
+  if (grantClipboard) {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  }
   const page = await context.newPage()
   const consoleLines = []
   const pageErrors = []

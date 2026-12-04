@@ -47,9 +47,9 @@ export async function pollFor(predicate, { timeoutMs = 20_000, intervalMs = 250 
  *
  * @returns {{ok:boolean, shell:object, anchor:string}} anchor = 终态锚点 testid
  */
-export async function openConnectedShell(ctx, { timeoutMs = 30_000, locale = 'zh-CN' } = {}) {
+export async function openConnectedShell(ctx, { timeoutMs = 30_000, locale = 'zh-CN', grantClipboard = false } = {}) {
   const info = ctx.instance.info()
-  const shell = await openMobileShell({ repo: ctx.repo, runtimePort: info.runtimePort, token: ctx.remoteAccess?.token, locale })
+  const shell = await openMobileShell({ repo: ctx.repo, runtimePort: info.runtimePort, token: ctx.remoteAccess?.token, locale, grantClipboard })
   const anchors = ['screen-sessions', 'token-input-view', 'shell-failed-screen']
   const anchor = await pollFor(
     async () => {
