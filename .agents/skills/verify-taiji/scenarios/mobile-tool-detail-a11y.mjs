@@ -345,8 +345,60 @@ export async function run(ctx) {
     ev.assert('④ 归还不滚动：焦点回 read 行且消息流 scrollTop 保持 0（preventScroll）', (escAfterScroll.rowText ?? '').includes('read') && scrollTopAfter === 0, {
       channel: 'A', expected: 'read 行 + scrollTop 0', actual: `focus=${JSON.stringify(escAfterScroll)} scrollTop=${scrollTopAfter}`,
     })
+    // 鼠标移出流区：scrollTop=0 后内容移到停留光标下会触发行 mouseenter → 悬停浮层
+    // （后注册 DismissableLayer）截走最高层 Escape——后续 Esc 前一律先挪鼠标
+    await page.mouse.move(2, 2)
+
+    // ── ⑦ 步进不改起点 ──────────────────────────────────────────────────
+    await page.mouse.move(2, 2)
+    await focusRowByText('read')
+    await page.keyboard.press('Enter')
+    await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    await clickTestid('tool-detail-next')
+    await clickTestid('tool-detail-next')
+    const steppedTitle = (await bodyText('sheet-title')) ?? ''
+    const steppedCount = (await bodyText('tool-detail-count'))?.trim()
+    ev.assert('⑦ 步进到 write（3 / 3）且「查看差异」在场（write 分支）', steppedCount === '3 / 3' && steppedTitle.includes('write') && (await bodyCount('tool-detail-open-diff')) === 1, {
+      channel: 'A', expected: '3 / 3 + write + 入口', actual: `count=${steppedCount} title=${steppedTitle}`,
+    })
+    await openDiffViaFooter()
+    await closeDiffPlaceholder()
+    const stepDiag = await page.evaluate(() => ({
+      sheets: [...document.querySelectorAll('[data-testid="sheet-content"]')].map((el) => `${(el.getAttribute('class') ?? '').includes('diff') ? 'diff' : 'tool'}:${el.getAttribute('data-state')}`),
+      active: `${document.activeElement?.tagName}:${(document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.className ?? '').toString().slice(0, 40)}`,
+    }))
+    ev.step({ step: 'debug.7-after-close', channel: 'C', exitCode: 0, stats: { ...stepDiag, probes: ctxShell.consoleLines.filter((l) => l.includes('t1-probe')).slice(-14) } })
+    const stepStartReturn = await activeEl()
+    ev.assert('⑦ 关闭归还 read 行（步进只改本地 index 不发 openSheet，起点 = 打开时的行）', (stepStartReturn.rowText ?? '').includes('read'), {
+      channel: 'A', expected: '归还 read 行', actual: JSON.stringify(stepStartReturn),
+    })
+
+    // ── ⑧ 链路三通道归还最初触发行（write 直开 → 查看差异 → 各通道关闭）───────
+    await page.mouse.move(2, 2)
+    const channels = [
+      { name: 'Esc', close: () => page.keyboard.press('Escape') },
+      {
+        name: 'overlay-tap',
+        close: () => page.touchscreen.tap(10, 60).then(() => undefined),
+      },
+      { name: 'grip-drag', close: () => dragGrip({ distancePx: 130, stepPx: 32, stepDelayMs: 40 }) },
+    ]
+    for (const channel of channels) {
+      await clickRowByText('write')
+      await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
+      await waitSingleSheet()
+      await openDiffViaFooter()
+      await channel.close()
+      const gone = await waitSheetGone()
+      const ret = await activeEl()
+      ev.assert(`⑧ 链路 ${channel.name} 通道归还最初触发行（write 成员行，≠ body ≠ read）`, gone === true && ret.isBody === false && (ret.rowText ?? '').includes('write'), {
+        channel: 'A', expected: '归还 write 行', actual: `gone=${gone} focus=${JSON.stringify(ret)}`,
+      })
+    }
 
     // ── ⑤ 遮罩点击与下拉关闭 ─────────────────────────────────────────────
+    await page.mouse.move(2, 2)
     await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
@@ -391,6 +443,7 @@ export async function run(ctx) {
 
     // ── ⑥ 下拉边界四形态（每次前重开）──────────────────────────────────────
     // 96px 慢速（4 步 × 24px、步间 ~60ms → ~0.4px/ms）：不关（dragY > 96 严格大于）
+    await page.mouse.move(2, 2)
     await page.keyboard.press('Escape')
     await waitSheetGone()
     await focusRowByText('read')
@@ -431,47 +484,6 @@ export async function run(ctx) {
     })
     await page.keyboard.press('Escape')
     await waitSheetGone()
-
-    // ── ⑦ 步进不改起点 ──────────────────────────────────────────────────
-    await focusRowByText('read')
-    await page.keyboard.press('Enter')
-    await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
-    await waitSingleSheet()
-    await clickTestid('tool-detail-next')
-    await clickTestid('tool-detail-next')
-    const steppedTitle = (await bodyText('sheet-title')) ?? ''
-    const steppedCount = (await bodyText('tool-detail-count'))?.trim()
-    ev.assert('⑦ 步进到 write（3 / 3）且「查看差异」在场（write 分支）', steppedCount === '3 / 3' && steppedTitle.includes('write') && (await bodyCount('tool-detail-open-diff')) === 1, {
-      channel: 'A', expected: '3 / 3 + write + 入口', actual: `count=${steppedCount} title=${steppedTitle}`,
-    })
-    await openDiffViaFooter()
-    await closeDiffPlaceholder()
-    const stepStartReturn = await activeEl()
-    ev.assert('⑦ 关闭归还 read 行（步进只改本地 index 不发 openSheet，起点 = 打开时的行）', (stepStartReturn.rowText ?? '').includes('read'), {
-      channel: 'A', expected: '归还 read 行', actual: JSON.stringify(stepStartReturn),
-    })
-
-    // ── ⑧ 链路三通道归还最初触发行（write 直开 → 查看差异 → 各通道关闭）───────
-    const channels = [
-      { name: 'Esc', close: () => page.keyboard.press('Escape') },
-      {
-        name: 'overlay-tap',
-        close: () => page.touchscreen.tap(10, 60).then(() => undefined),
-      },
-      { name: 'grip-drag', close: () => dragGrip({ distancePx: 130, stepPx: 32, stepDelayMs: 40 }) },
-    ]
-    for (const channel of channels) {
-      await clickRowByText('write')
-      await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
-      await waitSingleSheet()
-      await openDiffViaFooter()
-      await channel.close()
-      const gone = await waitSheetGone()
-      const ret = await activeEl()
-      ev.assert(`⑧ 链路 ${channel.name} 通道归还最初触发行（write 成员行，≠ body ≠ read）`, gone === true && ret.isBody === false && (ret.rowText ?? '').includes('write'), {
-        channel: 'A', expected: '归还 write 行', actual: `gone=${gone} focus=${JSON.stringify(ret)}`,
-      })
-    }
 
     // ── ⑨ 系统返回关闭（popstate）+ 重进重复 ────────────────────────────────
     await clickRowByText('read')
