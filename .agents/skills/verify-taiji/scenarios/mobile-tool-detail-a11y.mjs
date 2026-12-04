@@ -8,7 +8,7 @@
  * 归还最初触发行 / 系统返回 popstate 关闭 / 起点按会话隔离 / abort 后「未收到结果」/
  * 外部删除关闭 / clipboard 缺失页（LAN IPv4 或 addInitScript stub，证据标注）。
  *
- * 装配同 T1（faux + mkdtemp git 仓库 + big/ 目录）；clipboard 权限不授予（本剧本不测
+ * 装配同 T1（faux + mkdtemp git 仓库）；clipboard 权限不授予（本剧本不测
  * 复制成功链——那归 T1；⑬ 的缺失页在非安全上下文/stub 下天然无 clipboard）。
  */
 import { execFileSync } from 'node:child_process'
@@ -77,13 +77,9 @@ function setupRepo() {
   git(['config', 'user.name', 'p0-a11y'])
   fs.mkdirSync(path.join(cwd, 'src'), { recursive: true })
   fs.writeFileSync(path.join(cwd, 'src', 'app.ts'), 'export const app = 1\n')
-  fs.writeFileSync(path.join(cwd, '.gitignore'), 'big/\n')
+  fs.writeFileSync(path.join(cwd, '.gitignore'), '\n')
   git(['add', '.'])
   git(['commit', '-qm', 'p0-a11y seed'])
-  fs.mkdirSync(path.join(cwd, 'big'))
-  const emojiName = '🎯📁🚀🧩'.repeat(15)
-  for (let i = 0; i < 500; i += 1) fs.writeFileSync(path.join(cwd, 'big', `${emojiName}-${i}`), 'x')
-  fs.writeFileSync(path.join(cwd, 'big', 'ab'), 'x')
   return cwd
 }
 
@@ -458,7 +454,7 @@ export async function run(ctx) {
     })
 
     // ── ⑩ 起点按会话隔离（重进后另一行）────────────────────────────────────
-    await clickRowByText('bash')
+    await clickRowByText('p0-detail')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
     await page.keyboard.press('Escape')
