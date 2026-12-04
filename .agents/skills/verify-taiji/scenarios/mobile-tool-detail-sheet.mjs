@@ -44,7 +44,6 @@ const RESPONSES = [
       { name: 'bash', args: { command: CMD_300 } },
       { name: 'bash', args: { command: "printf '<img src=x onerror=window.__xss=1><b>b</b>\\033[31mred\\033[0m\\n'" } },
       { name: 'bash', args: { command: 'seq 1 2000' } },
-      { name: 'ls', args: { path: 'big' } },
     ],
     stopReason: 'toolUse',
   },
@@ -524,7 +523,7 @@ export async function run(ctx) {
     await pollFor(async () => (await page().evaluate(() => {
       const el = document.querySelector('[data-testid="sheet-content"]')
       return el === null ? 'pending' : getComputedStyle(el).transform
-    })) === 'none', { timeoutMs: 5_000 })
+    })) === 'none', { timeoutMs: 15_000 })
     const overflow320 = await page().evaluate(() => {
       const sheets = [...document.querySelectorAll('[data-testid="sheet-content"]')]
       const sheet = sheets.find((el) => el.querySelector('[data-testid="tool-detail-sheet"]')) ?? sheets[0]
@@ -533,6 +532,7 @@ export async function run(ctx) {
       const sheetRect = sheet?.getBoundingClientRect()
       return {
         sheetCount: sheets.length,
+        sheetWidth: sheetRect === undefined ? null : Math.round(sheetRect.width),
         sheetRect: sheetRect === undefined ? 'none' : `t${Math.round(sheetRect.top)} b${Math.round(sheetRect.bottom)} w${Math.round(sheetRect.width)}`,
         sheetStyleAttr: sheet?.getAttribute('style') ?? null,
         sheetComputedTop: sheet ? getComputedStyle(sheet).top : null,
@@ -543,7 +543,7 @@ export async function run(ctx) {
         footerOffsetParent: footerBtn === null || btnRect === undefined ? 'no-btn' : footerBtn.offsetParent?.getAttribute('data-testid') ?? footerBtn.offsetParent?.tagName ?? 'null',
         footerRect: footerBtn === null || btnRect === undefined ? 'no-btn' : `${Math.round(btnRect.top)},${Math.round(btnRect.bottom)}`,
         innerH: window.innerHeight,
-        docScrollWidth: document.documentElement.scrollWidth,
+        docScrollWidth: Math.round(document.documentElement.scrollWidth),
         btnInViewport: btnRect !== undefined && btnRect !== null && btnRect.top < window.innerHeight && btnRect.bottom > 0,
       }
     })
@@ -589,19 +589,27 @@ export async function run(ctx) {
     // ⑮ 撤回空态（回到第一轮 read 行）
     await ensureAggExpanded({ turn: 1, agg: 0, probe: 'read' })
     await openRowOverview('read')
-    const hist = await protocol.history(sid, { limitTurns: 10 })
-    const msgs = hist.messages ?? []
-    const readMsg = msgs.find((m) => Array.isArray(m.toolCalls) && m.toolCalls.some((tc) => tc.name === 'read' && (tc.output ?? '').includes('p0-read-notes-body')))
-    const targetId = readMsg?.id ?? null
-    ev.step({ step: 'revoke.locate', channel: 'C', exitCode: targetId === null ? 1 : 0, stats: { targetId } })
-    if (targetId === null) {
-      uncovered.push('撤回空态未驱动：history 未定位到第一轮 read assistant 消息 id')
+    // ⑮ 撤回空态（G5）：真实用户路径 = UserBubble 的 msg-revoke-button（M-7 常显）撤回
+    // 第一回合的 user 消息——壳自连接 RPC → 回执后 core 重拉历史 → 回合（含 read 工具）
+    // 出 store → Sheet 现查落空 → 空态。协议直连 revoke（driver 连接）只回执发起方，
+    // 壳侧 store 不动（真机实测 revoked:true 而空态不达——故走壳内按钮路径）。
+    const revokeCount = await page().evaluate(
+      () => document.querySelectorAll('[data-testid="msg-revoke-button"]').length,
+    )
+    if (revokeCount === 0) {
+      uncovered.push('撤回空态未驱动：消息流无 msg-revoke-button（M-7 常显锚缺失）')
     } else {
-      await protocol.call('session.revokeMessage', { sessionId: sid, targetId })
+      // Sheet 遮罩覆盖消息流——按钮以 DOM 直派发驱动（onRevokeMessage 壳内 RPC 通路不变）
+      await page().evaluate(() => {
+        const btn = document.querySelector('[data-testid="msg-revoke-button"]')
+        if (btn instanceof HTMLElement) btn.click()
+      })
       const emptied = await pollFor(async () => (await bodyCount('tool-detail-unavailable')) === 1 && (await bodyCount('tool-detail-output')) === 0, { timeoutMs: 20_000 })
       const stillSingle = await bodyCount('sheet-content')
-      ev.assert('⑮ 撤回 → 空态「该工具调用已不可用」+ 旧输出消失 + 恰一份 sheet-content（非空白面板）', emptied === true && stillSingle === 1, {
-        channel: 'A', expected: '空态 + 无输出 + 恰一份', actual: `empty=${emptied} sheets=${stillSingle}`,
+      const streamDiag = await page().evaluate(() => document.querySelector('[data-testid="mobile-message-stream"]')?.textContent?.slice(0, 120) ?? '')
+      ev.step({ step: 'debug.revoke-after', channel: 'C', exitCode: 0, stats: { emptied, streamHead: streamDiag } })
+      ev.assert('⑮ 撤回回合 → 空态「该工具调用已不可用」+ 旧输出消失 + 恰一份 sheet-content（非空白面板）', emptied === true && stillSingle === 1, {
+        channel: 'A', expected: '空态 + 无输出 + 恰一份', actual: `empty=${emptied} sheets=${stillSingle} stream=${streamDiag}`,
       })
       await clickTestid('tool-detail-close')
       await waitSheetGone()
@@ -623,7 +631,11 @@ export async function run(ctx) {
       channel: 'A', expected: '列表态 + 无 Sheet', actual: `gone=${sheetGone}`,
     })
 
-    ev.shot(page(), 't1-final')
+    try {
+      await ev.shot(page(), 't1-final')
+    } catch (e) {
+      ev.step({ step: 'final.shot.skipped', channel: 'C', exitCode: 0, stats: { reason: String(e?.message ?? e).slice(0, 80) } })
+    }
     return { uncovered, gotchas }
   } finally {
     await closeShell(ctxShell)

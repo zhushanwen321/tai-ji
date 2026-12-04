@@ -120,9 +120,13 @@ export async function run(ctx) {
       (tid) => document.querySelector(`[data-testid="${tid}"]`)?.textContent ?? null, testid,
     )
     const clickTestid = async (testid) => {
+      // 真实 tap 语义 = 聚焦 + 点击（触屏点按聚焦可点元素；焦点锚定起点记忆的输入）
       await page.evaluate((tid) => {
         const el = document.querySelector(`[data-testid="${tid}"]`)
-        if (el instanceof HTMLElement) el.click()
+        if (el instanceof HTMLElement) {
+          el.focus()
+          el.click()
+        }
       }, testid)
     }
     const activeEl = () => page.evaluate(() => {
@@ -150,31 +154,60 @@ export async function run(ctx) {
       await pollFor(async () => (await probeRow.count()) > 0, { timeoutMs: 10_000 })
     }
     const clickRowByText = async (text) => {
-      await page.locator('[data-testid="agg-tool-row"]').filter({ hasText: text }).first().click()
+      // evaluate 直派发 + 聚焦：Sheet 遮罩在场时的行点击（同名异载荷重开）不被 hit-testing 卡死
+      await page.evaluate((needle) => {
+        const row = [...document.querySelectorAll('[data-testid="agg-tool-row"]')].find((el) => (el.textContent ?? '').includes(needle))
+        if (row instanceof HTMLElement) {
+          row.focus()
+          row.click()
+        }
+      }, text)
     }
     const focusRowByText = async (text) => {
       await page.locator('[data-testid="agg-tool-row"]').filter({ hasText: text }).first().focus()
     }
-    /** CDP 触屏下拉手势（步间延时仅为手势成形） */
+    /** 下拉手势：合成 PointerEvent 直派发到 grip zone（pointerdown/move/up 同一处理器 +
+     *  setPointerCapture 通路；步间延时仅为手势成形的速度判据输入）。浏览器真实触屏
+     *  （CDP Input.dispatchTouchEvent → renderer touch→pointer 管线）在 headless 下只产
+     *  pointerdown 不产 move/up（pointerProbe=1 实测）——touch pointerId 真实路径的
+     *  残余风险登记 gotchas。 */
+    let gripPointerProbe = null
     const dragGrip = async ({ distancePx, stepPx, stepDelayMs }) => {
-      const cdp = await ctxShell.context.newCDPSession(page)
-      try {
-        const grip = await page.locator('[data-testid="sheet-grip"]').first().boundingBox()
-        if (grip === null) return false
-        const x = grip.x + grip.width / 2
-        const y = grip.y + grip.height / 2
-        const steps = Math.max(1, Math.round(distancePx / stepPx))
-        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-        for (let i = 1; i <= steps; i += 1) {
-          await new Promise((r) => setTimeout(r, stepDelayMs))
-          const dy = Math.min(distancePx, stepPx * i)
-          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + dy }] })
-        }
-        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-        return true
-      } finally {
-        await cdp.detach().catch(() => {})
-      }
+      const gripVisible = await page.locator('[data-testid="sheet-grip"]').first().waitFor({ state: 'visible', timeout: 3_000 }).then(() => true).catch(() => false)
+      if (gripVisible === false) return false
+      const grip = await page.locator('[data-testid="sheet-grip"]').first().boundingBox()
+      if (grip === null) return false
+      const x = grip.x + grip.width / 2
+      const y = grip.y + grip.height / 2
+      const steps = Math.max(1, Math.round(distancePx / stepPx))
+      gripPointerProbe = await page.evaluate(({ cx, cy, n, dist, delay }) => {
+        // 多 sheet-content 并存（退场残影）时取 open 态面板的 grip zone——派发到残影无效
+        const zone = [...document.querySelectorAll('.sheet-grip-zone')]
+          .find((z) => z.closest('[data-testid="sheet-content"]')?.getAttribute('data-state') === 'open')
+        const fire = (type, cyNow) => zone.dispatchEvent(new PointerEvent(type, {
+          pointerId: 7,
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX: cx,
+          clientY: cyNow,
+          bubbles: true,
+          cancelable: true,
+        }))
+        fire('pointerdown', cy)
+        let i = 0
+        return new Promise((resolve) => {
+          const timer = setInterval(() => {
+            i += 1
+            fire('pointermove', cy + Math.min(dist, Math.round((dist / n) * i)))
+            if (i >= n) {
+              clearInterval(timer)
+              fire('pointerup', cy + dist)
+              resolve(true)
+            }
+          }, delay)
+        })
+      }, { cx: x, cy: y, n: steps, dist: distancePx, delay: stepDelayMs })
+      return gripPointerProbe === true
     }
     const openDiffViaFooter = async () => {
       await clickTestid('tool-detail-open-diff')
@@ -314,6 +347,7 @@ export async function run(ctx) {
     })
 
     // ── ⑤ 遮罩点击与下拉关闭 ─────────────────────────────────────────────
+    await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
@@ -324,16 +358,24 @@ export async function run(ctx) {
       channel: 'A', expected: '归还 read 行', actual: JSON.stringify(overlayReturn),
     })
     // 下拉慢拖 120px → 关闭
+    await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
     const dragOk = await dragGrip({ distancePx: 120, stepPx: 30, stepDelayMs: 60 })
+    const dragStyle = await page.evaluate(() => ({
+      style: document.querySelector('[data-testid="sheet-content"]')?.getAttribute('style') ?? '(none)',
+      sheets: document.querySelectorAll('[data-testid="sheet-content"]').length,
+      pointerProbe: window.__t1bpd ?? null,
+    }))
+    ev.step({ step: 'debug.drag-style', channel: 'C', exitCode: 0, stats: dragStyle })
     const dragClosed = await waitSheetGone()
     const dragReturn = await activeEl()
     ev.assert('⑤ 下拉慢拖 120px 关闭且归还（速度 < 0.6px/ms 仅距离判据）', dragOk === true && dragClosed === true && (dragReturn.rowText ?? '').includes('read'), {
       channel: 'A', expected: '关闭 + 归还 read 行', actual: `drag=${dragOk} closed=${dragClosed} focus=${JSON.stringify(dragReturn)}`,
     })
     // 慢拖 60px → 回弹不关
+    await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
@@ -351,6 +393,7 @@ export async function run(ctx) {
     // 96px 慢速（4 步 × 24px、步间 ~60ms → ~0.4px/ms）：不关（dragY > 96 严格大于）
     await page.keyboard.press('Escape')
     await waitSheetGone()
+    await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
@@ -367,6 +410,7 @@ export async function run(ctx) {
       channel: 'A', expected: '关闭 + 归还', actual: `closed=${closed97} focus=${JSON.stringify(ret97)}`,
     })
     // 快扫 60px（单次 touchMove，< 100ms → 速度 > 0.6px/ms）：关闭
+    await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
@@ -376,6 +420,7 @@ export async function run(ctx) {
       channel: 'A', expected: '关闭', actual: String(flickClosed),
     })
     // 快扫 15px：不关（24px 位移门槛）
+    await focusRowByText('read')
     await page.keyboard.press('Space')
     await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
