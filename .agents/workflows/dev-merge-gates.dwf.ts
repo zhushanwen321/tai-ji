@@ -292,7 +292,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-b6a25ded"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-a628e634"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -416,6 +416,17 @@ const GROWTH_CALIBRATE_PREFIX = "chore(test): calibrate growth snapshot";
 // test-growth-gate.mjs 输出协议（单源 = 门脚本，经 quality-gates 门记录 detail 字段透传）：
 // FAIL 且 detail 含此前缀行 = 需人工裁决类（首见包/零转非零），短路不进 fixer
 const NEEDS_HUMAN_RE = /^needs-human: /;
+// run-unit-tests.mjs（CPU 预算判定 runner）环境态失败特征行（单源 = runner 输出协议，
+// 经 test-suite 门 detail 透传）。FAIL 门 detail 含任一特征 = 失败主体在 runner 层，
+// 不派 gate fixer（短路交人工）：① 挂死兜底触发 = 整轮无进展被杀（真死锁或资源饿死，
+// fixer 无法区分且乱改产品代码风险高）；② 撕裂态 = 子进程被杀后报告缺失（总账失真，
+// 修复无对象）；③ CPU 超预算 = 性能门禁失败，唯一出路是优化测试或用户裁决调预算
+// （CPU_BUDGET_SECONDS 登记处禁 fixer 触碰——同 test-growth 基线纪律）。
+const RUNNER_ENV_FAIL_RES = [
+  /^\[unit\] 挂死兜底触发：/,
+  /^\[unit\] CPU 超预算：/,
+  /^\[unit\] CPU 核算不可判定/,
+];
 // skill 实体脚本（workspace 根共享 + worktree 内 symlink 即时生效，不入 git、无介质错速窗口）；
 // 缺失 = skill 实体损坏，fail-fast 不静默跳过
 const SMOKE_SCRIPT = ".agents/skills/dev-merge/scripts/pi-extension-smoke.mjs";
@@ -750,6 +761,27 @@ function growthNeedsHumanError(detail: string): Error {
       "test-growth 门 FAIL 且需人工裁决（needs-human）：",
       tailLines(detail, 20),
       `首见包/零转非零类超限不由 gate fixer 自动处置（自动放宽基线 = 防劣化门失效）。人工裁决后重新发起本 workflow；确需上调基线走校准轮（用户裁决，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头）。`,
+    ].join("\n"),
+  );
+}
+/** runner 环境态失败检测：FAIL 门 detail 逐行匹配特征正则，命中返回门名（不命中返回 null）。 */
+function runnerEnvFailGate(json: GatesJsonResult | null): string | null {
+  for (const g of failGateRecords(json)) {
+    const detail = nonEmptyStr(g.detail);
+    if (detail !== "" && detail.split("\n").some((l) => RUNNER_ENV_FAIL_RES.some((re) => re.test(l)))) {
+      return String(g.name ?? "?");
+    }
+  }
+  return null;
+}
+/** runner 环境态短路文案（不烧 fixer 轮）：挂死兜底/撕裂态人工重跑看复现；CPU 超预算
+ *  唯一出路 = 优化测试（重构活）或用户裁决调 CPU_BUDGET_SECONDS（登记处禁自动放宽）。 */
+function runnerEnvNeedsHumanError(gateName: string, detail: string): Error {
+  return new Error(
+    [
+      `test 门 FAIL 且为 runner 环境态（门 ${gateName} detail 含 run-unit-tests 特征行）：`,
+      tailLines(detail, 20),
+      "环境态失败不由 gate fixer 处置（修复主体在 runner 层或需用户裁决）：挂死兜底触发/撕裂态 = 人工重跑看是否复现（复现 = 真死锁再定位；不复现 = 负载饿死环境态）；CPU 超预算 = 优化测试更快/更少，调 CPU_BUDGET_SECONDS 须用户裁决（登记处 scripts/run-unit-tests.mjs）。处置后重新发起本 workflow。",
     ].join("\n"),
   );
 }
@@ -1362,6 +1394,13 @@ async function main(): Promise<Record<string, unknown>> {
       } else {
         lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
         roundFailGateNames.push(`第 ${round} 轮 FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
+      }
+      // runner 环境态失败短路（先于 fixer 派发，含最后一轮）：test 门 detail 含 run-unit-tests
+      // 环境态特征行 = 失败主体在 runner 层，fixer 修代码无意义或被禁止——同 test-growth
+      // needs-human 同款整轮短路交人工，不烧 fixer 轮。
+      const envGate = runnerEnvFailGate(lastJson);
+      if (envGate !== null) {
+        throw runnerEnvNeedsHumanError(envGate, nonEmptyStr(failGateRecords(lastJson).find((g) => String(g.name ?? "?") === envGate)?.detail));
       }
       if (round === MAX_GATE_ROUNDS) break;
       // 机械防放宽基线：fixer 发起前锁 HEAD（残留统一提交入库后核查区间内快照提交）
