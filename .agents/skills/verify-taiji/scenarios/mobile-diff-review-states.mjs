@@ -174,16 +174,25 @@ export async function run(ctx) {
     await protocol.send(sid, '第一轮：相对路径改代码（p0-t2b）')
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 180_000 })
     ev.step({ step: 'round1.turn', channel: 'B', exitCode: 0, stats: {} })
+    // file_changes 帧晚于 turn 收尾到达，落帧会重渲过程卡（帧序敏感家族，见 docs/todo/mobile-changeset-card-history-reload.md）
+    // ——先等变更集卡在场（帧已落地）再展开聚合，避免展开后即被晚到帧重挂载折叠（① 约 50% 竞态的根因）
+    await pollVisible(page(), 'change-set-card', { timeoutMs: 20_000 })
     await ensureAggExpanded({ turn: 1, probe: 'edit' })
 
-    // 首次打开偶发静默级联（渲染滞后竞态）——读不到 diff 态即关一次重开
-    await openToolDiff('edit')
-    let state1 = (await bodyText('diff-review-state')) ?? ''
-    if (state1 === '') {
-      await clickTestid('diff-review-close')
-      await waitSheetGone()
-      await openToolDiff('edit')
+    // 重渲竞态兜底（条件重试，无盲等）：展开/打开链任何一环被晚到帧打断，读到空态即整链重来
+    let state1 = ''
+    for (let attempt = 0; attempt < 4 && state1 === ''; attempt += 1) {
+      try {
+        if ((await page().locator('[data-testid="agg-tool-row"]').filter({ hasText: 'edit' }).count()) === 0) {
+          await ensureAggExpanded({ turn: 1, probe: 'edit' })
+        }
+        await openToolDiff('edit')
+      } catch { /* 单链失败（locator 超时/点击落空）→ 条件重试 */ }
       state1 = (await bodyText('diff-review-state')) ?? ''
+      if (state1 === '') {
+        try { await clickTestid('diff-review-close') } catch { /* Sheet 未开则跳过 */ }
+        await waitSheetGone()
+      }
     }
     const diag1 = await page().evaluate(() => ({
       toolRows: document.querySelectorAll('[data-testid="agg-tool-row"]').length,
