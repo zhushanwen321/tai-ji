@@ -883,7 +883,7 @@ def main() -> None:
             )
             verdict = "fail"
         report[pkg] = entry
-        pool_txt = (f" [池内轨道 {len(pool_entries)} 文件 {sum(e['executable'] for e in pool_entries)} 行退出分母]"
+        pool_txt = (f" [池内轨道 {len(pool_entries)} 文件 {sum(e['executable'] for e in pool_entries)} 行已并入分母]"
                     if pool_entries else "")
         print(f"  {entry['status']:<4} {pkg}: 增量 {pct:.1f}% ({covered}/{total} 可执行新增行){pool_txt} {overall}")
 

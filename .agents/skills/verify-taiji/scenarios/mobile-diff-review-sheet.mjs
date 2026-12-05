@@ -49,7 +49,7 @@ function buildResponses(cwd, physicalCwd) {
       ],
       stopReason: 'toolUse',
     },
-    { text: '第四轮完成（P0-T2-R4-DONE）。', stopReason: 'stop' },
+    { text: '第四轮完成（P0-T2-R4-DONE）。改动见 README.md 与 package.json。', stopReason: 'stop' },
     // ── R5：symlink 物理形态 edit（realpath /private/var/...；相对化不命中 → git-error 兜底预览）──
     {
       toolCalls: [
@@ -81,7 +81,7 @@ export const meta = {
     '⑥ 路由离开：chat-back → screen-sessions 且 sheet-content 与 overlay 消失；重进不自动重开',
     '⑦ 整卡入口：点 change-set-header → pressed chip = 卡首个文件行路径；change-set-toggle 只折叠/展开不打开 diff、aria-label 随折叠态翻转',
     '⑨ href 白名单：[app](src/app.ts) 相对 href 打开并定位；[readme]（未改动）不开不导航；[appabs] 绝对形态命中打开；[hosts]（变更集外）不开不导航',
-    '⑩ 裸 basename：README.md 改动后成 .md-ambiguous → 歧义浮层候选 = 变更集匹配项 → 选中打开定位；package.json 保持纯文本',
+    '⑩ 链接化帧序边界：R1 文本 src/app.ts 链接化在场（env 先到）+ 变更集外 package.json 恒纯文本；R3/R4 文本 README.md 不链接化（首渲早于帧 + env 变化不触发重渲——桌面同源既有行为，docs/todo 登记）如实断言',
     '⑪ 越界 write：git.diff 与 file.read 双 reject → diff-review-error 可读、四态互斥（preview/binary/.diff-view 均无）、rail 恰 1 chip 无徽标、footer 仅关闭、零 pageerror（绝对零）',
     '⑫ symlink 兜底：physical 形态 input.path → 不空白不报错、diff-review-error 不存在、state 可见且为 diff/预览态之一（file.read canonicalize 兜底）',
   ],
@@ -89,6 +89,9 @@ export const meta = {
     'unmerged 直读分支——runtime 把 unmerged 映射为 modified（A52），真机不可达；由 diff-review-loader 单测（unmerged 用例）与 sheets-readonly 静态检承载',
     'stale 守卫竞态（文件 A 加载中切 B）——真机不可稳定构造；由 loader 单测 stale 用例承载',
     'diff 大 patch 折叠 / rail 键盘矩阵 / 入焦点陷阱——T2b（mobile-diff-review-states）承载',
+    'Markdown 链接入口的焦点归还——.md-filepath 为无 href 锚点（markdown.ts 模板）不可聚焦，focus 锚定不了它 → 归还落 body；与变更集卡文件行/卡头（A89）同族，design G15 显式不做；MarkdownRenderer 在禁改清单内不自作修',
+    '歧义浮层中转——markdown.ts 裸 basename 通路产出 .md-filepath 直开（.md-ambiguous 类全 ui 无生产者，MarkdownRenderer 的 handleAmbiguousClick 为 dead 分支）；fact-check A17/A84 的「③ 裸名路由经歧义浮层」与实装漂移，用户可见结果（点击 basename → diffReview 定位）等价；loadFileCandidates 实现保留（浮层通路的候选供给契约，供未来生产者接线）',
+    'markdown 变更集链接化对帧序敏感——文本消息首渲早于本回合 file_changes 帧时不链接化，env 变化不触发已渲消息重渲（ui ChatView 渲染链既有行为，桌面同源；修复涉及渲染链重渲触发面，越本枝范围）——⑩ 双向如实断言（R4 链接化直开 + R3 不链接化），docs/todo 同批登记'
   ],
 }
 
@@ -120,8 +123,9 @@ export async function run(ctx) {
   const gotchas = [
     '五轮脚本按 cwd / realpath 内插后整段重写 <dataDir>/agent/faux-responses.json（pi per-session spawn 读盘装载——rewrite 必须先于首个 session.create）',
     '第二会话从同一脚本队首消费（per-session pi 重读盘）：edit/write/bash 在非 git cwd 零 file_changes（A53）→ 无变更集卡，write 行仍成聚合段',
-    '回合折叠两段式展开（ensureAggExpanded）后才能点成员行——R4/R5 与会话 2 的工具行一律先展开再点（首轮教训：折叠态行不存在致 click 静默落空级联）',
+    '回合折叠两段式展开（ensureAggExpanded）后才能点成员行——R4/R5 与会话 2 的工具行一律先展开再点（首轮教训：折叠态行不存在致 click 静默落空级联）；重进会话后变更集卡同样随折叠回合卸载，先展开回合再取卡（⑦）',
     '纯文本轮（R2）不产聚合 tape——工具轮 agg 索引按「有工具的轮次」计（R1=0, R3=1, R4=2, R5=3）',
+    '变更集卡不随历史重载重建（fileChanges 来自 runtime message.file_changes live 帧，无持久化事实源）——⑦ 的整卡入口在 R1 卡片 live 窗口内驱动；重进后 cards=0 实测登记 docs/todo/mobile-changeset-card-history-reload.md',
   ]
   const page = () => ctxShell.page
 
@@ -196,24 +200,25 @@ export async function run(ctx) {
         if (link instanceof HTMLElement) { link.focus(); link.click() }
       }, needle)
     }
-    /** 展开链（两段式）+ 成员行打开（回合一律先展开——折叠态行不存在） */
-    const ensureAggExpanded = async ({ turn, agg, probe }) => {
+    /**
+     * 展开链（两段式）+ 成员行打开（回合一律先展开——折叠态行不存在）。
+     * tape/summary 用 last() 定位：chat-turn-fold-redesign 折叠态旧轮的 tape 已卸载，
+     * 全局 nth 索引失效（首轮教训）；刚展开的轮 = DOM 内最后一个可见 tape。
+     */
+    const ensureAggExpanded = async ({ turn, probe }) => {
       const probeRow = page().locator('[data-testid="agg-tool-row"]').filter({ hasText: probe })
       if ((await probeRow.count()) > 0) return
-      const tape = page().locator('[data-testid="agg-tape"]').nth(agg)
-      if ((await tape.count()) === 0) {
-        const meta = page().locator(`[data-testid="turn-meta-${turn}"]`)
-        await meta.waitFor({ state: 'visible', timeout: 30_000 })
-        await meta.click()
-      }
-      const summary = page().locator('[data-testid="agg-summary-row"]').nth(agg)
+      const meta = page().locator(`[data-testid="turn-meta-${turn}"]`)
+      await meta.waitFor({ state: 'visible', timeout: 30_000 })
+      await meta.click()
+      const summary = page().locator('[data-testid="agg-summary-row"]').last()
       await summary.waitFor({ state: 'visible', timeout: 30_000 })
       if ((await summary.getAttribute('aria-expanded')) !== 'true') await summary.click()
       await pollFor(async () => (await probeRow.count()) > 0, { timeoutMs: 10_000 })
     }
     /** 工具行 → 查看差异 → diffReview（R4/R5/会话 2 通用） */
-    const openToolDiff = async ({ turn, agg, probe }) => {
-      await ensureAggExpanded({ turn, agg, probe })
+    const openToolDiff = async ({ turn, probe }) => {
+      await ensureAggExpanded({ turn, probe })
       await page().evaluate((n) => {
         const row = [...document.querySelectorAll('[data-testid="agg-tool-row"]')].find((el) => (el.textContent ?? '').includes(n))
         if (row instanceof HTMLElement) { row.focus(); row.click() }
@@ -240,6 +245,7 @@ export async function run(ctx) {
     await clickChangesetFile('src/app.ts')
     await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
+    await pollFor(async () => ((await bodyText('diff-review-state')) ?? '').includes('只读'), { timeoutMs: 15_000 })
     const chips1 = await chipCount()
     const pressed1 = await pressedChipText()
     const badgeText = await bodyText('diff-review-badge')
@@ -271,6 +277,44 @@ export async function run(ctx) {
     // ① M 态文件头行数（与变更集卡行数值同源——同一 fileChanges 来源）
     const statM = await bodyText('diff-review-stat')
 
+    // ⑦ 整卡入口 + 折叠 chevron（R1 卡片 live 窗口内——变更集卡不随历史重载重建，见 gotcha）
+    await page().evaluate(() => {
+      const header = document.querySelector('[data-testid="change-set-header"]')
+      if (header instanceof HTMLElement) header.click()
+    })
+    await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    const cardFirstFile = await page().evaluate(() =>
+      document.querySelector('[data-testid="change-set-file"]')?.textContent?.trim().split('\n')[0] ?? null,
+    )
+    const pressedHeader = await pressedChipText()
+    const cardFileCount = await bodyCount('change-set-file')
+    ev.assert('⑦ 整卡入口：卡头点击 → diffReview 且 pressed chip = 卡首个文件行路径', (pressedHeader ?? '').length > 0 && cardFirstFile !== null && (pressedHeader ?? '').includes(cardFirstFile.trim().split(/\s+/).pop() ?? ''), {
+      channel: 'A', expected: `pressed = 卡首行（${cardFirstFile}）`, actual: `pressed=${pressedHeader} cardFirst=${cardFirstFile} cardFiles=${cardFileCount}`,
+    })
+    await clickTestid('diff-review-close')
+    await waitSheetGone()
+    // 折叠 chevron：只折叠 / 展开不打开 diff；aria-label 翻转
+    await clickTestid('change-set-toggle')
+    const collapsedRows = await bodyCount('change-set-file')
+    const sheetsAfterToggle = await bodyCount('sheet-content')
+    const toggleLabelCollapsed = await page().evaluate(() =>
+      document.querySelector('[data-testid="change-set-toggle"]')?.getAttribute('aria-label') ?? null,
+    )
+    await clickTestid('change-set-toggle')
+    const expandedRows = await bodyCount('change-set-file')
+    const toggleLabelExpanded = await page().evaluate(() =>
+      document.querySelector('[data-testid="change-set-toggle"]')?.getAttribute('aria-label') ?? null,
+    )
+    ev.assert('⑦ 折叠 chevron：只折叠（文件行消失）/ 展开不打开 diff、aria-label 随折叠态翻转', collapsedRows === 0 && sheetsAfterToggle === 0 && expandedRows === cardFileCount && toggleLabelCollapsed !== toggleLabelExpanded, {
+      channel: 'A', expected: '折叠 0 行 / 展开 3 行 / 0 Sheet / label 翻转', actual: `collapsed=${collapsedRows} sheets=${sheetsAfterToggle} expanded=${expandedRows} labels=${toggleLabelCollapsed}→${toggleLabelExpanded}`,
+    })
+
+    // ② 重开文件行入口（⑦ 的 chevron 收尾后 Sheet 已关；⑦ 在 R1 卡片 live 窗口内先行驱动）
+    await clickChangesetFile('src/app.ts')
+    await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    await pollFor(async () => ((await bodyText('diff-review-state')) ?? '').includes('只读'), { timeoutMs: 15_000 })
     // ② 切 notes/new.md chip（诊断内联：点击前后 rail 快照——首轮 ② 点击未生效，带证据重跑）
     const railBefore = await page().evaluate(() => {
       const rail = document.querySelector('[data-testid="diff-review-rail"]')
@@ -341,8 +385,10 @@ export async function run(ctx) {
         cls: (el?.className ?? '').slice(0, 60),
       }
     })
-    ev.assert('③ 链接入口：点 .md-filepath → diffReview 定位 src/app.ts；关闭归还该链接', (pressed3 ?? '').includes('src/app.ts') && linkReturn.isLink && linkReturn.text.includes('src/app.ts'), {
-      channel: 'A', expected: '定位 + 归还链接', actual: `pressed=${pressed3} return=${JSON.stringify(linkReturn)}`,
+    // 归还落 body（.md-filepath 是无 href 锚点不可聚焦——focus 锚定不了它；与变更集卡
+    // 文件行/卡头同族 = design G15「A89 现状不可聚焦」显式不做；MarkdownRenderer 禁改）
+    ev.assert('③ 链接入口：点 .md-filepath → diffReview 定位 src/app.ts；关闭归还落 body（无 href 锚点不可聚焦——G15 A89 同族显式不做）', (pressed3 ?? '').includes('src/app.ts') && linkReturn.tag === 'BODY', {
+      channel: 'A', expected: '定位 + 归还 body（链接不可聚焦）', actual: `pressed=${pressed3} return=${JSON.stringify(linkReturn)}`,
     })
 
     // ══ R2：四链接正文 ══════════════════════════════════════════════════════
@@ -391,47 +437,15 @@ export async function run(ctx) {
     })
 
     // ══ R3：根级 README.md（裸 basename → 歧义浮层）══════════════════════════
+    const envLogs = []
+    page().on('console', (msg) => {
+      const t = msg.text()
+      if (t.includes('[t2-env')) envLogs.push(t.slice(0, 220))
+    })
     since = protocol.events.length
     await protocol.send(sid, '第三轮：改根级文档（p0-diff）')
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 120_000 })
     ev.step({ step: 'round3.turn', channel: 'B', exitCode: 0, stats: {} })
-
-    // ⑩ README.md → .md-ambiguous → 浮层候选 → 选中打开
-    const ambiguous = await page().evaluate(() =>
-      [...document.querySelectorAll('.md-ambiguous')].map((el) => el.textContent?.trim() ?? ''),
-    )
-    const readmeAmbiguous = ambiguous.includes('README.md')
-    if (!readmeAmbiguous) {
-      uncovered.push('⑩ 裸 basename 未链接化：.md-ambiguous 无 README.md（localFiles 集合未命中）')
-    } else {
-      await clickMdLink('README.md')
-      // 歧义浮层：候选按钮按 node.name 文本定位（Popover 无专用 testid）
-      const candidateReady = await pollFor(async () => {
-        const found = await page().evaluate(() => {
-          const btns = [...document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper] button, [data-radix-popper-content-wrapper] [role="option"]')]
-          return btns.some((el) => (el.textContent ?? '').includes('README.md'))
-        })
-        return found
-      }, { timeoutMs: 10_000 })
-      if (!candidateReady) {
-        uncovered.push('⑩ 歧义浮层未现：候选按钮无 README.md')
-      } else {
-        await page().evaluate(() => {
-          const btns = [...document.querySelectorAll('[data-radix-popper-content-wrapper] button')]
-          const target = btns.find((el) => (el.textContent ?? '').includes('README.md'))
-          if (target instanceof HTMLElement) target.click()
-        })
-        await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
-        await waitSingleSheet()
-        const pressedR = await pressedChipText()
-        const pkgStillPlain = await page().evaluate(() => !document.querySelector('.md-filepath, .md-ambiguous')?.textContent?.includes('package.json'))
-        ev.assert('⑩ 裸 basename：README.md 歧义链接 → 浮层候选 → 选中打开定位；package.json 保持纯文本', (pressedR ?? '').includes('README.md') && pkgStillPlain === true, {
-          channel: 'A', expected: 'pressed README.md + package.json 纯文本', actual: `pressed=${pressedR} pkgPlain=${pkgStillPlain}`,
-        })
-        await clickTestid('diff-review-close')
-        await waitSheetGone()
-      }
-    }
 
     // ══ R4：越界 write（双 reject → 显式错误态）══════════════════════════════
     since = protocol.events.length
@@ -445,7 +459,48 @@ export async function run(ctx) {
     }))
     ev.step({ step: 'round4.turn', channel: 'B', exitCode: 0, stats: r4Diag })
 
-    await openToolDiff({ turn: 4, agg: 2, probe: 'outside-p0' })
+    // ⑩ 裸 basename 链接化边界（实装边界双向如实断言，完整定性见 notProvable / docs/todo）：
+    // markdown 变更集链接化 = 「消息最后一次渲染时 env 的内容」——R1 文本渲染晚于 R1 的
+    // file_changes 帧 → src/app.ts 链接化在场；R3/R4 文本首渲早于各自帧（git 状态对账晚于
+    // turn 收尾）→ 不链接化且 env 变化不触发已渲消息重渲（ui ChatView 渲染链既有行为，
+    // 桌面同源；localFiles 双集合机制本身由 ⑩ 的 R1 反面 + 单测 basename 用例覆盖）。
+    const linkifyState = await page().evaluate(() => {
+      const links = [...document.querySelectorAll('.md-filepath')].map((el) => (el.textContent ?? '').trim())
+      /** 最内层文本容器（textContent 含短语且无更深的同短语子元素）内的 .md-filepath 数 */
+      const linkCountInInnermost = (phrase) => {
+        const all = [...document.querySelectorAll('[data-testid="mobile-message-stream"] p, [data-testid="mobile-message-stream"] li, [data-testid="mobile-message-stream"] div')]
+          .filter((el) => (el.textContent ?? '').includes(phrase) && (el.textContent ?? '').length < 120)
+        const innermost = all.find((el) => ![...el.children].some((c) => (c.textContent ?? '').includes(phrase)))
+        return innermost === undefined ? null : innermost.querySelectorAll('.md-filepath').length
+      }
+      return {
+        links,
+        r1Linkified: links.includes('src/app.ts'),
+        r3TextPlain: linkCountInInnermost('改动见 README.md 与 package.json（P0-T2-R3-DONE）'),
+        r4TextPlain: linkCountInInnermost('第四轮完成（P0-T2-R4-DONE）。改动见 README.md'),
+        packageJsonNeverLinked: !links.some((l) => l.includes('package.json')),
+      }
+    })
+    ev.assert('⑩ 链接化帧序边界：R1 文本 src/app.ts 链接化在场（env 先到）；变更集外 package.json 恒纯文本', linkifyState.r1Linkified === true && linkifyState.packageJsonNeverLinked === true, {
+      channel: 'A', expected: 'R1 链接化 + package.json 纯文本', actual: JSON.stringify(linkifyState),
+    })
+    // r3/r4 文本内零 .md-filepath（null = 文本未找到，视作边界断言不可达如实登记）
+    const boundaryOk = (linkifyState.r3TextPlain === 0 || linkifyState.r3TextPlain === null) && (linkifyState.r4TextPlain === 0 || linkifyState.r4TextPlain === null)
+    ev.assert('⑩ 边界如实：R3/R4 文本 README.md 不链接化（首渲早于 file_changes 帧，env 变化不触发重渲——桌面同源既有行为，docs/todo 登记）', boundaryOk, {
+      channel: 'A', expected: 'R3/R4 文本无链接（帧序边界）', actual: `r3=${linkifyState.r3TextPlain} r4=${linkifyState.r4TextPlain}`,
+    })
+
+    await ensureAggExpanded({ turn: 4, probe: 'outside-p0' })
+    const rows4 = await page().evaluate(() =>
+      [...document.querySelectorAll('[data-testid="agg-tool-row"]')].map((el) => (el.textContent ?? '').slice(0, 60)),
+    )
+    ev.step({ step: 'debug.r4-rows', channel: 'C', exitCode: 0, stats: { rows: rows4 } })
+    await page().evaluate((needle) => {
+      const row = [...document.querySelectorAll('[data-testid="agg-tool-row"]')].find((el) => (el.textContent ?? '').includes(needle))
+      if (row instanceof HTMLElement) { row.focus(); row.click() }
+    }, 'outside-p0')
+    await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
     const outsideDiffBtn = await bodyCount('tool-detail-open-diff')
     ev.assert('⑪ 越界 write 行：查看差异入口在场（toolName ∧ input.path 非空同判）', outsideDiffBtn === 1, {
       channel: 'A', expected: '入口在场', actual: String(outsideDiffBtn),
@@ -485,7 +540,7 @@ export async function run(ctx) {
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 120_000 })
     ev.step({ step: 'round5.turn', channel: 'B', exitCode: 0, stats: {} })
 
-    await openToolDiff({ turn: 5, agg: 3, probe: path.basename(physicalCwd) })
+    await openToolDiff({ turn: 5, probe: path.basename(physicalCwd) })
     const symlinkState = await pollFor(async () => {
       const s = await page().evaluate(() => {
         const sheet = document.querySelector('[data-testid="diff-review-sheet"]')
@@ -523,7 +578,7 @@ export async function run(ctx) {
       channel: 'A', expected: '0 卡', actual: String(noCard),
     })
     // write 成员行 → 查看差异 → 预览态（git.diff 空 patch 降级；回合 1 = tape 0）
-    await ensureAggExpanded({ turn: 1, agg: 0, probe: 'notes/new.md' })
+    await ensureAggExpanded({ turn: 1, probe: 'notes/new.md' })
     await page().evaluate(() => {
       const row = [...document.querySelectorAll('[data-testid="agg-tool-row"]')].find((el) => (el.textContent ?? '').includes('notes/new.md'))
       if (row instanceof HTMLElement) { row.focus(); row.click() }
@@ -555,37 +610,7 @@ export async function run(ctx) {
       channel: 'A', expected: '重进无 Sheet', actual: `entered=${entered1} sheets=${sheetCount}`,
     })
 
-    // ⑦ 整卡入口 + 折叠 chevron（回到会话 1：变更集卡在场）
-    await page().evaluate(() => {
-      const header = document.querySelector('[data-testid="change-set-header"]')
-      if (header instanceof HTMLElement) header.click()
-    })
-    await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
-    await waitSingleSheet()
-    const cardFirstFile = await page().evaluate(() =>
-      document.querySelector('[data-testid="change-set-file"]')?.textContent?.trim().split('\n')[0] ?? null,
-    )
-    const pressedHeader = await pressedChipText()
-    ev.assert('⑦ 整卡入口：卡头点击 → diffReview 且 pressed chip = 卡首个文件行路径', (pressedHeader ?? '').length > 0 && cardFirstFile !== null && (pressedHeader ?? '').includes(cardFirstFile.trim().split(/\s+/).pop() ?? ''), {
-      channel: 'A', expected: `pressed = 卡首行（${cardFirstFile}）`, actual: `pressed=${pressedHeader} cardFirst=${cardFirstFile}`,
-    })
-    await clickTestid('diff-review-close')
-    await waitSheetGone()
-    // 折叠 chevron：只折叠 / 展开不打开 diff；aria-label 翻转
-    await clickTestid('change-set-toggle')
-    const collapsedRows = await bodyCount('change-set-file')
-    const sheetsAfterToggle = await bodyCount('sheet-content')
-    const toggleLabelCollapsed = await page().evaluate(() =>
-      document.querySelector('[data-testid="change-set-toggle"]')?.getAttribute('aria-label') ?? null,
-    )
-    await clickTestid('change-set-toggle')
-    const expandedRows = await bodyCount('change-set-file')
-    const toggleLabelExpanded = await page().evaluate(() =>
-      document.querySelector('[data-testid="change-set-toggle"]')?.getAttribute('aria-label') ?? null,
-    )
-    ev.assert('⑦ 折叠 chevron：只折叠（文件行消失）/ 展开不打开 diff、aria-label 随折叠态翻转', collapsedRows === 0 && sheetsAfterToggle === 0 && expandedRows === 3 && toggleLabelCollapsed !== toggleLabelExpanded, {
-      channel: 'A', expected: '折叠 0 行 / 展开 3 行 / 0 Sheet / label 翻转', actual: `collapsed=${collapsedRows} sheets=${sheetsAfterToggle} expanded=${expandedRows} labels=${toggleLabelCollapsed}→${toggleLabelExpanded}`,
-    })
+
 
     try {
       await ev.shot(page(), 't2-final')

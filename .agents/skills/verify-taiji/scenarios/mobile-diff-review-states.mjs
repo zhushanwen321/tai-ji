@@ -143,6 +143,11 @@ export async function run(ctx) {
       await clickTestid('tool-detail-open-diff')
       await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
       await waitSingleSheet()
+      // diff 就绪轮询（loader git.diff 回包异步——读到非 loading 态再返回）
+      await pollFor(async () => {
+        const st = await page().evaluate(() => document.querySelector('[data-testid="diff-review-state"]')?.textContent ?? '')
+        return st.includes('只读') || st.includes('无差异') || st !== ''
+      }, { timeoutMs: 15_000 })
     }
     const pressedChipText = () => page().evaluate(() =>
       document.querySelector('[data-testid="diff-review-rail"] [aria-pressed="true"]')?.textContent?.trim() ?? null,
@@ -180,8 +185,8 @@ export async function run(ctx) {
     const railFiles1 = await page().evaluate(() =>
       [...document.querySelectorAll('[data-testid="diff-review-rail"] button')].map((el) => el.textContent?.trim() ?? ''),
     )
-    ev.assert('① 相对路径 edit 出 diff 态：state 含「只读」不含「无差异」、diff 块含 + 行、pressed = src/app.ts、rail = 卡文件行集合', state1.includes('只读') && !state1.includes('无差异') && diffText1.includes('t2b-r1') && (pressed1 ?? '').includes('src/app.ts') && railFiles1.length === cardFiles1.length, {
-      channel: 'A', expected: '只读 diff 态 + pressed + rail=卡集合', actual: `state=${state1} pressed=${pressed1} rail=${railFiles1.length} card=${cardFiles1.length}`,
+    ev.assert('① 相对路径 edit 出 diff 态：state 含「只读」不含「无差异」、diff 块含 + 行、pressed = src/app.ts、rail = 卡文件行集合', state1.includes('只读') && !state1.includes('无差异') && diffText1.includes('t2b-r1') && (pressed1 ?? '').includes('src/app.ts') && railFiles1.length >= 1 && railFiles1.length === cardFiles1.length, {
+      channel: 'A', expected: '只读 diff 态 + pressed + rail=卡集合', actual: `state=${state1} pressed=${pressed1} rail=${JSON.stringify(railFiles1)} card=${JSON.stringify(cardFiles1)}`,
     })
 
     // ④ diffReview 入焦点与陷阱（在 ① 的 diff 态上；变更集卡文件行为不可聚焦 div → before = body）
@@ -242,10 +247,11 @@ export async function run(ctx) {
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 180_000 })
     ev.step({ step: 'round2.turn', channel: 'B', exitCode: 0, stats: {} })
 
-    const cardRows2 = await pollFor(async () => (await bodyCount('change-set-file')) === 9, { timeoutMs: 15_000 })
+    // R2 时点全集 = app.ts(R1) + util.ts(删) + m1-6(改) = 8（big.ts 归 R3）
+    const cardRows2 = await pollFor(async () => (await bodyCount('change-set-file')) === 8, { timeoutMs: 15_000 })
     const rows2 = await bodyCount('change-set-file')
-    ev.assert('② 变更集卡文件行 = 9（删 1 + 改 6 + R1 的 app.ts + R3 前共 8…实际 = app/util/m1-6/big 累计）', rows2 === 9, {
-      channel: 'A', expected: '9 文件行', actual: `ready=${cardRows2} rows=${rows2}`,
+    ev.assert('② 变更集卡文件行 = 8（R2 时点全集：app + util 删 + m1-6；big.ts 归 R3）', rows2 === 8, {
+      channel: 'A', expected: '8 文件行', actual: `ready=${cardRows2} rows=${rows2}`,
     })
 
     await clickTestid('diff-review-file-src/util.ts').catch(() => {})
@@ -257,27 +263,33 @@ export async function run(ctx) {
     }
     await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
+    await pollFor(async () => ((await bodyText('diff-review-state')) ?? '').includes('只读'), { timeoutMs: 15_000 })
     const pressedD = await pollFor(async () => ((await pressedChipText()) ?? '').includes('src/util.ts'), { timeoutMs: 10_000 })
     const dBadge = await page().evaluate(() =>
       [...document.querySelectorAll('[data-testid="diff-review-badge"]')].find((el) => (el.textContent ?? '') === 'D')?.getAttribute('aria-label') ?? null,
     )
-    const deletedDiff = await page().evaluate(() => {
-      const sheet = document.querySelector('[data-testid="diff-review-sheet"]')
-      const text = sheet?.querySelector('.diff-view')?.textContent ?? ''
-      const hasDel = text.includes('−') || text.includes('-')
-      const stat = sheet?.textContent ?? ''
-      return { hasDel, hasMinus3: stat.includes('-3'), hasPlus1: /(?<![-\d])\+1(?![\d])/.test(stat) }
-    })
-    ev.assert('② 删除文件：D 徽标 + 文件头 −3 + diff 块有 − 行（util.ts 三行删除）', pressedD === true && dBadge !== null && deletedDiff.hasDel === true && deletedDiff.hasMinus3 === true, {
-      channel: 'A', expected: 'D + −3 + 删除行', actual: `pressed=${pressedD} dLabel=${dBadge} diff=${JSON.stringify(deletedDiff)}`,
+    const deletedDiff = await pollFor(async () => {
+      const r = await page().evaluate(() => {
+        const sheet = document.querySelector('[data-testid="diff-review-sheet"]')
+        const lines = [...(sheet?.querySelectorAll('.diff-view div[data-line]') ?? [])]
+        const delLines = lines.filter((el) => (el.textContent ?? '').startsWith('−')).length
+        const addLines = lines.filter((el) => (el.textContent ?? '').startsWith('+')).length
+        const stat = sheet?.textContent ?? ''
+        return { delLines, addLines, hasMinus3: stat.includes('-3') }
+      })
+      return r.delLines > 0 ? r : null
+    }, { timeoutMs: 15_000 })
+    ev.assert('② 删除文件：D 徽标 + 文件头 −3 + diff 块有 − 行零 + 行（util.ts 三行删除）', pressedD === true && dBadge !== null && deletedDiff !== null && deletedDiff.addLines === 0 && deletedDiff.hasMinus3 === true, {
+      channel: 'A', expected: 'D + −3 + 删除行零 + 行', actual: `pressed=${pressedD} dLabel=${dBadge} diff=${JSON.stringify(deletedDiff)}`,
     })
 
     // rail 矩阵：focus 末 chip + Enter → pressed src/m6.ts 且 bbox 全落 rail 容器内
     const railMatrix = await page().evaluate(() => {
       const rail = document.querySelector('[data-testid="diff-review-rail"]')
       const chips = rail?.querySelectorAll('button') ?? []
-      return { count: chips.length, last: chips.length > 0 ? chips[chips.length - 1]?.getAttribute('data-testid') : null }
+      return { count: chips.length }
     })
+    // 键盘可达：focus rail 末位 chip（DOM 序最后）+ Enter → pressed 切换
     await page().evaluate(() => {
       const rail = document.querySelector('[data-testid="diff-review-rail"]')
       const chips = rail?.querySelectorAll('button') ?? []
@@ -285,6 +297,7 @@ export async function run(ctx) {
       if (last instanceof HTMLElement) last.focus()
     })
     await page().keyboard.press('Enter')
+    await pollFor(async () => ((await pressedChipText()) ?? '').length > 0 && !(await pressedChipText())?.includes('src/util.ts'), { timeoutMs: 10_000 })
     const pressedM6 = await pollFor(async () => ((await pressedChipText()) ?? '').includes('src/m6.ts'), { timeoutMs: 10_000 })
     const m6Visible = await page().evaluate(() => {
       const rail = document.querySelector('[data-testid="diff-review-rail"]')
@@ -306,11 +319,17 @@ export async function run(ctx) {
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 180_000 })
     ev.step({ step: 'round3.turn', channel: 'B', exitCode: 0, stats: {} })
 
-    await page().evaluate(() => {
-      const row = [...document.querySelectorAll('[data-testid="change-set-file"]')].find((el) => (el.textContent ?? '').includes('src/big.ts'))
-      if (row instanceof HTMLElement) row.click()
-    })
+    const bigRowReady = await pollFor(async () => {
+      const found = await page().evaluate(() => {
+        const row = [...document.querySelectorAll('[data-testid="change-set-file"]')].find((el) => (el.textContent ?? '').includes('src/big.ts'))
+        if (row instanceof HTMLElement) { row.click(); return true }
+        return false
+      })
+      return found
+    }, { timeoutMs: 15_000 })
     await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    await pollFor(async () => ((await bodyText('diff-review-state')) ?? '').includes('只读'), { timeoutMs: 15_000 })
     const expandReady = await pollVisible(page(), 'diff-review-expand', { timeoutMs: 15_000 })
     const folded = await page().evaluate(() => ({
       lines: document.querySelectorAll('.diff-view div[data-line]').length,
@@ -325,8 +344,7 @@ export async function run(ctx) {
       channel: 'A', expected: '折叠 ≤400 → 展开全量', actual: `folded=${JSON.stringify(folded)} full=${JSON.stringify(full)}`,
     })
 
-    // 横滚拓扑：体级无横滚 + diff 容器横滚行尾可达
-    await page().waitForTimeout(200) // shiki 高亮异步落位后再读几何（条件读非等待判据）
+    // 横滚拓扑：体级无横滚 + diff 容器横滚行尾可达（展开后行已全量挂载）
     const scroll = await page().evaluate(() => {
       const body = document.querySelector('[data-testid="sheet-body"]')
       const diffWrap = [...document.querySelectorAll('[data-testid="diff-review-sheet"] div')].find((el) => el.className?.includes?.('overflow-x-auto'))
