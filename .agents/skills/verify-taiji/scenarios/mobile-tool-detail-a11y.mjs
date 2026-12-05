@@ -340,16 +340,21 @@ export async function run(ctx) {
     })
 
     // ── ④ 归还不滚动（preventScroll）─────────────────────────────────────
+    // 判别形态（preventScroll 语义）：关闭前先把消息流滚到非零位置（触发行移出视口；
+    // 120 仅为滚离量，内容不足时取实际非零值），关闭且焦点归还后断言 scrollTop 保持该值
+    // 不变——归还 handler 若用裸 focus()（缺省把元素滚入视口），流会被滚回触发行，断言红
+    // （先关后置 0 再断 0 的旧形态对原生 focus 零判别力）。
+    const scrollTopBefore = await page.evaluate(() => {
+      const stream = document.querySelector('[data-testid="mobile-message-stream"]')
+      if (stream) stream.scrollTop = 120
+      return stream?.scrollTop ?? -1
+    })
     await page.keyboard.press('Escape')
     await waitSheetGone()
-    await page.evaluate(() => {
-      const stream = document.querySelector('[data-testid="mobile-message-stream"]')
-      if (stream) stream.scrollTop = 0
-    })
     const escAfterScroll = await activeEl()
     const scrollTopAfter = await page.evaluate(() => document.querySelector('[data-testid="mobile-message-stream"]')?.scrollTop ?? -1)
-    ev.assert('④ 归还不滚动：焦点回 read 行且消息流 scrollTop 保持 0（preventScroll）', (escAfterScroll.rowText ?? '').includes('read') && scrollTopAfter === 0, {
-      channel: 'A', expected: 'read 行 + scrollTop 0', actual: `focus=${JSON.stringify(escAfterScroll)} scrollTop=${scrollTopAfter}`,
+    ev.assert('④ 归还不滚动：焦点回 read 行且消息流 scrollTop 保持滚离非零值（preventScroll）', (escAfterScroll.rowText ?? '').includes('read') && scrollTopBefore > 0 && scrollTopAfter === scrollTopBefore, {
+      channel: 'A', expected: 'read 行 + scrollTop 保持滚离非零值', actual: `focus=${JSON.stringify(escAfterScroll)} scrollTopBefore=${scrollTopBefore} scrollTopAfter=${scrollTopAfter}`,
     })
     // 鼠标移出流区：scrollTop=0 后内容移到停留光标下会触发行 mouseenter → 悬停浮层
     // （后注册 DismissableLayer）截走最高层 Escape——后续 Esc 前一律先挪鼠标
