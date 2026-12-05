@@ -80,8 +80,8 @@ export const meta = {
   remoteAccess: {},
   faux: { responses: RESPONSES },
   provable: [
-    'A：S1 聊天页 ask 到达 → chat-ask-bar 可见且 form Sheet 自动弹（同一 evaluate：恰一份 open sheet-content + form-sheet-form-section）',
-    'A：model Sheet 在场时新 ask 到达不顶掉——单读恰一份 open sheet-content（内含 model-sheet-close）∧ 无 form-sheet-form-section ∧ 条可见；关 model 后单读 0 份 open sheet（同一事件不二次自动弹）；点条重开',
+    'A：S1 聊天页 ask 到达 → chat-ask-bar 可见且 form Sheet 自动弹（同一 evaluate：恰一份 open sheet-content + form-sheet-form-section）→ 取消终结（回合阻塞解除，第二回合前置）',
+    'A：model Sheet 在场时新回合 ask（第二回合）到达不顶掉——单读恰一份 open sheet-content（内含 model-sheet-close）∧ 无 form-sheet-form-section ∧ 条可见；关 model 后单读 0 份 open sheet（同一事件不二次自动弹）；点条重开',
     'A：Esc 关闭 ≠ 取消——单读 0 份 open sheet ∧ 条仍在 ∧ Composer 互斥隐藏；B：挂起表仍含该 requestId；点条重开同题（form-sheet-form-title 与首次相同）',
     'A：取消回传 null → 条与 pill 同帧归零（单读 Sheet 关 ∧ 条消失；列表页首读行 status 文本与 dot aria-label 均不含「待回答」）；B：挂起表清零 + history 工具结果 details.cancelled===true + 回合收尾',
     'A：已订阅会话 pill 同帧出现（列表页首读 status + dot aria 同含「待回答」）→ 点入作答提交 → 三事实同帧单读（Sheet 关 ∧ 条消失 ∧ 流内「已提交回答」）→ pill 首读归零；B：挂起表有→空',
@@ -99,6 +99,7 @@ export async function run(ctx) {
   const { protocol, ev, log, repo } = ctx
   const uncovered = []
   const gotchas = [
+    '①→② 过渡：① 的请求先取消终结（回合被 ask_user 阻塞时新消息无法开第二回合），② 的「新回合 ask」是取消后的第二回合——取消的机制断言由 ④ 在第二个请求上重证',
     '⑤ 重进同一会话不重弹 form Sheet：auto-open watch（App.vue pendingFormRequest 值变化沿）在同会话往返间值不变——重开走 chat-ask-bar 点击（条为入口，与 ③ 同一通路）；⑥⑦ 点入异会话（分区切换沿）仍自动弹',
     'A/B 的 faux 队列各自从文件头加载（per-pi-进程单队列），两会话首题同文——A/B 文本判别由行级隔离（答 A 后 A 行清 B 行仍在）与协议层（getPendingRequests 各 1）承担，form 标题断言只证「进入的是该会话自己的分区表单」',
     '行 pill 首读语义：pollFor 只等 screen-sessions 锚点可见，行状态在该锚点出现后的第一次 evaluate 内读取（不 poll 行文本变化）——证派生是响应式的、不靠二次轮询补算',
@@ -134,28 +135,31 @@ export async function run(ctx) {
     }
 
     // ── 装配：S1（①–⑤ 主载体）、S2（⑥，先进入一次再返回——订阅与分区保留）──
+    // 两会话先建齐再轮流进入/返回：行点击只能在列表页发生，装配顺序 = S1 进 → 返回 →
+    // S2 进 → 返回 → S1 重进（① 起点；S1「先打开过并返回列表」形态同时就位）。
     const created1 = await protocol.call('session.create', { cwd: repo, label: 'T3-S1-主载体' }, { timeoutMs: 120_000 })
     const sid1 = created1.session?.id
     if (!sid1) throw new Error('session.create 未返回 S1 sessionId')
     await protocol.subscribe(sid1)
-    const entered1 = await enterSession(shell, sid1)
-    ev.assert('A: S1 点入聊天页（待回答条与 pill 派生的活跃分区载体）', entered1, {
-      channel: 'A', expected: 'chat-screen 可见', actual: entered1 ? '在' : '30s 未现',
-    })
-    if (!entered1) {
-      uncovered.push('后续断言未驱动：S1 未切入聊天页')
-      return { uncovered, gotchas }
-    }
-
     const created2 = await protocol.call('session.create', { cwd: repo, label: 'T3-S2-列表页到达' }, { timeoutMs: 120_000 })
     const sid2 = created2.session?.id
     if (!sid2) throw new Error('session.create 未返回 S2 sessionId')
     await protocol.subscribe(sid2)
+    const entered1 = await enterSession(shell, sid1)
+    const back1 = entered1 ? await backToList(shell.page) : false
     const entered2 = await enterSession(shell, sid2)
     const back2 = entered2 ? await backToList(shell.page) : false
-    ev.assert('A: S2 先进入一次再返回列表（订阅与在场分区保留——⑥ 行 pill 的可达形态前提）', entered2 && back2, {
-      channel: 'A', expected: 'chat-screen 进入后 screen-sessions 回落', actual: `entered=${entered2} back=${back2}`,
+    ev.assert('A: 装配序：S1 进/返 + S2 进/返（订阅与在场分区保留——⑥ 行 pill 的可达形态前提）', entered1 && back1 && entered2 && back2, {
+      channel: 'A', expected: '两会话各一轮进入/返回', actual: `S1=${entered1}/${back1} S2=${entered2}/${back2}`,
     })
+    const reentered1 = await enterSession(shell, sid1)
+    ev.assert('A: S1 重进聊天页（① 的活跃分区载体）', reentered1, {
+      channel: 'A', expected: 'chat-screen 可见', actual: reentered1 ? '在' : '30s 未现',
+    })
+    if (!reentered1) {
+      uncovered.push('后续断言未驱动：S1 未切入聊天页')
+      return { uncovered, gotchas }
+    }
 
     // ── ① ask 到达：条 + form Sheet 自动弹（同一 evaluate 读齐）──
     let since = protocol.events.length
@@ -169,6 +173,17 @@ export async function run(ctx) {
       uncovered.push('① 未达成：form Sheet 未自动弹（后续 ②③④ 依赖该前提）')
       return { uncovered, gotchas }
     }
+
+    // ── ①→② 过渡：① 的请求取消终结（回合被 ask_user 阻塞时新消息无法开第二回合）──
+    await clickTestid(shell, 'form-sheet-form-cancel')
+    const factsT = await pollFor(async () => {
+      const f = await sheetFacts()
+      return f && f.openSheets === 0 && f.askBars === 0 ? f : null
+    }, { timeoutMs: 15_000 })
+    ev.assert('A: ①→② 过渡：取消终结后同帧收层（Sheet 关 ∧ 条消失）', factsT !== null, {
+      channel: 'A', expected: 'openSheets=0 ∧ askBars=0', actual: JSON.stringify(factsT),
+    })
+    await protocol.waitTurnEnd(sid1, { since, timeoutMs: 180_000 }).catch(() => null)
 
     // ── ② 有 Sheet 不顶掉 + 同一事件只开一次 ──
     await clickTestid(shell, 'chat-model-chip')
@@ -280,7 +295,8 @@ export async function run(ctx) {
     await clickTestid(shell, 'chat-ask-bar')
     const form5 = await pollVisible(shell, 'form-sheet-form-section', { timeoutMs: 10_000 })
     if (form5) {
-      await clickTestid(shell, 'form-sheet-option-Postgres')
+      // 第三轮 faux 题选项 = 继续/结束（QUESTION_3）；点击后提交门解锁再提交
+      await clickTestid(shell, 'form-sheet-option-继续')
       await clickTestid(shell, 'form-sheet-form-submit')
     }
     const notice5 = await pollTextIn(shell, 'mobile-message-stream', '已提交回答', { timeoutMs: 15_000 })

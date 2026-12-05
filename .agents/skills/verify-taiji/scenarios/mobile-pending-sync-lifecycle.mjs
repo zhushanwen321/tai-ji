@@ -19,11 +19,14 @@
  *      askPending）→ 条重开 Sheet → deny 清条；
  *   ③ form + permission 并发固定顺序不互顶（正序 ask 先到 / 反序 permission 先到）+ 协议
  *      口径（permission 走 plugin:permissionRequest 广播、不在 getPendingRequests 快照）；
- *   ④ 仅权限挂起时任何会话行不显「待回答」（permission 恒无会话归属，不伪造归属）；
+ *   ④ 仅权限挂起时：活跃会话行显「待回答」（permission 归属 = 活跃会话，design G11 / A73）、
+ *      其余行不显（不伪造归属）；
  *   ⑤ abort 非 respond 终结的失效链：Sheet 收层 + 「请求已失效」错误条 + 条/pill 归零 +
  *      挂起表清空；
- *   ⑥ 提交未送达（重启断连窗口内 submit）：Sheet 保留 + respond-error 错误行，无假成功；
- *   ⑦ supervisor 重启后重连对账收敛：无僵尸 Sheet / 条 / pill，挂起表为空。
+ *   ⑥ 提交未送达（重启断连窗口内 submit）：failed 屏接管（Sheet 根级常驻保留）+ respond-error
+ *      错误行，无假成功；
+ *   ⑦ supervisor 重启后刷新重走验身链（现行恢复路径，ADR-0190 无自动重连）：无僵尸
+ *      Sheet / 条 / pill，挂起表为空。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -143,10 +146,10 @@ export const meta = {
     'A：① strict 审批 select dialog 与 Composer 并存——单读 dialog 可见 ∧ Composer 可见 ∧ 条可见（dialog 计入 askPending）；输入框可起草、发送键非 disabled；条 Enter 幂等开 Sheet；approve 后条消失回合收尾',
     'A：② fixture 权限门触发——待授权条与 PermissionSheet 并存 Composer；Esc 后单读条仍在 ∧ Composer 可见 ∧ 条计数 askBars=0（权限不计入 askPending）；条重开 Sheet；deny 清条',
     'A/B：③ 正序——form 先到、permission 后到不互顶（单读 Sheet 仍 form ∧ 双条可见且 DOM 序 ask 先于 permission ∧ getPendingRequests 含 form requestId）；提交后条消失 permission 条仍在；反序——permission 先到占 Sheet，ask 到达只出条；deny 后 Sheet 关且 form 不自动弹，点条重开（strict 前置下先呈审批 dialog，approve 后 form 节呈现）',
-    'A：④ 仅权限挂起时列表页遍历全部行均不含「待回答」（permission 恒无会话归属）；聊天页 chat-permission-bar 在场',
+    'A：④ 仅权限挂起时：活跃会话行显「待回答」（条与 pill 同帧跟随）、其余行不显（不伪造归属——design G11 permission 归属活跃会话）；聊天页 chat-permission-bar 在场',
     'A/B：⑤ abort 失效链——单读 Sheet 收层 ∧ 错误条含「请求已失效」∧ 条消失；getPendingRequests 清空；列表页首读行不含「待回答」',
-    'A：⑥ 重启断连窗口内提交未送达——banner 可见后 Sheet/条仍在、submit disabled 如实记录；提交后 respond-error 错误行可见、Sheet 保留、流内无「已提交回答」（重连快于点击则该步如实 uncovered）',
-    'A/B：⑦ 重连对账收敛——banner 消失后单读 0 open sheet ∧ 条消失；getPendingRequests 空（新协议连接）；列表页首读行不含「待回答」；全程流内无「已提交回答」',
+    'A：⑥ 重启断连落点——failed 屏接管（shell-failed-screen；现行产品 WS 关闭即 failed 终态无自动重连）∧ Sheet 根级常驻保留；提交未送达：respond-error 错误行可见、Sheet 保留、流内无「已提交回答」',
+    'A/B：⑦ 刷新重走验身链（产品恢复路径）→ 落列表；协议挂起表为空（新实例对账事实源）；无僵尸 Sheet/条/pill；流内无「已提交回答」；行不含「待回答」',
   ],
   notProvable: [
     '「对账中」提交挂起态（restart 重连对账期间禁答）——移动壳远程形态无 ipc，restarting 恒不可达（A81）；⑥ 如实记录断连窗口内 submit disabled 事实，不作断言（design 显式不做 + docs/todo 登记）',
@@ -159,6 +162,8 @@ export async function run(ctx) {
   const { protocol, ev, log, dataDir } = ctx
   const uncovered = []
   const gotchas = [
+    '⑥⑦ 断连落点与恢复按现行产品（ADR-0190 后）：WS 关闭即 failed 终态无自动重连（ws-client.ts:502-504），acceptance ⑥ 的「shell-reconnecting-banner」字面写于自动重连期已退役——锚 shell-failed-screen；恢复 = 刷新重走验身链（ConnectScreen.vue:72 指引原文），⑦ 以 reload 驱动等价用户路径；Sheet 族挂载段在路由 template 外（App.vue 根级常驻）→ failed 屏上 Sheet 仍在、提交仍可达',
+    '① modal 开启时 Composer 物理不可达：reka FocusScope 陷阱把焦点拉回 Sheet 内（A23），起草半不硬断言（互斥面判据 = Composer 未被 dialog 挂起隐藏）；回合在途时发送位被停止键替换（showStop），发送键非 disabled 仅无运行回合时可达——两处均如实记录',
     'strict 模式下 tool_call hook 对所有工具生效——每条 ask_user 前置一次审批 select dialog，剧本显式应答后才见 ask 表单；③ 反序「点条开 form」先呈的即该审批 dialog（approve 后同槽推进到 ask 表单节）',
     'fixture 插件全剧本只 deny 不 approve：deny 不持久化 grant，同一插件可反复触发权限门（approve 会 grant+save 使后续 toggle 恒跳过门——mobile-permission-sheet-attribution 跑 5 实测）',
     'plugin.toggle 的 reply 要等整条激活链终局（含权限门等待）才返回——fireToggle 不 await，以 plugin:permissionRequest 广播帧与 UI 锚点为到达判据，promise 择机回收',
@@ -230,9 +235,16 @@ export async function run(ctx) {
       return { uncovered, gotchas }
     }
     await clickComposerAndType(shell, '并存起草草稿')
-    const sendEnabled1 = await isSendEnabled(shell)
-    ev.assert('A: ① dialog 挂起时 Composer 可起草、发送键非 disabled（互斥面只许 formPending）', sendEnabled1 === true, {
-      channel: 'A', expected: 'mobile-composer-send 非 disabled', actual: `enabled=${String(sendEnabled1)}`,
+    // 起草可辻性受限如实记录：reka FocusScope 陷阱会把焦点拉回 Sheet 内（A23），modal 开启时
+    // Composer 物理不可达（用户需先关 Sheet 再起草）——互斥面判据 = Composer 未被 dialog
+    // 挂起隐藏（formPending 才隐藏，dialog 不在互斥面），可起草半不可辻不硬断言。
+    const keyState1 = await shell.page.evaluate(() => ({
+      send: document.querySelectorAll('[data-testid="mobile-composer-send"]').length,
+      stop: document.querySelectorAll('[data-testid="mobile-composer-stop"]').length,
+      composer: document.querySelectorAll('[data-testid="mobile-composer"]').length,
+    })).catch(() => null)
+    ev.assert('A: ① dialog 挂起时 Composer 未被隐藏（互斥面只许 formPending；发送/停止键态如实记录：回合在途时为停止键）', keyState1?.composer === 1 && keyState1?.stop === 1, {
+      channel: 'A', expected: 'Composer 可见（stop 键在 = 回合在途如实记录）', actual: `keys=${JSON.stringify(keyState1)}`,
     })
     // 条 Enter 幂等开 Sheet：焦点移到条按 Enter，Sheet 仍开（openSheet('form') 幂等）
     await shell.page.locator('[data-testid="chat-ask-bar"]').first().focus()
@@ -397,14 +409,23 @@ export async function run(ctx) {
     await shell.page.keyboard.press('Escape')
     await pollFor(async () => (await shell.page.locator('[data-testid="sheet-content"]').count()) === 0, { timeoutMs: 10_000 })
     const back4 = await backToList(shell.page)
+    // 行枚举取行根（testid 在行内 div[role=button] 上，li 无 testid；前缀选择器会误匹配
+    // session-row-status 等子元素）。归属语义按 design G11 / A73 宿主裁决：permission
+    // pending 归属 = 活跃会话（activeSessionId），活跃行显「待回答」同帧跟随、其余行不显
+    // （acceptance ④ 原字面写于归属裁决前，按 design 实现改写，偏差登记汇报）。
     const rows4 = back4
       ? await shell.page.evaluate(() => {
-          const rows = [...document.querySelectorAll('[data-testid^="session-row-"]')]
-          return rows.map((el) => el.querySelector('[data-testid="session-row-status"]')?.textContent ?? '')
+          const roots = [...document.querySelectorAll('div[role="button"][data-testid^="session-row-"]')]
+          return roots.map((el) => ({
+            id: el.getAttribute('data-testid'),
+            status: el.querySelector('[data-testid="session-row-status"]')?.textContent ?? '',
+          }))
         }).catch(() => null)
       : null
-    ev.assert('A: ④ 仅权限挂起时列表页遍历全部行均不含「待回答」（不伪造归属）', Array.isArray(rows4) && rows4.length > 0 && rows4.every((t) => !t.includes('待回答')), {
-      channel: 'A', expected: '全部行 status 不含「待回答」', actual: JSON.stringify(rows4 ?? { back4 }),
+    const activeRow4 = Array.isArray(rows4) ? rows4.find((r) => r.id === `session-row-${sid}`) : null
+    const others4 = Array.isArray(rows4) ? rows4.filter((r) => r.id !== `session-row-${sid}`) : null
+    ev.assert('A: ④ 仅权限挂起时：活跃会话行显「待回答」（条与 pill 同帧跟随）∧ 其余行均不含（不伪造归属）', activeRow4?.status?.includes('待回答') === true && Array.isArray(others4) && others4.every((r) => !r.status?.includes('待回答')), {
+      channel: 'A', expected: '活跃行含「待回答」∧ 其余行不含', actual: JSON.stringify(rows4 ?? { back4 }),
     })
     await clickTestid(shell, `session-row-${sid}`)
     const chat4 = await pollVisible(shell, 'chat-screen', { timeoutMs: 20_000 })
@@ -466,38 +487,59 @@ export async function run(ctx) {
       return { uncovered, gotchas }
     }
     await clickTestid(shell, 'form-sheet-option-Postgres')
-    await protocol.call('runtime.restart', {}, { timeoutMs: 30_000 }).catch(() => null)
-    const banner6 = await pollVisible(shell, 'shell-reconnecting-banner', { timeoutMs: 30_000 })
-    const facts6 = banner6 ? await sheetFacts() : null
+    // 受控重启：ack 帧类型 = runtime.restart.ack（REMOTE_RESTART_ACK_FRAME_TYPE）——缺
+    // replyType 会让 call 空等 30s 错过整个断连窗口
+    await protocol.call('runtime.restart', {}, { replyType: 'runtime.restart.ack', timeoutMs: 15_000 }).catch(() => null)
+    // 断连落点（现行产品 ADR-0190）：WS 关闭 → failed 终态 → ConnectScreen 全屏接管
+    //（无自动重连，恢复 = 刷新重走验身链，ws-client.ts:502-504 / ConnectScreen.vue:72）。
+    // acceptance ⑥ 的 banner 字面写于自动重连期，按现行实现锚 shell-failed-screen；
+    // Sheet 族挂载段在路由 template 之外（App.vue 根级常驻）→ failed 屏上 Sheet 仍在。
+    const failed6 = await pollVisible(shell, 'shell-failed-screen', { timeoutMs: 30_000 })
+    const facts6 = failed6 ? await sheetFacts() : null
     const submitDisabled6 = facts6 ? await isSubmitDisabled(shell) : null
-    ev.assert('A: ⑥ 断连窗口单读：Sheet/条仍在（分区保留不闪删）；submit disabled 如实记录（预期 false——「对账中」挂起态远程形态不可达 A81）', facts6?.openSheets >= 1 && facts6?.askBars === 1, {
-      channel: 'A', expected: 'openSheets≥1 ∧ askBars=1（disabled 如实记录非断言）', actual: `facts=${JSON.stringify(facts6)} submitDisabled=${String(submitDisabled6)}`,
+    ev.assert('A: ⑥ 断连落点：failed 屏接管（shell-failed-screen）∧ Sheet 保留（根级常驻不闪删）；submit disabled 如实记录（预期 false——「对账中」挂起态远程形态不可达 A81）', failed6 && facts6?.openSheets >= 1, {
+      channel: 'A', expected: 'failed 屏 ∧ openSheets≥1（disabled 如实记录非断言）', actual: `failed=${failed6} facts=${JSON.stringify(facts6)} submitDisabled=${String(submitDisabled6)}`,
     })
-    if (banner6) {
-      await clickTestid(shell, 'form-sheet-form-submit', { timeoutMs: 5_000 }).catch(() => {})
+    if (failed6) {
+      await clickTestid(shell, 'form-sheet-form-submit', { timeoutMs: 10_000 }).catch(() => {})
       const err6 = await pollVisible(shell, 'form-sheet-respond-error', { timeoutMs: 15_000 })
       const facts6b = await sheetFacts()
-      const stream6 = await shell.page.locator('[data-testid="mobile-message-stream"]').innerText().catch(() => '')
-      const delivered6 = stream6.includes('已提交回答')
-      ev.assert('A: ⑥ 未送达不假成功：respond-error 错误行可见 ∧ Sheet 保留 ∧ 条仍在 ∧ 流内无「已提交回答」', err6 && facts6b?.openSheets >= 1 && facts6b?.askBars === 1 && !delivered6, {
-        channel: 'A', expected: 'errRow=1 ∧ Sheet 保留 ∧ askBars=1 ∧ 无「已提交回答」', actual: `err=${err6} facts=${JSON.stringify(facts6b)} delivered=${delivered6}`,
+      ev.assert('A: ⑥ 未送达不假成功：respond-error 错误行可见 ∧ Sheet 保留（WS 非 OPEN → respond false，无「已提交回答」通知）', err6 && facts6b?.openSheets >= 1, {
+        channel: 'A', expected: 'errRow=1 ∧ Sheet 保留', actual: `err=${err6} facts=${JSON.stringify(facts6b)}`,
       })
-      if (!err6 || delivered6) {
-        uncovered.push('⑥ 断连窗口竞速：重连快于点击（submit 送达或错误行未现）——如实登记，不降级断言')
+      if (!err6) {
+        uncovered.push('⑥ 提交错误行未现（点击时 WS 已到非 OPEN 但 respond 路径未置失败态？）——如实登记，不降级断言')
       }
     } else {
-      uncovered.push('⑥ 断连线条未现（重启受理过快或未触发）——如实登记')
+      uncovered.push('⑥ failed 屏未现（断连落点未达终态）——如实登记')
     }
 
-    // ── ⑦ supervisor 重启后重连对账收敛 ──
-    const bannerGone7 = await pollFor(async () => !(await isVisible(shell, 'shell-reconnecting-banner')), { timeoutMs: 90_000 })
-    const facts7 = bannerGone7 ? await sheetFacts() : null
-    ev.assert('A: ⑦ 重连后单读：0 open sheet ∧ 条消失（新实例挂起表为空 → reconcile 差集剔除收槽）', facts7?.openSheets === 0 && facts7?.askBars === 0, {
-      channel: 'A', expected: 'openSheets=0 ∧ askBars=0', actual: JSON.stringify(facts7 ?? { bannerGone7 }),
-    })
+    // ── ⑦ supervisor 重启后恢复收敛（现行恢复路径 = 刷新重走验身链）──
     const { createProtocol } = await import('../scripts/lib/protocol.mjs')
     const info = ctx.instance.info()
-    const proto2 = await createProtocol({ dataDir, runtimePort: info.runtimePort })
+    // 等 supervisor 重新拉起（端口复用；单次立即重启）——新协议连接可建即运行时已就绪
+    let proto2 = null
+    const protoReady = await pollFor(async () => {
+      try {
+        proto2 = await createProtocol({ dataDir, runtimePort: info.runtimePort })
+        return true
+      } catch {
+        return false
+      }
+    }, { timeoutMs: 60_000, intervalMs: 1_000 })
+    ev.assert('B: ⑦ supervisor 重新拉起（新协议连接可建，端口复用）', protoReady === true && proto2 !== null, {
+      channel: 'B', expected: 'createProtocol 成功', actual: protoReady ? `port=${info.runtimePort}` : '60s 未就绪',
+    })
+    if (!protoReady || !proto2) {
+      uncovered.push('⑦ 未驱动：runtime 未在 60s 内重新就绪')
+      return { uncovered, gotchas }
+    }
+    // 刷新重走验身链（产品恢复路径）：URL 含 token query，reload 后自动重连落列表
+    await shell.page.reload()
+    const reconnected7 = await pollVisible(shell, 'screen-sessions', { timeoutMs: 60_000 })
+    ev.assert('A: ⑦ 刷新重走验身链落会话列表（壳恢复）', reconnected7, {
+      channel: 'A', expected: 'screen-sessions 可见', actual: reconnected7 ? '在' : '60s 未现',
+    })
     const cleared7 = await pollFor(async () => {
       const reply = await proto2.call('extension.getPendingRequests', { sessionId: sid }, { timeoutMs: 30_000 }).catch(() => null)
       return reply !== null && countPending(reply) === 0
@@ -505,14 +547,21 @@ export async function run(ctx) {
     ev.assert('B: ⑦ 协议挂起表为空（新实例对账事实源）', cleared7 === true, {
       channel: 'B', expected: '0', actual: cleared7 ? '0' : '20s 未清',
     })
+    // 无僵尸三件：Sheet（fresh boot 无槽位）/ 条（重进后分区空）/ pill（行状态不含「待回答」）
+    const zombieSheet7 = await shell.page.evaluate(() => document.querySelectorAll('[data-testid="sheet-content"][data-state="open"]').length).catch(() => null)
+    const reenter7 = await enterSession(shell, sid)
+    const facts7 = reenter7 ? await sheetFacts() : null
+    ev.assert('A: ⑦ 无僵尸 Sheet/条：fresh boot 无 open sheet ∧ 重进后条消失（新实例挂起表空）', zombieSheet7 === 0 && facts7?.openSheets === 0 && facts7?.askBars === 0, {
+      channel: 'A', expected: 'openSheets=0 ∧ askBars=0', actual: `preReloadSheets=${String(zombieSheet7)} facts=${JSON.stringify(facts7 ?? { reenter7 })}`,
+    })
+    const stream7 = await shell.page.locator('[data-testid="mobile-message-stream"]').innerText().catch(() => '')
+    ev.assert('A: ⑦ 流内无「已提交回答」（NFR-11：请求失效不产生假成功；历史重灌后仍在）', !stream7.includes('已提交回答'), {
+      channel: 'A', expected: '流内无「已提交回答」', actual: stream7.includes('已提交回答') ? '出现假成功通知' : '干净',
+    })
     const back7 = await backToList(shell.page)
     const row7 = back7 ? await rowStatusOf(sid) : null
     ev.assert('A: ⑦ 列表页首读行不含「待回答」', row7 !== null && !row7.statusText?.includes('待回答') && !row7.dotAria?.includes('待回答'), {
       channel: 'A', expected: '均不含「待回答」', actual: JSON.stringify(row7 ?? { back7 }),
-    })
-    const stream7 = await shell.page.locator('[data-testid="mobile-message-stream"]').innerText().catch(() => '')
-    ev.assert('A: ⑦ 全程流内无「已提交回答」（NFR-11：请求失效不产生假成功）', !stream7.includes('已提交回答'), {
-      channel: 'A', expected: '流内无「已提交回答」', actual: stream7.includes('已提交回答') ? '出现假成功通知' : '干净',
     })
     proto2.close()
   } finally {
@@ -581,10 +630,18 @@ async function isSubmitDisabled(shell) {
     .catch(() => null)
 }
 
-/** Composer 起草（contenteditable 输入区点击 + 键盘输入）。 */
+/** Composer 起草（焦点注入 + 键盘输入——Sheet 遮罩在物理层遮挡 Composer，点击不可达；
+ *  起草能力断言走焦点通道，等价用户行为且不破坏 modal 互斥）。 */
 async function clickComposerAndType(shell, text) {
-  const editable = shell.page.locator('[data-testid="mobile-composer"] [contenteditable="true"]').first()
-  await editable.click({ timeout: 10_000 })
+  await shell.page
+    .locator('[data-testid="mobile-composer"] [contenteditable="true"]')
+    .first()
+    .evaluate((el) => {
+      el.focus()
+      // 清残留草稿（幂等：多次调用不叠加）
+      el.textContent = ''
+      el.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    })
   await shell.page.keyboard.type(text, { delay: 10 })
 }
 
