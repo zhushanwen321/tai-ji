@@ -212,12 +212,18 @@ export async function run(ctx) {
     /** 回合折叠态（chat-turn-fold-redesign：折叠 = 仅末位正文）→ 点 TurnMeta 展开 →
      *  点聚合摘要行展开成员行；probe 行已在 = 已展开，跳过（TurnMeta 点击是 toggle，
      *  盲点会折叠） */
+    /** 展开链（两段式）：回合折叠（无 agg 块——chat-turn-fold-redesign 折叠态聚合块不渲染）
+     *  → 点 TurnMeta 展开回合；tape 折叠（summary 在、行不在）→ 点 summary 展开成员行。
+     *  probe 行已在 = 全展开，跳过（meta/summary 点击都是 toggle，盲点会反向折叠）。 */
     const ensureAggExpanded = async ({ turn, agg, probe }) => {
       const probeRow = page().locator('[data-testid="agg-tool-row"]').filter({ hasText: probe })
       if ((await probeRow.count()) > 0) return
-      const meta = page().locator(`[data-testid="turn-meta-${turn}"]`)
-      await meta.waitFor({ state: 'visible', timeout: 30_000 })
-      await meta.click()
+      const tape = page().locator('[data-testid="agg-tape"]').nth(agg)
+      if ((await tape.count()) === 0) {
+        const meta = page().locator(`[data-testid="turn-meta-${turn}"]`)
+        await meta.waitFor({ state: 'visible', timeout: 30_000 })
+        await meta.click()
+      }
       const summary = page().locator('[data-testid="agg-summary-row"]').nth(agg)
       await summary.waitFor({ state: 'visible', timeout: 30_000 })
       if ((await summary.getAttribute('aria-expanded')) !== 'true') await summary.click()
