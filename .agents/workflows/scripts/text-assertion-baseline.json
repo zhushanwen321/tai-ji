@@ -81,67 +81,67 @@
    "enum-check"
   ],
   [
-   1298,
+   1299,
    "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
    "enum-check"
   ],
   [
-   1302,
+   1303,
    "if (!csSkipReasons.includes(display)) csSkipReasons.push(display);",
    "enum-check"
   ],
   [
-   1338,
+   1339,
    "const isTestPath = (f: string): boolean => /(^|\\/)(__tests__|tests?)\\/|(\\.test\\.|\\.spec\\.)/.test(f);",
    "path-set"
   ],
   [
-   1339,
+   1340,
    "const sourceFiles = allFiles.filter((f) => !isTestPath(f) && !f.endsWith(\".md\"));",
    "path-set"
   ],
   [
-   1357,
+   1358,
    "if (allFiles.some((f) => rule.re.test(f))) dims.push(rule.dim);",
    "path-set"
   ],
   [
-   1393,
+   1394,
    "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
    "format-validation"
   ],
   [
-   1402,
+   1403,
    "if (reportHome === \"\" || !/^.+-[0-9a-f]{8}$/.test(reportSlug)) {",
    "format-validation"
   ],
   [
-   1545,
+   1546,
    "if (!left.includes(f)) left.push(f);",
    "enum-check"
   ],
   [
-   1785,
+   1786,
    "if (prev && prev.files.filter((f) => files.includes(f)).length === 0 && prev.files.length > 0 && files.length > 0) {",
    "path-set"
   ],
   [
-   1792,
+   1793,
    "if (prev !== undefined && next.includes(prev)) {",
    "enum-check"
   ],
   [
-   1802,
+   1803,
    "const sd = strArr(i.sourceDims).filter((d) => !prev!.sourceDims.includes(d));",
    "enum-check"
   ],
   [
-   1970,
+   1971,
    "const groupRecsOf = (g: FixGroup): DmgRecord[] => records.filter((r) => g.issueIds.includes(r.id));",
    "enum-check"
   ],
   [
-   2075,
+   2076,
    "if (p !== \"\" && !tokens.includes(p)) tokens.push(p);",
    "enum-check"
   ]
@@ -168,127 +168,127 @@
    "unclassified"
   ],
   [
-   675,
+   676,
    "if (fi.some((f) => fj.includes(f))) {",
    "unclassified"
   ],
   [
-   705,
+   706,
    "if (name.includes(\"monorepo-impact\")) return diffStats.pkgCount / SLOW_PKG_THRESHOLD;",
    "unclassified"
   ],
   [
-   706,
+   707,
    "if (name.includes(\"business-logic\")) return diffStats.churnLines / SLOW_CHURN_THRESHOLD;",
    "unclassified"
   ],
   [
-   720,
+   721,
    "if (typeof items[i]!.name === \"string\" && items[i]!.name.includes(k)) {",
    "unclassified"
   ],
   [
-   744,
+   745,
    "const slowDrifter = batch1.find((it) => DRIFTER_POOL.some((k) => it.name.includes(k))) ?? null;",
    "unclassified"
   ],
   [
-   755,
+   756,
    "const m = line.match(/^(\\d+|-)\\s+(\\d+|-)\\s+(.+)$/);",
    "unclassified"
   ],
   [
-   1179,
+   1180,
    "if (prev && prev.files.filter((f) => i.files.includes(f)).length === 0 && prev.files.length > 0 && i.files.length > 0) {",
    "unclassified"
   ],
   [
-   1334,
+   1335,
    "const groupIssues = active.filter((it) => g.issueIds.includes(it.id));",
    "unclassified"
   ],
   [
-   1456,
+   1457,
    "if (p && !paths.includes(p)) paths.push(p);",
    "unclassified"
   ],
   [
-   1572,
+   1573,
    "const undeclared = actualNew.filter((f) => !declared.includes(f));",
    "unclassified"
   ],
   [
-   1577,
+   1578,
    "for (const f of roundRepairFiles) if (!allRepairFiles.includes(f)) allRepairFiles.push(f);",
    "unclassified"
   ],
   [
-   1665,
+   1666,
    "if (p.startsWith(\"/\")) {",
    "unclassified"
   ],
   [
-   1689,
+   1690,
    "if (wt === \"\" && /not a git repository/i.test(topRes.stderr)) {",
    "unclassified"
   ],
   [
-   1698,
+   1699,
    "if (home === \"\" || !/^.+-[0-9a-f]{8}$/.test(slug)) {",
    "unclassified"
   ],
   [
-   1784,
+   1785,
    "const legacyHit = pr === null || pr.changeset === null ? /WARN changeset-check/.test(out.stdout) : false;",
    "unclassified"
   ],
   [
-   1796,
+   1797,
    "const skillFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => f.startsWith(\".agents/skills/\"));",
    "unclassified"
   ],
   [
-   1815,
+   1816,
    "if (parseErr instanceof Error && parseErr.message.startsWith(\"skill YAML 校验\")) throw parseErr;",
    "unclassified"
   ],
   [
-   1838,
+   1839,
    "const changesetFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => /^\\.changeset\\/.+\\.md$/.test(f));",
    "unclassified"
   ],
   [
-   1907,
+   1908,
    "const illegal = declared.filter((f) => !f.trim().startsWith(\".changeset/\"));",
    "unclassified"
   ],
   [
-   2010,
+   2011,
    "return /(?:^|\\n)packages\\/shared\\/(?:.+\\/*\\/)?src\\//.test(`\\n${names.stdout}`)",
    "unclassified"
   ],
   [
-   2187,
+   2188,
    "const needsHuman = detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
    "unclassified"
   ],
   [
-   2257,
+   2278,
    "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
    "unclassified"
   ],
   [
-   2423,
+   2460,
    "const relReviewers = (await runSh(\"sh\", [\"-c\", shq(nodeAbs) + \" -e \" + shq(\"const fs=require('fs'),d='.agents/skills/dev-merge/agents';try{process.stdout.write(",
    "unclassified"
   ],
   [
-   2427,
+   2464,
    "picked = relReviewers.filter((f) => reviewers.some((kw) => f.includes(kw)));",
    "unclassified"
   ],
   [
-   2478,
+   2515,
    "const reportRef = last.aggregatedFile && last.aggregatedFile.startsWith(last.runDir)",
    "unclassified"
   ]

@@ -53,7 +53,7 @@ description: >-
 机器可判的合入门禁前置到分支边界（审查项唯一主责：质量门与 changeset 归分支边界承担，终局 PR 期只做复核兜底）。cwd = 当前 feat worktree 根，依次跑：
 
 ```bash
-node scripts/quality-gates.mjs --side dev-merge   # 质量门聚合：typecheck 四处（含 mobile-renderer）+ 增量 coverage（含新增文件机器盲区判定，coverage-file-gate-exempt 可豁免）+ metrics + test-suite 快速守卫族（taste-lint / resources-plugins / builtin-ext-bundle / scripts-guards，清单单一登记 = scripts/test-suites.mjs——过期测试合入 dev 当天红，不再等终局 PR）+ test-budget 耗时预算对账 + test-growth 增长快照门（见下方「增长快照门禁」节）
+node scripts/quality-gates.mjs --side dev-merge   # 质量门聚合：typecheck 四处（含 mobile-renderer）+ 增量 coverage（单测+集成同次插桩合并口径 ≥80%——coverage-gate.py 测量运行带 TAIJI_TEST_INTEGRATION=1，池文件随同次插桩真跑并入分母；含新增文件机器盲区判定，豁免 = scripts/coverage-file-exempt.json）+ metrics + test-suite 快速守卫族（taste-lint / resources-plugins / builtin-ext-bundle / scripts-guards，清单单一登记 = scripts/test-suites.mjs——过期测试合入 dev 当天红，不再等终局 PR）+ test-budget 耗时预算对账 + test-growth 增长快照门（见下方「增长快照门禁」节）
 node scripts/changeset-check.mjs --base <dev-branch>   # changeset 双向检查（--base = 目标 dev 分支，与 PR 路径 Gate-1a.5 同口径——不传时回退 main，diff 会混入整条 dev 线未发布内容，WARN 清单反复列非本分支的包）：①diff 触及任一可版本化包（versionable-packages 全 workspace 枚举，含 packages/）的 src/** 且包缺 .changeset/*.md → WARN 清单；②.changeset/*.md 声明了 private/config.ignore 包 → FAIL（声明永不生效，残留/阻断 version）
 node "$(git rev-parse --show-toplevel)/.agents/skills/dev-merge/scripts/pi-extension-smoke.mjs" --json   # pi extension 启动冒烟：本 worktree 全部 extension 源码入口（extensions/{taiji,universal}/*/package.json 的 main）经 pi 真实加载一遍（--mode rpc + stdin EOF，零 LLM 调用），抓 main 声明指向缺失文件 / 入口加载期即崩——这类问题装进 pi 宿主才暴露，前置到合并边界
 ```

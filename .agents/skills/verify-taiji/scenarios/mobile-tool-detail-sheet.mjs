@@ -108,7 +108,7 @@ export async function run(ctx) {
   const gotchas = [
     'clipboard 断言前置：openMobileShell({ grantClipboard: true }) 授予 clipboard-read/write——未授权时 writeText/readText 均 NotAllowedError',
     '复制拒绝注入 = 页面内覆写 navigator.clipboard.writeText（reject NotAllowedError）后恢复原函数；以 readText() 回读为成功证据',
-    '「查看差异」落在 diffReview 占位 Sheet（变更集审查标题）——diff 内容断言归 T2（枝 diff-review-sheet 剧本）',
+    '「查看差异」落在 diffReview Sheet（枝 3 真组件已挂载）——diff 内容断言归 T2（mobile-diff-review-sheet）',
     '聚合块回合完成后收折：成员行断言前先点 agg-summary-row 展开（工作态无摘要行，agg-review 教训）',
   ]
   const page = () => ctxShell.page
@@ -363,7 +363,7 @@ export async function run(ctx) {
       channel: 'A', expected: '入口 1 + diffstat 0', actual: `btn=${writeDiffBtn} diffstat=${writeDiffStat}`,
     })
     await clickTestid('tool-detail-open-diff')
-    await pollVisible(page(), 'sheet-diff-review-placeholder', { timeoutMs: 10_000 })
+    await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
     const afterReplaceFocus = await activeEl()
     const replacedSingle = await waitSingleSheet()
     const afterSettleFocus = await activeEl()
@@ -499,7 +499,7 @@ export async function run(ctx) {
       channel: 'A', expected: '+1 −1 + 入口', actual: `stat=${editStat} btn=${editBtn}`,
     })
     await clickTestid('tool-detail-open-diff')
-    await pollVisible(page(), 'sheet-diff-review-placeholder', { timeoutMs: 10_000 })
+    await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 10_000 })
     await waitSingleSheet()
     await page().keyboard.press('Escape')
     await waitSheetGone()

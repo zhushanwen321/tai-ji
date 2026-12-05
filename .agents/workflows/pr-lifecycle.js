@@ -617,7 +617,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-820379a5"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-68d3447f"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -1052,6 +1052,7 @@ async function gateFixLoop(stepId, gateName, runGate, onPass, extraFixContext) {
             "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
             "4. 修不完的部分在回复中明确说明，不要静默跳过。",
             `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+            "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
         ].join("\n") + ctxTxt);
         const dirt = await dirtyWorktree();
         if (dirt !== "") {
@@ -2567,6 +2568,28 @@ async function headShaNow() {
     }
     return r.stdout.trim();
 }
+/** 同 HEAD 读数复用（2026-12-04 用户裁决 C）：gate-suite 绿锚产物路径与读回判定。
+ *  锚只承载判定与头锚（读数本体仍从 coverage.json / metrics.json 按既有 headCommit
+ *  失效语义读回），final-gates 据此在 HEAD 未变时跳过插桩全量重跑——一条交付链的
+ *  池级插桩从最多 3 遍（dev-merge gates + gate-suite + final-gates）降 1-2 遍。 */
+const GATE_SUITE_RESULT_REL = "gate-suite-result.json";
+async function gateSuiteAnchorUsable() {
+    const raw = (await runNode(["-e", READ_FILE_QUIET, `${prReviewDir}/${GATE_SUITE_RESULT_REL}`])).stdout;
+    if (raw.trim() === "")
+        return null;
+    let j;
+    try {
+        j = JSON.parse(raw);
+    }
+    catch {
+        return null;
+    }
+    if (j?.schemaVersion !== 1 || j?.verdict !== "pass" || typeof j?.headCommit !== "string" || j.headCommit === "") {
+        return null;
+    }
+    const head = await headShaNow();
+    return j.headCommit === head ? { headCommit: head } : null;
+}
 /** 工作区通道：快照当前脏 = 未提交的放宽已生效（门按工作树文件读基线），且该残留会被
  *  终态清扫原样提交推出——触及即抛（本 workflow 失败）。 */
 async function guardGrowthSnapshotDirty() {
@@ -2683,6 +2706,21 @@ await step("gate-suite", async () => {
             // PR 规模披露（非门禁）：dev 线累积 diff 的体量让用户知情，供 push 授权决策参考
             const stat = await runGateCapped("diffstat", ["git", "diff", "--stat", `${baseHash}...HEAD`]);
             log(`[gate-suite] PR 规模披露（${crFixBranch || "当前分支"} 相对 ${base}）：\n${tailLines(stat.stdout, 12)}`);
+            // 同 HEAD 复用绿锚（2026-12-04 用户裁决 C）：绿读数落 headCommit 锚产物，final-gates
+            // 读锚命中即复用 coverage/metrics 读数不重跑；HEAD 前移即失效（失效判定与
+            // coverage.json 的 headCommit 锚同语义）
+            await runNode(["-e", WRITE_FILE, `${prReviewDir}/${GATE_SUITE_RESULT_REL}`, JSON.stringify({
+                    schemaVersion: 1,
+                    headCommit: await headShaNow(),
+                    base,
+                    verdict: "pass",
+                    gates: {
+                        coverage: gates.coverage,
+                        metrics: gates.metrics,
+                        testBudget: budget.verdict,
+                        testGrowth: gates.testGrowth,
+                    },
+                })]);
             return;
         }
         if (round === GATE_SUITE_ROUNDS)
@@ -2709,6 +2747,7 @@ await step("gate-suite", async () => {
             "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
             "4. 修不完的部分在回复中明确说明，不要静默跳过。",
             `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+            "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
         ].join("\n"));
         const dirt = await dirtyWorktree();
         if (dirt !== "")
@@ -2882,6 +2921,37 @@ await step("final-gates", async () => {
         log("[final-gates] test-growth 门脚本不存在（旧分支），跳过并披露");
     }
     const out = await gateFixLoop("final-gates", "final-gates（coverage → metrics → test-growth → pr-pre-merge --test-result，失败从 ① 头部重跑）", async () => {
+        // 同 HEAD 读数复用（2026-12-04 用户裁决 C）：gate-suite 绿锚命中（HEAD 未变）时
+        // coverage/metrics 读数直接复用，不重跑插桩全量。锚缺失 / HEAD 已前移（cr-fix、
+        // simplify、清扫落了提交）/ 读回判定非 pass → 原路径重跑。test-growth 与
+        // pr-pre-merge 照常执行：前者是增量耗时防劣化门（非插桩读数），后者是独立门。
+        const reuse = await gateSuiteAnchorUsable();
+        if (reuse !== null) {
+            const covJson = await readCoverageJson();
+            const metJson = await readJsonViaNode(`${prReviewDir}/metrics.json`, READ_METRICS_SLIM);
+            if (covJson?.verdict === "pass" && metJson?.verdict === "pass") {
+                lastCovJson = covJson;
+                log(`[final-gates] coverage/metrics 读数复用 gate-suite 绿锚（HEAD 未变 ${reuse.headCommit.slice(0, 8)}）——插桩全量不重跑`);
+                if (growthScriptPresent) {
+                    const growth = await judgeGrowthGate(base);
+                    if (growth.state === "needs-human")
+                        throw growthNeedsHumanError(growth);
+                    lastGrowth = growth;
+                    if (growth.state === "fail") {
+                        return { exitCode: 1, stdout: `[test-growth] ${growth.detail}`, stderr: "" };
+                    }
+                }
+                // 注入值恒 PASS：复用前提 = coverage/metrics 判定 pass（上方短路），HEAD 未变
+                // 也满足 pr-pre-merge 对 coverage.json headCommit 的双锚校验
+                const pre = await runGateCapped("premerge-final", ["bash", "scripts/pr-pre-merge.sh", "--test-result", "PASS", "--base", base, "--quiet"]);
+                return {
+                    exitCode: pre.exitCode,
+                    stdout: `[final-gates] coverage/metrics 复用 gate-suite 绿锚（未重跑）\n${pre.stdout}`,
+                    stderr: pre.stderr,
+                };
+            }
+            log("[final-gates] gate-suite 绿锚在但读回判定非 pass——按原路径重跑插桩全量");
+        }
         const cov = await runGateCapped("coverage-final", ["python3", ".agents/skills/pr-cr-fix/scripts/coverage-gate.py", "--base", base, ...extra]);
         if (cov.exitCode !== 0)
             return cov;

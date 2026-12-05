@@ -65,7 +65,7 @@ export const meta = {
   notProvable: [
     'tool-detail-error 的 role=alert 与 tool-detail-unavailable 的 alert 语义真机行——本剧本第二轮仅 sleep 120（无 error 态工具）；error alert 断言由 T1 ⑧ 承载、unavailable 语义由 T1 ⑮ 承载（同一组件同一形态）',
     '「未收到结果」Sheet 视图真机臂——两条路径实测均不可达：① message.abort（契约通道）在 pi 1.8 bash 下 = throw "aborted" → 工具结果 isError → 行态「失败」（bash.js:66，⑪ 首跑证据 status=失败）；② runtime 受控重启（disconnect finalize 臂）——壳在断连沿即离聊天页（meta 格 200ms 采样即时消失，debug.11-samples 证据），finalize 产物不可经 Sheet 观察且重连 reconcile 后重载为 running。第四态渲染由单测承载（状态用例：end_not_received → 未收到结果 + 无 error 条，tool-detail-diff-review.test.ts）',
-    '「查看差异」后的 diffReview 内容——载体归枝 diff-review-sheet（T2）；本剧本链路断言只到同槽替换与归还',
+    '「查看差异」后的 diff 内容形态族——载体已由枝 3 落地，内容断言归 T2（mobile-diff-review-sheet）；本剧本链路断言只到同槽替换与归还',
     '真机 LAN 真机的「复制参数」缺席（人工验收点 ①）——本行 ⑬ 以 LAN IPv4 http 或 stub 等价仿真，非真机 Safari',
   ],
 }
@@ -218,7 +218,7 @@ export async function run(ctx) {
     }
     const openDiffViaFooter = async () => {
       await clickTestid('tool-detail-open-diff')
-      await pollVisible(page, 'sheet-diff-review-placeholder', { timeoutMs: 10_000 })
+      await pollVisible(page, 'diff-review-sheet', { timeoutMs: 10_000 })
       await waitSingleSheet()
     }
     // 占位 Sheet（枝 1）无 footer 槽——关闭走 Esc（reka update:open → closeSheet 同链）

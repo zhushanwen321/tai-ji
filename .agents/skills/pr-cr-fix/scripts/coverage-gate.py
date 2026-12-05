@@ -38,11 +38,14 @@
 口径说明：
 - 分母 = 新增行中出现在 lcov DA 记录里的行（可执行行；注释/空行/类型声明不计）
 - 分子 = 其中被至少一个测试命中（DA hits > 0）的行
-- 池内轨道分桶（2026-12-04 用户裁决：分类不折算）：专属测试在集成池登记
-  （test-guard/integration-fs-pool.json，机器判据 = mkdtemp 闭包，扫描器唯一同源）
-  的新增行退出分母并逐文件随 entry.pool_track 披露——默认档口径 = CI 口径不被稀释，
-  池内行的执行通道是集成池（其 CI 作业缺口是已登记债，不以折算掩盖）。分桶数据
-  fail-strict：扫描器失败/登记表缺失一律无豁免并出声。
+- 单测+集成分并合计算（2026-12-04 用户裁决 B）：覆盖率测量运行显式设
+  TAIJI_TEST_INTEGRATION=1 同次插桩跑池测试——池文件不再被 FS_POOL_EXCLUDE 排除，
+  行级并集 = 同一次 vitest 运行的 lcov 天然聚合，不存在折算。80% 的对象是改动的
+  代码（A 裁决）：包只是测量单位非放水单位，每个有改动的包逐个过线。
+- 池内轨道披露：专属测试在集成池登记（test-guard/integration-fs-pool.json，机器
+  判据 = mkdtemp 闭包，扫描器唯一同源）的改动文件随 entry.pool_track 逐文件披露
+  （其覆盖主要来自集成池执行），同时并入包级分母——披露数据仅供定位，不参与
+  红绿豁免；扫描器失败只降级披露并出声，不影响覆盖率判定。
 - 与 renderer 全量 thresholds gate（vitest.config 内，防线不同）互补：全量阈值防整体
   退化，增量阈值防「新代码不写测试」。TEST-STRATEGY.md §7「以增量覆盖率为准」的
   工具化落地。
@@ -147,20 +150,20 @@ POOL_SCAN_SCRIPT_REL = "scripts/integration-fs-pool-scan.mjs"
 
 
 def load_pool_subjects(repo_root: Path) -> tuple[frozenset[str], list[str]]:
-    """池内轨道分桶数据（2026-12-04 用户裁决口径：分类不折算）。
+    """池内轨道披露数据（合并测量口径：池文件随同次插桩真跑并入分母，本表只作披露）。
 
     数据源 = 池扫描器 --subjects 导出（唯一同源：judgeTestFile 成员判定 + resolveSpecifier
     一阶解析，与登记表生成器/漂移检查器同一实现）。返回 repo 相对源码路径全集（跨包闭包
     已摊平——A 包池内测试可驱动 B 包源文件）。登记表文件只作启用开关：缺失 = 本仓未启用
-    集成池，分桶关闭（无豁免，方向严格）。扫描器失败/输出非法同样关闭分桶并出声——
-    宁可严格不放水（门禁严格性裁决：任何环境不出假结果）。
+    集成池，披露关闭。扫描器失败/输出非法同样关闭披露并出声——覆盖率判定不受影响
+    （测量来自同次插桩全量执行，subjects 不参与红绿豁免）。
     """
     if not (repo_root / POOL_REGISTRY_REL).is_file():
-        return frozenset(), [f"{POOL_REGISTRY_REL} 不存在——池内轨道分桶关闭（本仓未启用集成池），分母维持默认档口径"]
+        return frozenset(), [f"{POOL_REGISTRY_REL} 不存在——池内轨道披露关闭（本仓未启用集成池），覆盖率判定不受影响"]
     res = sh(["node", str(repo_root / POOL_SCAN_SCRIPT_REL), "--subjects", str(repo_root)], cwd=repo_root)
     if res.returncode != 0:
         tail = (res.stderr or res.stdout).strip()[:200]
-        return frozenset(), [f"池扫描器失败 exit {res.returncode}——分桶关闭（fail-strict）：{tail}"]
+        return frozenset(), [f"池扫描器失败 exit {res.returncode}——池披露关闭（判定不受影响）：{tail}"]
     try:
         data = json.loads(res.stdout)
         raw = data["packages"]
@@ -170,7 +173,7 @@ def load_pool_subjects(repo_root: Path) -> tuple[frozenset[str], list[str]]:
                 subjects.update(f"{pkg}/{s}" for s in refs)
         return frozenset(subjects), []
     except (json.JSONDecodeError, KeyError, AttributeError, TypeError) as exc:
-        return frozenset(), [f"池扫描器输出非法（{exc}）——分桶关闭（fail-strict）"]
+        return frozenset(), [f"池扫描器输出非法（{exc}）——池披露关闭（判定不受影响）"]
 
 
 def load_exempt_files(repo_root: Path) -> dict[str, str]:
@@ -462,6 +465,9 @@ def run_coverage(pkg_dir: Path, npx_cmd: str, flat_layout: bool = False) -> tupl
 
     TAIJI_SKIP_REAL_PI=1 与 CI 同口径（TEST-STRATEGY §4 双轨设计）：真实 pi 子进程用例
     不在覆盖率测量目标内（慢且环境敏感，插桩开销下必超时），走 mock 双轨即可。
+    TAIJI_TEST_INTEGRATION=1（2026-12-04 裁决 B：单测+集成同次插桩）：池文件默认档被
+    FS_POOL_EXCLUDE 排除，env 关闭时其行是测量盲区——开启后集成门控用例与默认档用例
+    在同一次 vitest 运行内执行，lcov 即两轨行级并集，覆盖率判定不再有池内盲区。
     reportsDirectory 显式固定：防包级 vitest.config 覆盖默认输出位置。
     flat_layout（resources/plugins 插件包，包根平铺：index.ts 在包根、测试在
     __tests__/）：include= 整包 + exclude __tests__；workspace 包维持 src/ 档。
@@ -488,7 +494,7 @@ def run_coverage(pkg_dir: Path, npx_cmd: str, flat_layout: bool = False) -> tupl
     # CPU 竞争对时序敏感用例的干扰，不改变任何断言与覆盖范围。
     if os.environ.get("TAIJI_COVERAGE_GATE_SERIAL") == "1":
         cmd.append("--no-file-parallelism")
-    env = {**os.environ, "TAIJI_SKIP_REAL_PI": "1"}
+    env = {**os.environ, "TAIJI_SKIP_REAL_PI": "1", "TAIJI_TEST_INTEGRATION": "1"}
     # npx 走绝对路径（resolve_npx 兜底 PATH 缺失）时，把同 bin 目录前置进子进程
     # PATH：npx shebang 是 `#!/usr/bin/env node`，且 vitest 链路内 node/npm 需同套
     # 工具链，避免 PATH 里残存的异版本 node 与解析出的 npx 版本错配
@@ -569,11 +575,10 @@ def incremental_pct(coverage: dict[str, dict[int, int]], pkg: str,
     未被任何测试加载），但列出供 debug。文件级明细（S4）= 每个有可执行新增行的文件的
     executable/hit/pct，供文件级门槛消费——包百分比会稀释单文件零覆盖盲区。
 
-    池内轨道分桶（2026-12-04 用户裁决口径）：rel_file ∈ pool_files 的文件不进默认档
-    分母——其专属测试在集成池登记（默认档被 FS_POOL_EXCLUDE 排除，默认档零执行是
-    测量通道与双轨测试架构的错位，不是测试缺失）。分类不折算：不把池内执行折成默认档
-    覆盖（默认档口径 = CI 口径，不被稀释），桶逐文件随 entry.pool_track 披露，文件级
-    门槛同步跳过（file_details 带 pool_track 标记）。
+    池内轨道披露（2026-12-04 裁决 B 合并测量口径）：rel_file ∈ pool_files 的文件逐文件
+    随 entry.pool_track 披露（其覆盖主要来自集成池测试执行），同时照常并入包级分母——
+    env=1 同次插桩下 lcov 已是单测+集成两轨行级并集，不存在「折算」；文件级门槛照常
+    适用（单文件盲区判定不豁免池内文件）。pool_entries 只作披露，不参与红绿豁免。
     """
     covered = total = 0
     uncovered_files: list[str] = []
@@ -597,7 +602,8 @@ def incremental_pct(coverage: dict[str, dict[int, int]], pkg: str,
                 "pct": round(hit / len(executable) * 100, 1),
             })
             debug(f"pool-track {rel_file}: executable={len(executable)} hit={hit}")
-            continue
+            # 不再退出分母（合并测量口径）：披露照记，行照常进 covered/total 与
+            # file_details——文件级门槛不豁免池内文件
         if hit < len(executable):
             # 条目语义 = 未覆盖行数/总可执行行（I-13 修正：旧格式 (hit/total) 是已覆盖数，
             # 与字段名 uncovered 直觉相反，下游按「未覆盖 X 行」消费会系统性夸大缺口）。
@@ -764,8 +770,9 @@ def main() -> None:
     report: dict[str, dict] = {}
     verdict = "pass"
     npx_cmd = resolve_npx()
-    # 池内轨道分桶（2026-12-04 用户裁决：分类不折算——默认档口径 = CI 口径不被稀释，
-    # 池内专属测试覆盖的新增行退出分母并逐文件披露）。装载失败 fail-strict：无豁免只出声。
+    # 池内轨道披露（2026-12-04 裁决 B 合并测量口径：池文件随同次插桩真跑并入分母；
+    # 本表仅逐文件披露哪些改动文件由集成池测试驱动，不参与红绿豁免）。装载失败只
+    # 降级披露并出声，覆盖率判定不受影响。
     pool_subjects, pool_notes = load_pool_subjects(repo_root)
     for note in pool_notes:
         print(f"  POOL-TRACK: {note}")
@@ -821,8 +828,8 @@ def main() -> None:
         # 唯一判定源（load_exempt_files 装载）→ 该文件退出文件级门槛（包级仍卡），
         # 报告登记为 exempt（可见不静默）——适用面：组合根装配接线（单测不可达，
         # 行为由 e2e/bundle 验证承载）、跨环境分支（本轨结构性不可达，另轨由专项守卫
-        # 覆盖）、workflow 构建产物（生成物不测）。池内轨道桶文件天然不进本门槛——
-        # 它们走独立的 pool_entries 桶（不进 file_details，见 incremental_pct docstring）。
+        # 覆盖）、workflow 构建产物（生成物不测）。池内轨道披露文件照常进本门槛
+        # （合并测量口径下它们在分母内，单文件盲区判定不豁免池内文件）。
         raw_violations = [f for f in file_details
                           if f["executable"] >= min_file_lines and f["pct"] < min_file_pct]
         file_violations = []
@@ -853,18 +860,14 @@ def main() -> None:
                           "violations": [{"file": v["file"], "pct": v["pct"],
                                           "executable": v["executable"]} for v in file_violations],
                           "exempt": file_exempt},
-            # 池内轨道桶（2026-12-04 用户裁决：分类不折算）：逐文件披露，退出默认档分母
+            # 池内轨道披露（合并测量口径）：逐文件披露（覆盖来自集成池执行），
+            # 已照常并入包级分母——见 incremental_pct docstring
             "pool_track": {"lines": sum(e["executable"] for e in pool_entries),
                            "covered": sum(e["hit"] for e in pool_entries),
                            "files": [{"file": e["file"], "executable": e["executable"],
                                       "hit": e["hit"], "uncovered": e["uncovered"]}
                                      for e in pool_entries]},
         })
-        if not total and pool_entries:
-            # 分母全为池内轨道行：默认档无新增可执行行可评，非覆盖满格——显式标注防误读
-            entry["pool_track_only"] = True
-            entry["note"] = (f"全部 {sum(e['executable'] for e in pool_entries)} 可执行新增行属池内轨道"
-                             "（默认档零评量；执行通道 = 集成池，CI 池作业为已登记债）")
         if pct < min_pct:
             entry["status"] = "FAIL"
             entry["reason"] = f"增量覆盖率 {pct:.1f}% < {min_pct}%"
