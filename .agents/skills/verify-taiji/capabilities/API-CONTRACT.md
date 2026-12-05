@@ -260,6 +260,7 @@ runner 职责（scenario 只写业务步骤）：
 | L6 | **`vp` 只实现 19 个 capability**（契约登记 72 个） | 其余 53 个只有文档，没有单步 CLI | 走 scenario（`run.mjs`）或按文档手工驱动；后续按需扩 vp |
 | L7 | **`session.history` 的 `truncated` 语义** 以 runtime 为准 | 大历史下 messages 可能被截断 | 断言关键文本用 `--limit-turns` 收窄 + grep，不要假设全量 |
 | L8 | **`openMobileShell`（`scenarios/lib/mobile-shell-helper.mjs`）缺省不授浏览器权限**——clipboard 写读在未授权 context 下恒 `NotAllowedError` | 复制回读类断言（剪贴板 `readText()` 证据）在缺省装配下不可达 | opt-in 参数 `grantClipboard: true`（mobile-v3 P0 枝 2 增）：为真时 `context.grantPermissions(['clipboard-read','clipboard-write'])`；消费先例 `scenarios/mobile-tool-detail-sheet.mjs` |
+| L8b | **faux 响应脚本为启动期快照**——`meta.faux.responses` 在实例 seed 时整段落盘 `<dataDir>/agent/faux-responses.json`，pi per-session spawn 时一次性装载进内存队列，运行中改写文件不影响已装载队列 | 响应文本需要运行期才知道的值（mkdtemp cwd / realpath 物理形态）时，静态 `meta.faux.responses` 表达不了 | 剧本 `run()` 内整段重写：`fs.writeFileSync(path.join(ctx.dataDir, 'agent', 'faux-responses.json'), JSON.stringify(buildResponses(cwd, realpathSync(cwd))))`，**必须先于首个 `session.create`**（pi per-session spawn 读盘）；多会话同脚本——后续会话从队首重消费（消费先例 `scenarios/mobile-diff-review-sheet.mjs`，五轮 cwd/realpath 内插 + 第二会话非 git 重消费队首） |
 
 ## 8. dev-flow D3 调用形态（唯一引擎可用形态 = D0 生成的 .mjs wrapper）
 

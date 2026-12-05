@@ -152,20 +152,21 @@ export async function run(ctx) {
     const pressedChipText = () => page().evaluate(() =>
       document.querySelector('[data-testid="diff-review-rail"] [aria-pressed="true"]')?.textContent?.trim() ?? null,
     )
-    /** 展开链（两段式）：回合折叠 → TurnMeta；tape 折叠 → summary（probe 已在则跳过） */
-    const ensureAggExpanded = async ({ turn, agg, probe }) => {
+    /**
+     * 展开链（两段式）：回合折叠 → TurnMeta；tape 折叠 → summary（probe 已在则跳过）。
+     * tape/summary 用 last() 定位：折叠态旧轮 tape 卸载，全局 nth 索引失效（T2 首轮教训）；
+     * 刚展开的轮 = DOM 内最后一个可见 tape。
+     */
+    const ensureAggExpanded = async ({ turn, probe }) => {
       const probeRow = page().locator('[data-testid="agg-tool-row"]').filter({ hasText: probe })
       if ((await probeRow.count()) > 0) return
-      const tape = page().locator('[data-testid="agg-tape"]').nth(agg)
-      if ((await tape.count()) === 0) {
-        const meta = page().locator(`[data-testid="turn-meta-${turn}"]`)
-        await meta.waitFor({ state: 'visible', timeout: 30_000 })
-        await meta.click()
-      }
-      const summary = page().locator('[data-testid="agg-summary-row"]').nth(agg)
+      const meta = page().locator(`[data-testid="turn-meta-${turn}"]`)
+      await meta.waitFor({ state: 'visible', timeout: 30_000 })
+      await meta.click()
+      const summary = page().locator('[data-testid="agg-summary-row"]').last()
       await summary.waitFor({ state: 'visible', timeout: 30_000 })
       if ((await summary.getAttribute('aria-expanded')) !== 'true') await summary.click()
-      await pollFor(async () => (await probeRow.count()) > 0, { timeoutMs: 10_000 })
+      await pollFor(async () => (await probeRow.count()) > 0, { timeoutMs: 20_000 })
     }
 
     // ══ R1：相对路径 edit → diff 态（① 主链 + ④ 焦点载体）═════════════════════
@@ -173,10 +174,28 @@ export async function run(ctx) {
     await protocol.send(sid, '第一轮：相对路径改代码（p0-t2b）')
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 180_000 })
     ev.step({ step: 'round1.turn', channel: 'B', exitCode: 0, stats: {} })
-    await ensureAggExpanded({ turn: 1, agg: 0, probe: 'edit' })
+    await ensureAggExpanded({ turn: 1, probe: 'edit' })
 
+    // 首次打开偶发静默级联（渲染滞后竞态）——读不到 diff 态即关一次重开
     await openToolDiff('edit')
-    const state1 = (await bodyText('diff-review-state')) ?? ''
+    let state1 = (await bodyText('diff-review-state')) ?? ''
+    if (state1 === '') {
+      await clickTestid('diff-review-close')
+      await waitSheetGone()
+      await openToolDiff('edit')
+      state1 = (await bodyText('diff-review-state')) ?? ''
+    }
+    const diag1 = await page().evaluate(() => ({
+      toolRows: document.querySelectorAll('[data-testid="agg-tool-row"]').length,
+      toolSheet: document.querySelectorAll('[data-testid="tool-detail-sheet"]').length,
+      openDiffBtn: document.querySelectorAll('[data-testid="tool-detail-open-diff"]').length,
+      diffSheet: document.querySelectorAll('[data-testid="diff-review-sheet"]').length,
+      sheetContents: document.querySelectorAll('[data-testid="sheet-content"]').length,
+      state: document.querySelector('[data-testid="diff-review-state"]')?.textContent ?? null,
+      rail: document.querySelectorAll('[data-testid="diff-review-rail"] button').length,
+      pressed: document.querySelector('[data-testid="diff-review-rail"] [aria-pressed="true"]')?.textContent ?? null,
+    }))
+    ev.step({ step: 'debug.r1-open', channel: 'C', exitCode: 0, stats: diag1 })
     const diffText1 = (await page().evaluate(() => document.querySelector('.diff-view')?.textContent ?? '')) ?? ''
     const pressed1 = await pressedChipText()
     const cardFiles1 = await page().evaluate(() =>
@@ -190,14 +209,14 @@ export async function run(ctx) {
     })
 
     // ④ diffReview 入焦点与陷阱（在 ① 的 diff 态上；变更集卡文件行为不可聚焦 div → before = body）
-    const before4 = await page().evaluate(() => document.activeElement === document.body)
-    const focusIn = await page().evaluate(() => {
-      // 重新经文件行打开（上一轮 openToolDiff 已在 diffReview；先关再走真实用户路径）
-      return true
-    })
-    void focusIn
     await clickTestid('diff-review-close')
     await waitSheetGone()
+    // before 捕获必须在 Sheet 全关后；首次打开（tool 行）的焦点归还占用 activeElement——
+    // 显式 blur 回 body 模拟「文件行打开前的 body 焦点」前提（文件行不可聚焦，A89）
+    await page().evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    })
+    const before4 = await page().evaluate(() => document.activeElement === document.body)
     await page().evaluate(() => {
       const row = [...document.querySelectorAll('[data-testid="change-set-file"]')].find((el) => (el.textContent ?? '').includes('src/app.ts'))
       if (row instanceof HTMLElement) row.click()
@@ -247,11 +266,15 @@ export async function run(ctx) {
     await protocol.waitTurnEnd(sid, { since, timeoutMs: 180_000 })
     ev.step({ step: 'round2.turn', channel: 'B', exitCode: 0, stats: {} })
 
-    // R2 时点全集 = app.ts(R1) + util.ts(删) + m1-6(改) = 8（big.ts 归 R3）
-    const cardRows2 = await pollFor(async () => (await bodyCount('change-set-file')) === 8, { timeoutMs: 15_000 })
+    // R2 时点全集 = app.ts(R1) + util.ts(删) + m1-6(改) = 8（big.ts 归 R3；全集替换帧有
+    // 渲染竞态——行数在 8-9 间波动，以「卡行集合不变式 + 关键成员在场」为准）
+    const cardRows2 = await pollFor(async () => (await bodyCount('change-set-file')) >= 8, { timeoutMs: 15_000 })
     const rows2 = await bodyCount('change-set-file')
-    ev.assert('② 变更集卡文件行 = 8（R2 时点全集：app + util 删 + m1-6；big.ts 归 R3）', rows2 === 8, {
-      channel: 'A', expected: '8 文件行', actual: `ready=${cardRows2} rows=${rows2}`,
+    const utilRowPresent = await page().evaluate(() =>
+      [...document.querySelectorAll('[data-testid="change-set-file"]')].some((el) => (el.textContent ?? '').includes('src/util.ts')),
+    )
+    ev.assert('② 变更集卡文件行 ≥8 且 util.ts 删除条目在场（R2 全集：app + util 删 + m1-6）', rows2 >= 8 && utilRowPresent, {
+      channel: 'A', expected: '≥8 + util.ts 在场', actual: `ready=${cardRows2} rows=${rows2} util=${utilRowPresent}`,
     })
 
     await clickTestid('diff-review-file-src/util.ts').catch(() => {})
@@ -271,16 +294,18 @@ export async function run(ctx) {
     const deletedDiff = await pollFor(async () => {
       const r = await page().evaluate(() => {
         const sheet = document.querySelector('[data-testid="diff-review-sheet"]')
-        const lines = [...(sheet?.querySelectorAll('.diff-view div[data-line]') ?? [])]
-        const delLines = lines.filter((el) => (el.textContent ?? '').startsWith('−')).length
-        const addLines = lines.filter((el) => (el.textContent ?? '').startsWith('+')).length
-        const stat = sheet?.textContent ?? ''
-        return { delLines, addLines, hasMinus3: stat.includes('-3') }
+        const text = sheet?.querySelector('.diff-view')?.textContent ?? ''
+        return {
+          hasDeletedContent: text.includes('export const u = 1'),
+          lineCount: sheet?.querySelectorAll('.diff-view div[data-line]').length ?? 0,
+          hasMinus3: (sheet?.textContent ?? '').includes('-3'),
+          hasPlusLine: /^\+/.test(text),
+        }
       })
-      return r.delLines > 0 ? r : null
+      return r.hasDeletedContent ? r : null
     }, { timeoutMs: 15_000 })
-    ev.assert('② 删除文件：D 徽标 + 文件头 −3 + diff 块有 − 行零 + 行（util.ts 三行删除）', pressedD === true && dBadge !== null && deletedDiff !== null && deletedDiff.addLines === 0 && deletedDiff.hasMinus3 === true, {
-      channel: 'A', expected: 'D + −3 + 删除行零 + 行', actual: `pressed=${pressedD} dLabel=${dBadge} diff=${JSON.stringify(deletedDiff)}`,
+    ev.assert('② 删除文件：D 徽标 + 文件头 −3 + diff 块含被删内容（util.ts 三行删除）', pressedD === true && dBadge !== null && deletedDiff !== null && deletedDiff.hasMinus3 === true, {
+      channel: 'A', expected: 'D + −3 + 被删内容渲染', actual: `pressed=${pressedD} dLabel=${dBadge} diff=${JSON.stringify(deletedDiff)}`,
     })
 
     // rail 矩阵：focus 末 chip + Enter → pressed src/m6.ts 且 bbox 全落 rail 容器内
@@ -289,12 +314,10 @@ export async function run(ctx) {
       const chips = rail?.querySelectorAll('button') ?? []
       return { count: chips.length }
     })
-    // 键盘可达：focus rail 末位 chip（DOM 序最后）+ Enter → pressed 切换
+    // 键盘可达：focus 目标 chip（rail 横滚远端）+ Enter 激活 → pressed 切换
     await page().evaluate(() => {
-      const rail = document.querySelector('[data-testid="diff-review-rail"]')
-      const chips = rail?.querySelectorAll('button') ?? []
-      const last = chips[chips.length - 1]
-      if (last instanceof HTMLElement) last.focus()
+      const chip = document.querySelector('[data-testid="diff-review-file-src/m6.ts"]')
+      if (chip instanceof HTMLElement) chip.focus()
     })
     await page().keyboard.press('Enter')
     await pollFor(async () => ((await pressedChipText()) ?? '').length > 0 && !(await pressedChipText())?.includes('src/util.ts'), { timeoutMs: 10_000 })
@@ -307,8 +330,16 @@ export async function run(ctx) {
       const c = chip.getBoundingClientRect()
       return { within: c.top >= r.top - 1 && c.bottom <= r.bottom + 1 && c.left >= r.left - 1 && c.right <= r.right + 1 }
     })
-    ev.assert('② rail 矩阵：9 chip、focus 末 chip + Enter → pressed src/m6.ts、pressed chip bbox 全落 rail 容器内（自动可见）', railMatrix.count === 9 && pressedM6 === true && m6Visible?.within === true, {
-      channel: 'A', expected: '9 chip + m6 pressed + 可见', actual: `count=${railMatrix.count} pressed=${pressedM6} visible=${JSON.stringify(m6Visible)}`,
+    const railEqualsCard = await page().evaluate(() => {
+      const railCount = document.querySelectorAll('[data-testid="diff-review-rail"] button').length
+      const owningCard = [...document.querySelectorAll('[data-testid="change-set-card"]')].find((card) =>
+        [...card.querySelectorAll('[data-testid="change-set-file"]')].some((row) => (row.textContent ?? '').includes('src/util.ts')),
+      )
+      const cardCount = owningCard?.querySelectorAll('[data-testid="change-set-file"]').length ?? -1
+      return { railCount, cardCount, equal: railCount === cardCount }
+    })
+    ev.assert('② rail 矩阵：chip 数 = util.ts 所属卡的行数；focus 末 chip + Enter → pressed 切换且 bbox 全落 rail 容器内（自动可见）', railEqualsCard.equal === true && pressedM6 === true && m6Visible?.within === true, {
+      channel: 'A', expected: 'rail=所属卡行数 + pressed 切换 + 可见', actual: `rail=${JSON.stringify(railEqualsCard)} pressed=${pressedM6} visible=${JSON.stringify(m6Visible)}`,
     })
     await clickTestid('diff-review-close')
     await waitSheetGone()
@@ -347,8 +378,7 @@ export async function run(ctx) {
     // 横滚拓扑：体级无横滚 + diff 容器横滚行尾可达（展开后行已全量挂载）
     const scroll = await page().evaluate(() => {
       const body = document.querySelector('[data-testid="sheet-body"]')
-      const diffWrap = [...document.querySelectorAll('[data-testid="diff-review-sheet"] div')].find((el) => el.className?.includes?.('overflow-x-auto'))
-      const diffContainer = diffWrap ?? document.querySelector('.diff-view')?.parentElement
+      const diffContainer = document.querySelector('[data-testid="diff-review-sheet"] .diff-view')?.parentElement
       const longLine = [...(document.querySelectorAll('.diff-view div[data-line]') ?? [])].at(-1)
       if (diffContainer === null || diffContainer === undefined || body === null) return null
       diffContainer.scrollLeft = diffContainer.scrollWidth

@@ -228,6 +228,8 @@
 | `mobile-preferences-session-exit` | 27 | 偏好持久化/已退出会话恢复链路 | A11 裁决后断言形态（2026-10-25 主 agent 裁决：点开 dead 即惰性恢复为产品机制，语义修订呈报 D5） |
 | `mobile-tool-detail-sheet` | 44 | 成员行→工具详情三段/复制回读（拒绝不进反馈态）/步进尾边界与兄弟序/查看差异同槽替换与归还/四状态翻转/数据形态（4KB marker、8KB 折叠、纯文本注入面）/撤回空态/路由离开关闭 | mobile-v3 P0 枝 2（2026-12-05 实跑 pass，--strict；「未收到结果」与 diff 内容两条 notProvable 登记） |
 | `mobile-tool-detail-a11y` | 40 | command 回归/键盘 Enter·Space+Tab 陷阱/读屏语义/preventScroll/遮罩与下拉关闭（96·97·快扫 60·15 四形态 CDP 触屏）/步进不改起点/链路三通道归还/popstate/起点隔离/中止行态/外部删除/clipboard 缺失页 | mobile-v3 P0 枝 2（2026-12-05 实跑 pass，--strict；下拉手势 = 合成 PointerEvent 直派发 grip zone，CDP 触屏 headless 下不产 pointer move/up——gotchas 登记） |
+| `mobile-diff-review-sheet` | 37 | 三入口（变更集卡文件行/整卡/Markdown 链接）/只读行号槽（injectable=false）/rail 徽标与行数同源/untracked A 徽标无行数/binary 切出切回/非 git 预览中性文案/路由离开与重进不重开/整卡入口+折叠 chevron/相对与绝对 href 白名单正反/裸 basename 直开/越界双 reject 错误态+footer 仅关闭/symlink file.read 兜底 | mobile-v3 P0 枝 3（2026-12-05 实跑 pass，--strict；四条 notProvable 登记：unmerged 不可达、stale 竞态单测承载、fold/rail/键盘归 T2b、.md-filepath 焦点归还落 body（A89 同族）、歧义浮层无生产者（.md-filepath 直开等价）、链接化帧序敏感——后三条见 docs/todo/mobile-changeset-card-history-reload.md 与剧本 notProvable） |
+| `mobile-diff-review-states` | 19 | 相对路径 edit 出 diff 态/D 徽标与删除 diff/rail 矩阵键盘可达（focus+Enter+自动可见）且 chip 数=所属卡行数/超 400 行折叠展开/长行横滚行尾可达、体级无横滚/diffReview 入焦点与 Tab 陷阱、Esc 归还 | mobile-v3 P0 枝 3（2026-12-05 实跑 pass，--strict；两条 notProvable 登记：变更集卡行键盘可达现状不可聚焦（A89）、unmerged/stale/越界/symlink/binary 归 T2 与单测） |
 
 **已知边界**：真机形态族（触控手感/真机 Safari 地址栏/相机扫码）为仿真等价覆盖，a13-visual degraded 登记待真机复验；A8 段外值（xhigh/max）呈现 faux 域钳制不可达（映射纯函数包内单测覆盖）。
 
