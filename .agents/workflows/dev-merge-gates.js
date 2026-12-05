@@ -231,7 +231,17 @@ const SCHEMA_BY_KEY = {
     properties: {
       action: { type: "string", enum: ["draft", "no-release"], description: "draft = 已写入并 commit changeset 文件；no-release = 全部为非发布改动" },
       files: { type: "array", items: { type: "string" }, description: "已写入并 commit 的 .changeset/*.md 路径（action=draft 时必填）" },
-      skipReasons: { type: "array", items: { type: "string" }, description: "逐包跳过理由（action=no-release 时必填，格式「包名: 原因 + 证据」）" },
+      // 条目必须 = {pkg, reason} 对象（与 shared 校验器及 prompt 第 3 条对齐——曾误写
+      // items: string，agent 按 schema 返回字符串数组被校验器判非法，run 白跑一轮）
+      skipReasons: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { pkg: { type: "string" }, reason: { type: "string" } },
+          required: ["pkg", "reason"],
+        },
+        description: "逐包跳过理由（action=no-release 时必填；条目 = {pkg, reason}，pkg 与缺失清单包名完全一致——引擎按它对账）",
+      },
     },
   },
 };
