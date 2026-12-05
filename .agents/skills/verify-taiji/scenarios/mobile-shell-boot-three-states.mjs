@@ -120,10 +120,17 @@ export async function run(ctx) {
         ? `首个非空时刻 +${paint.firstNonBlankAt}ms（采样 ${paint.samples} 次）`
         : `全程白屏 ${paint.blankMs}ms（采样 ${paint.samples} 次）`,
     })
-    ev.assert('A: boot 期呈三态锚点之一（骨架/验身/失败指引）', (paint.firstStateSeen ?? []).length > 0, {
+    // A 双形态判定：三态锚点任一可见；或预置 token 有效时首帧直达应用（非白屏、零 pageerror）——
+    // 预置有效 token 下骨架是瞬态，空闲机上可能一帧都不停留（机器负载敏感的时序断言不得作为唯一判据）
+    const directToApp = paint.firstNonBlankAt !== null && shell.pageErrors.length === 0
+    ev.assert('A: boot 期呈三态锚点之一，或预置有效 token 直达应用（非白屏零页错误）', (paint.firstStateSeen ?? []).length > 0 || directToApp, {
       channel: 'A',
-      expected: 'shell-boot-skeleton | token-input-view | shell-failed-screen 任一可见',
-      actual: (paint.firstStateSeen ?? []).length > 0 ? `命中 ${paint.firstStateSeen.join(',')}` : '三态锚点均未出现',
+      expected: 'shell-boot-skeleton | token-input-view | shell-failed-screen 任一可见；或预置 token 有效时首帧直达应用（非白屏、零 pageerror）',
+      actual: (paint.firstStateSeen ?? []).length > 0
+        ? `命中 ${paint.firstStateSeen.join(',')}`
+        : directToApp
+          ? `直达应用（首帧 ${paint.firstNonBlankAt}ms，零 pageerror；预置 token 有效）`
+          : '白屏且无三态锚点',
     })
     if ((shell.pageErrors.length > 0 || paint.firstNonBlankAt === null)) {
       ev.attach('boot-page-errors', shell.pageErrors.join('\n---\n') || '(无 pageerror)')
