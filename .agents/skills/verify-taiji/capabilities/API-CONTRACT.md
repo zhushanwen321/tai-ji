@@ -259,6 +259,7 @@ runner 职责（scenario 只写业务步骤）：
 | L5 | **默认 runId 是秒级时间戳** | 同秒两个 run 会共享 dataDir（互踢真相被归因成「环境问题」） | 并发务必显式给 `--run-id` / `--name`（runner 已对 runId 做安全校验，但仍允许同名） |
 | L6 | **`vp` 只实现 19 个 capability**（契约登记 72 个） | 其余 53 个只有文档，没有单步 CLI | 走 scenario（`run.mjs`）或按文档手工驱动；后续按需扩 vp |
 | L7 | **`session.history` 的 `truncated` 语义** 以 runtime 为准 | 大历史下 messages 可能被截断 | 断言关键文本用 `--limit-turns` 收窄 + grep，不要假设全量 |
+| L8 | **`openMobileShell`（`scenarios/lib/mobile-shell-helper.mjs`）缺省不授浏览器权限**——clipboard 写读在未授权 context 下恒 `NotAllowedError` | 复制回读类断言（剪贴板 `readText()` 证据）在缺省装配下不可达 | opt-in 参数 `grantClipboard: true`（mobile-v3 P0 枝 2 增）：为真时 `context.grantPermissions(['clipboard-read','clipboard-write'])`；消费先例 `scenarios/mobile-tool-detail-sheet.mjs` |
 
 ## 8. dev-flow D3 调用形态（唯一引擎可用形态 = D0 生成的 .mjs wrapper）
 

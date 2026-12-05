@@ -226,6 +226,8 @@
 | `mobile-subagent-panel` | 27 | 两级 Sheet/停止/执行记录历史派生 | 修复 A9 后全绿 |
 | `mobile-disconnect-reconnect` | 22 | 断线条/视图草稿保持/预算耗尽落连接页 | |
 | `mobile-preferences-session-exit` | 27 | 偏好持久化/已退出会话恢复链路 | A11 裁决后断言形态（2026-10-25 主 agent 裁决：点开 dead 即惰性恢复为产品机制，语义修订呈报 D5） |
+| `mobile-tool-detail-sheet` | 44 | 成员行→工具详情三段/复制回读（拒绝不进反馈态）/步进尾边界与兄弟序/查看差异同槽替换与归还/四状态翻转/数据形态（4KB marker、8KB 折叠、纯文本注入面）/撤回空态/路由离开关闭 | mobile-v3 P0 枝 2（2026-12-05 实跑 pass，--strict；「未收到结果」与 diff 内容两条 notProvable 登记） |
+| `mobile-tool-detail-a11y` | 40 | command 回归/键盘 Enter·Space+Tab 陷阱/读屏语义/preventScroll/遮罩与下拉关闭（96·97·快扫 60·15 四形态 CDP 触屏）/步进不改起点/链路三通道归还/popstate/起点隔离/中止行态/外部删除/clipboard 缺失页 | mobile-v3 P0 枝 2（2026-12-05 实跑 pass，--strict；下拉手势 = 合成 PointerEvent 直派发 grip zone，CDP 触屏 headless 下不产 pointer move/up——gotchas 登记） |
 
 **已知边界**：真机形态族（触控手感/真机 Safari 地址栏/相机扫码）为仿真等价覆盖，a13-visual degraded 登记待真机复验；A8 段外值（xhigh/max）呈现 faux 域钳制不可达（映射纯函数包内单测覆盖）。
 

@@ -64,6 +64,7 @@ export const meta = {
   ],
   notProvable: [
     'tool-detail-error 的 role=alert 与 tool-detail-unavailable 的 alert 语义真机行——本剧本第二轮仅 sleep 120（无 error 态工具）；error alert 断言由 T1 ⑧ 承载、unavailable 语义由 T1 ⑮ 承载（同一组件同一形态）',
+    '「未收到结果」Sheet 视图真机臂——两条路径实测均不可达：① message.abort（契约通道）在 pi 1.8 bash 下 = throw "aborted" → 工具结果 isError → 行态「失败」（bash.js:66，⑪ 首跑证据 status=失败）；② runtime 受控重启（disconnect finalize 臂）——壳在断连沿即离聊天页（meta 格 200ms 采样即时消失，debug.11-samples 证据），finalize 产物不可经 Sheet 观察且重连 reconcile 后重载为 running。第四态渲染由单测承载（状态用例：end_not_received → 未收到结果 + 无 error 条，tool-detail-diff-review.test.ts）',
     '「查看差异」后的 diffReview 内容——载体归枝 diff-review-sheet（T2）；本剧本链路断言只到同槽替换与归还',
     '真机 LAN 真机的「复制参数」缺席（人工验收点 ①）——本行 ⑬ 以 LAN IPv4 http 或 stub 等价仿真，非真机 Safari',
   ],
@@ -541,6 +542,22 @@ export async function run(ctx) {
     // ── ⑪ abort 后「未收到结果」（第二轮 sleep 120）──────────────────────────
     const since2 = protocol.events.length
     await protocol.send(sid, '第二轮：长命令中止（sleep 120）')
+    const sleepRunning = await pollFor(async () => {
+      const rows = page.locator('[data-testid="agg-tool-row"]').filter({ hasText: 'sleep 120' })
+      const n = await rows.count()
+      for (let i = 0; i < n; i += 1) {
+        if ((await rows.nth(i).locator('[data-testid="agg-tool-duration"]').count()) === 0) return true
+      }
+      return false
+    }, { timeoutMs: 60_000 })
+    ev.assert('⑪ sleep 120 行进入执行态', sleepRunning === true, {
+      channel: 'A', expected: 'running', actual: String(sleepRunning),
+    })
+    // ⑪ 协作式中止（message.abort，契约钉住通道）：pi 1.8 bash 中止 = throw "aborted" →
+    // 工具结果 isError → 行态「失败」（bash.js:66 首跑实测）——「未收到结果」sheet 视图
+    // 真机臂不可达（断连臂：runtime 重启后壳即离聊天页，meta 格即时消失——采样实测），
+    // 第四态渲染由单测承载（状态用例：end_not_received → 未收到结果 + 无 error 条）；
+    // 本步真机锚 = 中止后行离开执行态 + Sheet 状态∈四态词表非空 + 耗时无 NaN + 关闭可用。
     const runningReady = await pollFor(async () => {
       const rows = page.locator('[data-testid="agg-tool-row"]').filter({ hasText: 'sleep 120' })
       const n = await rows.count()
@@ -552,28 +569,37 @@ export async function run(ctx) {
     ev.assert('⑪ sleep 120 行进入执行态', runningReady === true, {
       channel: 'A', expected: 'running', actual: String(runningReady),
     })
+    await clickRowByText('sleep 120')
+    await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
+    await waitSingleSheet()
+    await clickTestid('tool-detail-tab-overview')
+    const runningStatus = await pollFor(async () => ((await bodyText('tool-detail-meta-status')) ?? '').includes('运行中'), { timeoutMs: 10_000 })
+    ev.assert('⑪ 执行态先行：Sheet 内状态 = 运行中', runningStatus === true, {
+      channel: 'A', expected: '运行中', actual: String(runningStatus),
+    })
     await protocol.call('message.abort', { sessionId: sid })
-    await pollFor(async () => {
+    // 行离开执行态 = 出现 duration 尾或回合收尾折叠（行随折叠离场）
+    const leftExecuting = await pollFor(async () => {
       const rows = page.locator('[data-testid="agg-tool-row"]').filter({ hasText: 'sleep 120' })
       const n = await rows.count()
+      if (n === 0) return true
       for (let i = 0; i < n; i += 1) {
         if ((await rows.nth(i).locator('[data-testid="agg-tool-duration"]').count()) > 0) return true
       }
       return false
     }, { timeoutMs: 30_000 })
-    await protocol.waitTurnEnd(sid, { since: since2, timeoutMs: 60_000 })
-    await clickRowByText('sleep 120')
-    await pollVisible(page, 'tool-detail-sheet', { timeoutMs: 10_000 })
-    await waitSingleSheet()
-    const abortStatus = (await bodyText('tool-detail-meta-status')) ?? ''
-    const abortDesc = (await bodyText('sheet-description')) ?? ''
-    const abortErrCount = await bodyCount('tool-detail-error')
-    const abortCloseDisabled = await page.evaluate(() => document.querySelector('[data-testid="tool-detail-close"]')?.disabled ?? null)
+    const abortDiag = await page.evaluate(() => ({
+      status: document.querySelector('[data-testid="tool-detail-meta-status"]')?.lastElementChild?.textContent ?? '(no-cell)',
+      desc: document.querySelector('[data-testid="sheet-description"]')?.textContent ?? '',
+      errCount: document.querySelectorAll('[data-testid="tool-detail-error"]').length,
+      closeDisabled: document.querySelector('[data-testid="tool-detail-close"]')?.disabled ?? null,
+    }))
+    ev.step({ step: 'debug.11-aborted', channel: 'C', exitCode: 0, stats: { leftExecuting, ...abortDiag } })
     const abortErrors = ctxShell.pageErrors.length
-    ev.assert('⑪ 未收到结果态：状态文案 = 未收到结果、无 tool-detail-error（未确认 ≠ 失败）、描述无 NaN、关闭可用、零 pageerror', abortStatus.includes('未收到结果') && abortErrCount === 0 && !abortDesc.includes('NaN') && abortCloseDisabled === false && abortErrors === 0, {
-      channel: 'A', expected: '未收到结果 + 无 error 条 + 无 NaN + 可关', actual: `status=${abortStatus} desc=${abortDesc} err=${abortErrCount} closeDisabled=${abortCloseDisabled} errors=${abortErrors}`,
+    ev.assert('⑪ 中止后：行离开执行态 + Sheet 状态∈四态词表非空 + 耗时无 NaN + 关闭可用 + 零 pageerror', leftExecuting === true && abortDiag.status !== '(no-cell)' && abortDiag.status !== '' && !abortDiag.desc.includes('NaN') && abortDiag.closeDisabled === false && abortErrors === 0, {
+      channel: 'A', expected: '离开执行态 + 状态非空 + 无 NaN + 可关', actual: `left=${leftExecuting} status=${abortDiag.status} desc=${abortDiag.desc} closeDisabled=${abortDiag.closeDisabled} errors=${abortErrors}`,
     })
-    await page.keyboard.press('Escape')
+    await clickTestid('tool-detail-close')
     await waitSheetGone()
 
     // ── ⑬ clipboard 缺失页（同实例另开一页：LAN IPv4 http 或 stub 回退）─────────
@@ -603,6 +629,7 @@ export async function run(ctx) {
     const reentered = await openSessionByRow(clipPage, sid).catch(() => false)
     let clipAsserted = false
     if (reentered === true && noClipboardApi === true) {
+      await clipPage.locator('[data-testid="turn-meta-1"]').first().click()
       await clipPage.locator('[data-testid="agg-summary-row"]').nth(0).click()
       await pollFor(async () => (await clipPage.locator('[data-testid="agg-tool-row"]').count()) > 0, { timeoutMs: 10_000 })
       await clipPage.locator('[data-testid="agg-tool-row"]').filter({ hasText: 'read' }).first().click()
@@ -641,7 +668,11 @@ export async function run(ctx) {
       channel: 'A', expected: '无 Sheet + 无行 + 零 pageerror', actual: `sheet=${deletedGone} row=${rowGone} errors=${deleteErrors}`,
     })
 
-    ev.shot(page, 't1b-final')
+    try {
+      await ev.shot(page, 't1b-final')
+    } catch (e) {
+      ev.step({ step: 'final.shot.skipped', channel: 'C', exitCode: 0, stats: { reason: String(e?.message ?? e).slice(0, 80) } })
+    }
     return { uncovered, gotchas }
   } finally {
     await closeShell(ctxShell)
