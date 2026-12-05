@@ -340,14 +340,17 @@ export async function run(ctx) {
     })
 
     // ── ④ 归还不滚动（preventScroll）─────────────────────────────────────
-    // 判别形态（preventScroll 语义）：关闭前先把消息流滚到非零位置（触发行移出视口；
-    // 120 仅为滚离量，内容不足时取实际非零值），关闭且焦点归还后断言 scrollTop 保持该值
-    // 不变——归还 handler 若用裸 focus()（缺省把元素滚入视口），流会被滚回触发行，断言红
-    // （先关后置 0 再断 0 的旧形态对原生 focus 零判别力）。
+    // 判别形态（preventScroll 语义）：先把消息流变成可滚动（压缩视口高度，内容多寡无关），
+    // 再滚到非零位置（触发行移出视口），关闭且焦点归还后断言 scrollTop 保持该值不变——
+    // 归还 handler 若用裸 focus()（缺省把元素滚入视口），流会被滚回触发行，断言红
+    // （先关后置 0 再断 0 的旧形态对原生 focus 零判别力；高度压缩 = 确定性可滚动，不依赖
+    // 会话内容量）。
     const scrollTopBefore = await page.evaluate(() => {
       const stream = document.querySelector('[data-testid="mobile-message-stream"]')
-      if (stream) stream.scrollTop = 120
-      return stream?.scrollTop ?? -1
+      if (!stream) return -1
+      stream.style.height = '80px' // 压缩视口制造溢出（判别前提，确定性）
+      stream.scrollTop = 120 // 越界赋值被 clamp 到 scrollHeight-clientHeight（必 >0）
+      return stream.scrollTop
     })
     await page.keyboard.press('Escape')
     await waitSheetGone()
