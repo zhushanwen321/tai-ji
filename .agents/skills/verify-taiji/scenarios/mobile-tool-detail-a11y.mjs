@@ -214,11 +214,10 @@ export async function run(ctx) {
       await pollVisible(page, 'sheet-diff-review-placeholder', { timeoutMs: 10_000 })
       await waitSingleSheet()
     }
+    // 占位 Sheet（枝 1）无 footer 槽——关闭走 Esc（reka update:open → closeSheet 同链）
     const closeDiffPlaceholder = async () => {
-      await page.evaluate(() => {
-        const btn = document.querySelector('.mobile-sheet-diff-review [data-testid="sheet-footer"] button')
-        if (btn instanceof HTMLElement) btn.click()
-      })
+      await page.mouse.move(2, 2)
+      await page.keyboard.press('Escape')
       await waitSheetGone()
     }
 
