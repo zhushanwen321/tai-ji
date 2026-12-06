@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process'
 import { closeShell, openConnectedShell, openSessionByRow, pollFor, pollVisible, backToList } from './lib/mobile-drive.mjs'
 
 const RESPONSES = [
-  { toolCalls: [{ name: 'bash', args: { command: 'sleep 6' } }], stopReason: 'toolUse' },
+  { toolCalls: [{ name: 'bash', args: { command: 'sleep 25' } }], stopReason: 'toolUse' },
   { text: '会话行冒烟完成（R2S1-T4-DONE）。', stopReason: 'stop' },
 ]
 
@@ -105,8 +105,17 @@ export async function run(ctx) {
       const time = await rowTextOf('session-row-time')
       return (pill ?? '').includes('运行中') && /^运行 \d{2}:\d{2}$/.test(time ?? '')
     }, { timeoutMs: 30_000, intervalMs: 400 }).catch(() => false)
+    const listing = await protocol.call('session.list', {}, { timeoutMs: 30_000 }).catch(() => null)
+    const groups = Array.isArray(listing?.groups) ? listing.groups : []
+    const flat = groups.flatMap((g) => Array.isArray(g?.sessions) ? g.sessions : [])
+    const s1meta = flat.find((x) => x?.id === sid) ?? null
+    // 切聊天页再回列表（探测列表页行派生的响应性刷新）
+    await openSessionByRow(page(), sid)
+    await new Promise((r) => setTimeout(r, 1500))
+    await backToList(page(), { timeoutMs: 15_000 })
     const pillText = await rowTextOf('session-row-status')
     const timeA = await rowTextOf('session-row-time')
+    gotchas.push(`session.list s1=${JSON.stringify(s1meta)}; listingShape=${Array.isArray(listing) ? 'arr' : typeof listing}, keys=${listing && typeof listing === 'object' ? Object.keys(listing).slice(0, 6).join(',') : '-'}`)
     await new Promise((r) => setTimeout(r, 2100))
     const timeB = await rowTextOf('session-row-time')
     ev.assert('① 运行族行 pill「运行中」+ 时间「运行 MM:SS」走表（两次读数不同）', runRow && timeA !== timeB, {

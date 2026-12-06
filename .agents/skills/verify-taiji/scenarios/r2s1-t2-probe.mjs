@@ -49,14 +49,17 @@ export async function run(ctx) {
 
   // 等 3s 后 dump 事实
   await new Promise((r) => setTimeout(r, 3000))
-  const dump1 = await page().evaluate(() => ({
+  const dump1 = await page().evaluate((sidv) => ({
+    rowPill: document.querySelector(`[data-testid="session-row-${sidv}"] [data-testid="session-row-status"]`)?.textContent ?? '(no-pill)',
+    rowTime: document.querySelector(`[data-testid="session-row-${sidv}"] [data-testid="session-row-time"]`)?.textContent ?? '(no-time)',
+    rowGroup: document.querySelector(`[data-testid="session-row-${sidv}"]`)?.closest('section')?.getAttribute('data-testid') ?? '(no-row)',
     stopBtn: document.querySelector('[data-testid="mobile-composer-stop"]') !== null,
     sendBtn: document.querySelector('[data-testid="mobile-composer-send"]') !== null,
     statusLine: document.querySelector('[data-testid="chat-status-line"]')?.textContent ?? '(no-el)',
     runBand: document.querySelector('[data-testid="mobile-run-band"]')?.textContent ?? '(no-el)',
     streamChildren: document.querySelector('[data-testid="mobile-message-stream"]')?.children.length ?? -1,
     streamHead: document.querySelector('[data-testid="mobile-message-stream"]')?.textContent?.slice(0, 150) ?? '(no-el)',
-  }))
+  }), sid)
   ev.step({ step: 'dump.t3s', channel: 'C', exitCode: 0, stats: dump1 })
 
   // 等 turn 结束（sleep 8 + 文本）
