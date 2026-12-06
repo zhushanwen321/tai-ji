@@ -40,13 +40,15 @@ _T0 = time.monotonic()
 
 DEFAULTS = {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 30.0}
 
-# fallow audit 基线快照自清参数（fallow 工具跑完不自清，包装层收尾兜底）。
+# fallow audit 基线快照自清（fallow 工具跑完不自清，包装层兜底：开头补清 + 收尾即删）。
 # 快照 = fallow 为区分「本次新引入 / 历史已有」在 $TMPDIR 下 checkout 的
-# detached worktree（fallow-audit-base-cache-*），每次 gates 运行积累一批。
-# 年龄门槛保证并行 dev-merge gates（两线并行已裁决）正在使用的快照不被误删：
-# 快照在 checkout 完成时 mtime 定格，审计分钟级完成，24h 余量充足。
+# detached worktree（fallow-audit-base-cache-*）。它以 detached worktree 注册进
+# `git worktree list`，taiji landing 页全量展示该列表——常驻快照成为 UI 噪声。
+# 为什么不按龄保留（旧版 24h 门槛已退役）：实测 taiji 仓 314 文件 diff，cold
+# 8.6s / warm 5.6s——缓存复用只省 ~3s，不值得快照常驻。
+# 并发权衡：fallow 允许多进程共享同一快照，双会话并行开 PR 时先跑完方会删掉
+# 另一方正在用的快照——对方审计失败、重跑即恢复（无数据损坏），低频场景接受。
 FALLOW_SNAPSHOT_GLOB = "fallow-audit-base-cache-*"
-FALLOW_SNAPSHOT_MAX_AGE_H = 24
 
 # 除 complexity/circular/unresolved 外，introduced 后计入 WARN 的 dead-code 类别
 WARN_DEAD_CODE_KINDS = [
@@ -163,29 +165,31 @@ def run_audit(repo_root: Path, base: str) -> dict:
 
 
 def cleanup_fallow_snapshots() -> None:
-    """收尾自清 fallow audit 的基线快照残留（tmp worktree，工具本身跑完不清理）。
+    """清全部 fallow audit 基线快照残留（跑完即删，不按龄保留）。
 
-    只删 mtime 超龄（FALLOW_SNAPSHOT_MAX_AGE_H）的快照目录 + `git worktree prune`
-    （幂等，只清目录已消失的登记，目录仍在的登记不受影响）。所有失败静默降级——
-    清理是收尾兜底，不得影响门禁主流程与退出码。
+    设计依据见文件头 FALLOW_SNAPSHOT_GLOB 注释段（缓存收益 ~3s 不值常驻）。
+    删快照目录 + `git worktree prune`（幂等，只清目录已消失的登记）。所有失败
+    静默降级——清理是收尾兜底，不得影响门禁主流程与退出码。
     """
-    cutoff = time.time() - FALLOW_SNAPSHOT_MAX_AGE_H * 3600
     removed = 0
     try:
         for d in Path(tempfile.gettempdir()).glob(FALLOW_SNAPSHOT_GLOB):
             try:
-                if d.stat().st_mtime >= cutoff:
-                    continue
-                shutil.rmtree(d, ignore_errors=True)
-                if d.exists():
-                    continue  # 删除未完成的保留待下轮
+                if d.is_dir():
+                    shutil.rmtree(d, ignore_errors=True)
+                    if d.exists():
+                        continue  # 删除未完成的保留待下轮
+                else:
+                    # .lock / .last-used 散文件是目录的兄弟节点（同名前缀）；
+                    # .lock 审计结束后 fallow 不自删且为空文件，目录没了就是孤儿
+                    d.unlink(missing_ok=True)
                 removed += 1
             except OSError:
                 continue
     except OSError:
         pass
     if removed:
-        print(f"cleanup: 已自清 {removed} 个超龄（>{FALLOW_SNAPSHOT_MAX_AGE_H}h）fallow 基线快照")
+        print(f"cleanup: 已清 {removed} 个 fallow 基线快照（跑完即删）")
     try:
         repo_root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
                                    capture_output=True, text=True).stdout.strip()
@@ -327,11 +331,14 @@ def parse_argv(args: list[str]) -> None:
 
 
 def main() -> None:
-    # finally 兜底自清 fallow 基线快照：sys.exit（含 run_audit 内 exit 2）抛 SystemExit
-    # 同样触发 finally，清理不漏任何退出路径；清理自身静默降级，不影响退出码
+    # 开头先补清：finally 只覆盖正常退出路径，上一轮被 SIGKILL 等中断留下的快照
+    # 残留在这里清掉。清理自身静默降级，不影响门禁主流程与退出码。
+    cleanup_fallow_snapshots()
     try:
         main_inner()
     finally:
+        # sys.exit（含 run_audit 内 exit 2）抛 SystemExit 同样触发 finally，
+        # 跑完即删不漏任何退出路径
         cleanup_fallow_snapshots()
 
 
