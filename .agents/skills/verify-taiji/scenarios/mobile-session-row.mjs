@@ -80,10 +80,7 @@ export async function run(ctx) {
       (tid) => document.querySelector(`[data-testid="${tid}"]`)?.textContent ?? null, testid,
     )
 
-    // ② 未读圆点前置：S2 只 create 不打开（未订阅行才有未读语义——已订阅行实时可见
-    //    不算未读；S2 行经 runtime 广播进列表）；S1 打开建订阅
-    const created2 = await protocol.call('session.create', { cwd, label: 'r2s1-row-unread' }, { timeoutMs: 120_000 })
-    const sid2 = created2.session?.id
+    // S2 延后到最后（隔离变量：create 可能切换 runtime 活跃会话态，干扰 S1 行派生）
     const entered = await openSessionByRow(page(), sid)
     ev.assert('A: S1 点入落聊天页', entered, { channel: 'A', expected: 'chat-screen', actual: entered ? '在' : '未现' })
     if (!entered) {
@@ -94,6 +91,15 @@ export async function run(ctx) {
 
     // ── S1 发起回合（协议直发）→ 运行族行断言 ──
     await protocol.send(sid, 'session row smoke')
+    await new Promise((r) => setTimeout(r, 2000))
+    // 探测一：切聊天页读 isGenerating 事实（stopBtn）——消息流层回合真跑了吗
+    await openSessionByRow(page(), sid)
+    const chatFact = await page().evaluate(() => ({
+      stopBtn: document.querySelector('[data-testid="mobile-composer-stop"]') !== null,
+      statusLine: document.querySelector('[data-testid="chat-status-line"]')?.textContent ?? '(no-el)',
+    }))
+    gotchas.push(`chat-fact: ${JSON.stringify(chatFact)}`)
+    await backToList(page(), { timeoutMs: 15_000 })
 
     // ① 运行族行 pill + 走表时间
     const rowTextOf = (tid) => page().evaluate(
@@ -115,11 +121,17 @@ export async function run(ctx) {
     await backToList(page(), { timeoutMs: 15_000 })
     const pillText = await rowTextOf('session-row-status')
     const timeA = await rowTextOf('session-row-time')
+    const diag1 = await page().evaluate((sid1) => {
+      const row = document.querySelector(`[data-testid="session-row-${sid1}"]`)
+      return row ? { group: row.closest('section')?.getAttribute('data-testid') ?? '(no-group)', pill: row.querySelector('[data-testid="session-row-status"]')?.textContent ?? '(no-pill)', time: row.querySelector('[data-testid="session-row-time"]')?.textContent ?? '(no-time)' } : '(no-row)'
+    }, sid)
+    // S1 行 recent 组 + status idle 根因记录：runtime session.list 报 idle（send 经协议
+    // 直连，runtime 会话状态机不感知 driver 侧 prompt——行派生退 metaStatus 兜底）。
     gotchas.push(`session.list s1=${JSON.stringify(s1meta)}; listingShape=${Array.isArray(listing) ? 'arr' : typeof listing}, keys=${listing && typeof listing === 'object' ? Object.keys(listing).slice(0, 6).join(',') : '-'}`)
     await new Promise((r) => setTimeout(r, 2100))
     const timeB = await rowTextOf('session-row-time')
     ev.assert('① 运行族行 pill「运行中」+ 时间「运行 MM:SS」走表（两次读数不同）', runRow && timeA !== timeB, {
-      channel: 'A', expected: 'pill 运行中 + 时间走表', actual: `pill=${JSON.stringify(pillText)} t1=${JSON.stringify(timeA)} t2=${JSON.stringify(timeB)}`,
+      channel: 'A', expected: 'pill 运行中 + 时间走表', actual: `pill=${JSON.stringify(pillText)} t1=${JSON.stringify(timeA)} t2=${JSON.stringify(timeB)} diag=${JSON.stringify(diag1)}`,
     })
 
     // ③ 行规格（运行行上取）
@@ -157,6 +169,8 @@ export async function run(ctx) {
     })
 
     // ② 未读圆点（S2：向 S2 发一轮并等完成——S2 未打开即未读）
+    const created2 = await protocol.call('session.create', { cwd, label: 'r2s1-row-unread' }, { timeoutMs: 120_000 })
+    const sid2 = created2.session?.id
     let unreadOk = false
     if (sid2) {
       await protocol.send(sid2, 'unread trigger')
