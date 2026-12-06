@@ -1071,7 +1071,7 @@ async function main(): Promise<Record<string, unknown>> {
             const stillNote = rerunStatus === "SKIP" ? "复跑一次仍 SKIP" : "复跑输出无 test-growth 门记录";
             disclosures.push({
               item: "test-growth",
-              reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）；${stillNote}——不当 PASS 处理，等安静窗（负载回落，实测 40-55s）后重跑或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
+              reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）；${stillNote}——不当 PASS 处理，按披露原因修复运行条件（补快照 / 校准轮）或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
             });
             log("[gates] test-growth SKIP ×2 → 门未执行，独立披露（其余门全绿照常放行）");
             gatesStatus = "pass";

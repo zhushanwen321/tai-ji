@@ -292,7 +292,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-a628e634"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-74a58110"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -1366,7 +1366,7 @@ async function main(): Promise<Record<string, unknown>> {
             const stillNote = rerunStatus === "SKIP" ? "复跑一次仍 SKIP" : "复跑输出无 test-growth 门记录";
             disclosures.push({
               item: "test-growth",
-              reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）；${stillNote}——不当 PASS 处理，等安静窗（负载回落，实测 40-55s）后重跑或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
+              reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）；${stillNote}——不当 PASS 处理，按披露原因修复运行条件（补快照 / 校准轮）或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
             });
             log("[gates] test-growth SKIP ×2 → 门未执行，独立披露（其余门全绿照常放行）");
             gatesStatus = "pass";

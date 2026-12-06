@@ -2388,7 +2388,7 @@ await step("gate-suite", async () => {
       gates.testGrowth = growth === null ? "未执行（门脚本缺失，已披露）" : growth.state === "pass" ? "pass" : "skip（门未执行，已披露）";
       if (budget.verdict === "skip") skippedSteps.push({ step: "gate-suite/test-budget", reason: budget.detail });
       if (growth !== null && growth.state === "skip") {
-        skippedSteps.push({ step: "gate-suite/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足），复跑一次仍 SKIP——门未执行，不当 PASS 处理；等安静窗（负载回落）后重跑或经校准轮登记基线后重新发起" });
+        skippedSteps.push({ step: "gate-suite/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足），复跑一次仍 SKIP——门未执行，不当 PASS 处理；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
       }
       log(`[gate-suite] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} test-budget=${budget.verdict} test-growth=${gates.testGrowth}${round > 1 ? `（第 ${round} 轮收敛）` : "（首轮全绿）"}${budget.detail === "" ? "" : `\n[gate-suite] 耗时预算对账（插桩口径）：\n${budget.detail}`}`);
       // PR 规模披露（非门禁）：dev 线累积 diff 的体量让用户知情，供 push 授权决策参考
@@ -2692,7 +2692,7 @@ await step("final-gates", async () => {
       gates.metrics = met?.verdict ?? "pass";
       gates.testGrowth = !growthScriptPresent ? "未执行（门脚本缺失，已披露）" : lastGrowth === null ? "未执行" : lastGrowth.state === "pass" ? "pass" : "skip（门未执行，已披露）";
       if (lastGrowth !== null && lastGrowth.state === "skip") {
-        skippedSteps.push({ step: "final-gates/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足），复跑一次仍 SKIP——门未执行，不当 PASS 处理；等安静窗（负载回落）后重跑或经校准轮登记基线后重新发起" });
+        skippedSteps.push({ step: "final-gates/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足），复跑一次仍 SKIP——门未执行，不当 PASS 处理；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
       }
       // 结果文件读取失败不推翻 gate 判定（pre-merge exit 0 才走到这里，是权威），但披露
       // 不伪造 PASS——标注未读到；只有读到的真实非 PASS 值才拦
