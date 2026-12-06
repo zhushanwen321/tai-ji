@@ -18,7 +18,7 @@ import { execFileSync } from 'node:child_process'
 import { closeShell, openConnectedShell, openSessionByRow, pollFor, pollVisible } from './lib/mobile-drive.mjs'
 
 const RESPONSES = [
-  { toolCalls: [{ name: 'bash', args: { command: 'sleep 8' } }], stopReason: 'toolUse' },
+  { toolCalls: [{ name: 'bash', args: { command: 'sleep 30' } }], stopReason: 'toolUse' },
   { text: '运行现场冒烟完成（R2S1-T2-DONE）。', stopReason: 'stop' },
 ]
 
@@ -122,16 +122,23 @@ export async function run(ctx) {
       channel: 'A', expected: '生成中 + 第 N 轮 + 已完成段 + 无子代理段', actual: `status=${JSON.stringify(statusText)} band=${JSON.stringify(bandText)}`,
     })
 
-    // ② 运行带点击开 subagentList；关闭后运行带仍在
+    // ② 运行带点击开 runSettings（r2-s3 G4 设计裁决：运行管理主页；子代理段跳 subagentList）；
+    // 关闭后运行带仍在
     await page().evaluate(() => {
       const el = document.querySelector('[data-testid="mobile-run-band"]')
       if (el instanceof HTMLElement) el.click()
     })
     const sheetOpened = await pollFor(async () => (await bodyCount('sheet-content')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => false)
     const sheetTitle = await page().evaluate(() => document.querySelector('[data-testid="sheet-title"]')?.textContent ?? '')
-    ev.assert('②a 运行带点击打开子代理列表 Sheet（空态可表达）', sheetOpened === true, {
-      channel: 'A', expected: 'sheet-content 恰一份', actual: `title=${JSON.stringify(sheetTitle)}`,
+    const runSheetOpened = await pollFor(async () => (await bodyCount('mobile-run-settings-sheet')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => false)
+    ev.assert('②a 运行带点击打开运行设置 Sheet（数值段可表达）', runSheetOpened === true, {
+      channel: 'A', expected: 'run-settings-sheet 恰一份', actual: `title=${JSON.stringify(sheetTitle)}`,
     })
+    await page().evaluate(() => {
+      // 关闭路径：点子代理段换槽 subagentList（其 close 钮可关）——同时验证 P-4A 换槽语义
+      document.querySelector('[data-testid="mobile-run-settings-subagents"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await pollFor(async () => (await bodyCount('subagent-sheet-close')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => {})
     await page().evaluate(() => {
       const el = document.querySelector('[data-testid="subagent-sheet-close"]')
       if (el instanceof HTMLElement) el.click()
