@@ -140,6 +140,14 @@ if [[ "$SKIP_SYNC" != "true" ]]; then
         [[ "$_branch" == "main" || "$_branch" == "master" ]] && continue
         [[ -z "$_branch" ]] && continue
 
+        # 脏 worktree 跳过同步（改动归属红线）：会话在途的未提交工作绝不能被
+        # 本脚本的 merge 卷入冲突态（2026-12-06 v0.13.9 发布实证：同步把三个
+        # 有大量未提交 WIP 的兄弟 worktree 置入冲突态，靠 merge --abort 才恢复）
+        if [ -n "$(git -C "$WORKSPACE_ROOT/$_wt_name" status --porcelain 2>/dev/null | head -1)" ]; then
+            echo "  跳过 $_wt_name（有未提交改动，同步留给其会话自行处理）"
+            continue
+        fi
+
         echo "同步 $_wt_name ($_branch)..."
 
         cd "$WORKSPACE_ROOT/$_wt_name"
