@@ -44,8 +44,9 @@ export const meta = {
         stopReason: 'toolUse',
       },
       { text: '收到选择，演示结束。', stopReason: 'stop' },
-      // 第 10 组：长回复拉出 running 窗口 + 排队第二条的消化步（停止后若队列自动接跑则消费）
-      { text: '这是用于运行态截图的长回复。'.repeat(20), stopReason: 'stop' },
+      // 第 10 组：长回复拉出 running 窗口（≈26s @ tps 25，覆盖 14-18 全部运行态截图）
+      // + 排队第二条的消化步（停止后若队列自动接跑则消费）
+      { text: '这是用于运行态截图的长回复。'.repeat(30), stopReason: 'stop' },
       { text: '排队消息已收到并处理完成。', stopReason: 'stop' },
     ],
   },
@@ -275,15 +276,16 @@ export async function run(ctx) {
     await pollVisible(page(), 'mobile-timing-menu', { timeoutMs: 6_000, intervalMs: 250 })
     await sleep(400)
     await ev.shot(page(), '22-timing-menu')
-    await click('mobile-overlay-timing').catch(() => {})
-    // Esc 关浮层
-    await page().keyboard.press('Escape')
-    await sleep(500)
+    // 收回时机菜单 + 关浮层（把手 @click 直连 closeSheet）
+    await click('mobile-timing-caret')
+    await click('mobile-input-overlay-handle')
+    await pollFor(async () => !(await overlayOpen()), { timeoutMs: 8_000, intervalMs: 250 })
+    await sleep(400)
 
     // ── 12. 回列表：分组三模式 + 搜索 ──
     // backToList 原语内部用 page.locator（runner page 无此 API）——直接点返回键
     await page().evaluate(() => document.querySelector('[data-testid="chat-back"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="screen-sessions"]') !== null)), { timeoutMs: 15_000, intervalMs: 250 })
+    await pollVisible(page(), 'screen-sessions', { timeoutMs: 15_000, intervalMs: 250 })
     await sleep(800)
     await ev.shot(page(), '23-sessions-time-groups')
     await click('sessions-group-project')
@@ -292,18 +294,24 @@ export async function run(ctx) {
     await click('sessions-group-status')
     await sleep(600)
     await ev.shot(page(), '25-sessions-status-groups')
-    await click('sessions-group-time').catch(() => {})
-    await page().evaluate(() => {
-      const el = document.querySelector('[data-testid="sessions-search"]')
-      el?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await fill('sessions-search-input', '全页截图')
+    await click('sessions-group-time')
+    await sleep(400)
+    // 搜索框 = sessions-search（@taiji/ui Input 根即原生 input，fallthrough testid；
+    // sessions-search-input 不存在）
+    await fill('sessions-search', '全页截图')
+    // 命中态：无匹配空态不出现 ∧ 仍有会话行
+    await pollFor(async () => {
+      const hasEmpty = await page().evaluate(() => document.querySelector('[data-testid="sessions-clear-search"]') !== null)
+      const rows = await page().evaluate(() => document.querySelectorAll('[data-testid^="session-row-"]').length)
+      return !hasEmpty && rows > 0
+    }, { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(600)
     await ev.shot(page(), '26-sessions-search-hit')
-    await fill('sessions-search-input', 'zzz-no-match')
+    await fill('sessions-search', 'zzz-no-match')
+    await pollVisible(page(), 'sessions-clear-search', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(500)
     await ev.shot(page(), '27-sessions-search-empty')
-    await fill('sessions-search-input', '')
+    await fill('sessions-search', '')
     await sleep(300)
 
     // ── 13. 长按会话动作 Sheet（动作列表 + 删除确认） ──
@@ -319,27 +327,35 @@ export async function run(ctx) {
     await page().evaluate(() => {
       document.querySelector('[data-testid^="session-row-"]')?.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }))
     })
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="session-actions-sheet"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    // 动作列表根 = session-actions-list（Sheet 原语 content 是通用 sheet-content，
+    // 不作锚点；session-actions-sheet 无此 testid）
+    await pollVisible(page(), 'session-actions-list', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(600)
     await ev.shot(page(), '28-session-actions')
-    await click('session-actions-delete')
-    await sleep(500)
+    // 删除 = session-action-delete（动作钮单数形）；二级确认视图 = session-delete-confirm
+    await click('session-action-delete')
+    await pollVisible(page(), 'session-delete-confirm', { timeoutMs: 6_000, intervalMs: 250 })
+    await sleep(400)
     await ev.shot(page(), '29-session-actions-delete-confirm')
-    await click('session-actions-delete-cancel').catch(() => {})
-    await page().evaluate(() => {
-      const overlay = document.querySelector('[data-slot="sheet-overlay"], [data-slot="dialog-overlay"]')
-      overlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await sleep(500)
+    await click('session-delete-cancel')
+    await pollVisible(page(), 'session-actions-list', { timeoutMs: 6_000, intervalMs: 250 })
+    await escCloseSheet('session-actions-list')
 
     // ── 14. 设置页 + 字号 Toast ──
     await click('sessions-settings')
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="settings-screen"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    await pollVisible(page(), 'settings-screen', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(700)
     await ev.shot(page(), '30-settings-screen')
-    await click('settings-font-large').catch(() => {})
-    await click('settings-font-size-large').catch(() => {})
-    await sleep(700)
+    // 字号分段控件选项 = segmented-option-<value>（SegmentedControl 原语；theme 段只有
+    // dark/light，large 全页唯一；settings-font-size 为控件根 fallthrough testid）
+    await page().evaluate(() => {
+      const btn = document.querySelector('[data-testid="settings-font-size"] [data-testid="segmented-option-large"]')
+        ?? document.querySelector('[data-testid="segmented-option-large"]')
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    // Toast 显示窗 2s（TOAST_DISPLAY_MS）——快轮询后立即截
+    await pollVisible(page(), 'shell-toast', { timeoutMs: 6_000, intervalMs: 150 })
+    await sleep(300)
     await ev.shot(page(), '31-settings-toast-font')
 
     return { cwd, uncovered: [] }
