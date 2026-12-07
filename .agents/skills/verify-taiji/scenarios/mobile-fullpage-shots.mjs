@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { closeShell, openConnectedShell, pollFor } from './lib/mobile-drive.mjs'
+import { closeShell, openConnectedShell, pollFor, pollVisible } from './lib/mobile-drive.mjs'
 import { loadPlaywright } from '../scripts/lib/instance.mjs'
 
 export const meta = {
@@ -13,9 +13,13 @@ export const meta = {
   title: '全页截图：每一屏每一状态（与 Open Design 原型对比基准）',
   covers: ['mobile.fullPage'],
   requires: ['faux', 'remote-access', 'mobile-dist'],
-  estimateSec: 420,
+  estimateSec: 600,
   remoteAccess: {},
   faux: {
+    // tps=25：token 级限速拉长流式窗口——第 10 组长回复（R8 ≈16s）内完成队列 Strip /
+    // 运行带 / 运行设置「运行中→已停止」全部运行态截图（faux 不限速时回合毫秒级收束，
+    // running 态截不到）。前期短回合被限速到秒级，waitTurnEnd 预算内足够。
+    tps: 25,
     responses: [
       { text: '第一条完整回复：这是一段用于全页截图的正文消息，覆盖消息流的基础形态——用户气泡、助手回复、正文排版与时间戳。', stopReason: 'stop' },
       { toolCalls: [{ name: 'read', args: { path: 'README.md' } }], stopReason: 'toolUse' },
@@ -40,6 +44,9 @@ export const meta = {
         stopReason: 'toolUse',
       },
       { text: '收到选择，演示结束。', stopReason: 'stop' },
+      // 第 10 组：长回复拉出 running 窗口 + 排队第二条的消化步（停止后若队列自动接跑则消费）
+      { text: '这是用于运行态截图的长回复。'.repeat(20), stopReason: 'stop' },
+      { text: '排队消息已收到并处理完成。', stopReason: 'stop' },
     ],
   },
   provable: ['每一屏产出一张命名截图（列表/聊天/各 Sheet/设置/紧凑态）'],
@@ -77,13 +84,25 @@ export async function run(ctx) {
       el.dispatchEvent(new Event('input', { bubbles: true }))
     }
   }, { id: testid, v: value })
+  /** 输入浮层是否在开（浮层根 testid = mobile-input-overlay；InputOverlay.vue L275） */
+  const overlayOpen = () => page().evaluate(() =>
+    document.querySelector('[data-testid="mobile-input-overlay"]') !== null).catch(() => false)
+  /** Esc 关 Sheet（reka DismissableLayer 文档级监听，焦点落位无关）+ 等锚点消失 */
+  const escCloseSheet = async (testid) => {
+    await page().keyboard.press('Escape')
+    await pollFor(async () => page().evaluate(
+      (id) => document.querySelector(`[data-testid="${id}"]`) === null, testid,
+    ), { timeoutMs: 8_000, intervalMs: 250 })
+    await sleep(400)
+  }
   const send = async (text) => {
-    // 真实用户路径（G4）：收起态 composer 是只读预览框——点开浮层写并发（mobile-composer-input 不存在）
+    // 真实用户路径（G4）：收起态 composer 是只读预览框——点击开浮层写并发
     await click('mobile-composer-preview')
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="input-overlay"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 })
+    await pollFor(overlayOpen, { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(400)
     await page().evaluate((t) => {
-      const box = document.querySelector('[role="textbox"]')
+      const box = document.querySelector('[data-testid="mobile-input-overlay"] [role="textbox"]')
+        ?? document.querySelector('[role="textbox"]')
       if (box) {
         box.innerHTML = t
         box.dispatchEvent(new Event('input', { bubbles: true }))
@@ -92,23 +111,19 @@ export async function run(ctx) {
     await sleep(400)
     await click('mobile-overlay-send')
     await sleep(600)
-    // 关浮层（发送后浮层保持打开——遮挡后续截图；Esc 走 InputOverlay onKeydown → closeSheet，
-    // 不影响已提交消息）
-    await page().keyboard.press('Escape')
-    await sleep(400)
+    // 关浮层：点把手（@click 直连 closeSheet）。Esc 依赖焦点落在面板内才可达 onKeydown——
+    // 焦点在 body 时浮层驻留，占住 sheet-manager 单槽顶掉后续 form Sheet 自动开
+    await click('mobile-input-overlay-handle')
+    await pollFor(async () => !(await overlayOpen()), { timeoutMs: 8_000, intervalMs: 250 })
+    await sleep(300)
   }
-  /** 等回合结束：停止钮出现后消失（faux 步骤耗尽即 turn 结束） */
+  /** 等回合结束：停止钮（收起态 composer / 浮层）出现后消失（faux 步骤耗尽即 turn 结束） */
   const waitTurnEnd = async () => {
-    await pollFor(async () => {
-      const stop = await page().evaluate(() => document.querySelector('[data-testid="mobile-overlay-stop"]') !== null)
-        .catch(() => false)
-      return stop
-    }, { timeoutMs: 20_000, intervalMs: 300 }).catch(() => {})
-    await pollFor(async () => {
-      const stop = await page().evaluate(() => document.querySelector('[data-testid="mobile-overlay-stop"]') !== null)
-        .catch(() => true)
-      return !stop
-    }, { timeoutMs: 45_000, intervalMs: 400 })
+    const stopVisible = () => page().evaluate(() =>
+      document.querySelector('[data-testid="mobile-composer-stop"], [data-testid="mobile-overlay-stop"]') !== null,
+    ).catch(() => false)
+    await pollFor(stopVisible, { timeoutMs: 8_000, intervalMs: 300 }).catch(() => {})
+    await pollFor(async () => !(await stopVisible()), { timeoutMs: 90_000, intervalMs: 400 })
     await sleep(600)
   }
 
@@ -131,146 +146,134 @@ export async function run(ctx) {
     await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="screen-chat"]') !== null)), { timeoutMs: 20_000, intervalMs: 300 })
     await sleep(800)
 
-    // ── 3. 聊天页空历史（新会话入口态） ──
+    // ── 3. 进入聊天页（首条消息已由创建流自动发出——T0 消费脚本步 1） ──
     await ev.shot(page(), '04-chat-empty-history')
 
-    // ── 4. 第一轮：基础消息流 ──
-    await send('开始演示：先来一段基础回复')
+    // ── 4. T0 基础消息流（创建流自动首条的完整回合） ──
     await waitTurnEnd()
     await ev.shot(page(), '05-chat-basic-stream')
 
     // ── 5. 第二轮：read 过程卡（收起 + 展开） ──
     await send('读一下 README')
     await waitTurnEnd()
-    // 过程卡聚合头展开
-    await page().evaluate(() => {
-      const chip = document.querySelector('[data-testid="agg-activity-chip"]')
-      chip?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="agg-expanded"]') !== null)), { timeoutMs: 6_000, intervalMs: 250 }).catch(() => {})
+    // 聚合头展开钮 = agg-summary-row（真实 button，aria-expanded；agg-activity-chip 是
+    // 运行中活动 chip，点击语义是展开 thinking 而非开合 tape）
+    await click('agg-summary-row')
+    await pollVisible(page(), 'agg-expanded', { timeoutMs: 6_000, intervalMs: 250 })
     await sleep(500)
     await ev.shot(page(), '06-process-card-expanded')
     // 收起（再点一次）
-    await page().evaluate(() => {
-      const heads = document.querySelectorAll('[data-testid^="process-aggregate"], [class*="aggregate"]')
-      heads[0]?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
+    await click('agg-summary-row')
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="agg-expanded"]') === null)), { timeoutMs: 6_000, intervalMs: 250 })
     await sleep(400)
 
     // ── 6. 第三轮：write 变更集卡 ──
     await send('写一个 notes.md')
     await waitTurnEnd()
+    await pollVisible(page(), 'change-set-card', { timeoutMs: 8_000, intervalMs: 250 })
     await ev.shot(page(), '07-change-set-card')
 
-    // ── 7. diffReview Sheet（点变更集卡） ──
-    await page().evaluate(() => {
-      const card = document.querySelector('[data-testid="change-set-card"]')
-      card?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="diff-review-sheet"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    // ── 7. diffReview Sheet：移动密度卡头 = 整卡入口（onHeaderClick → 首文件 diff，
+    //       外层 change-set-card 容器无点击语义） ──
+    await click('change-set-header')
+    await pollVisible(page(), 'diff-review-sheet', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(800)
     await ev.shot(page(), '08-diff-review-sheet')
-    await page().evaluate(() => {
-      const btn = document.querySelector('[data-testid="diff-review-close"], [data-testid="sheet-close"]')
-      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
+    await click('diff-review-close')
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="diff-review-sheet"]') === null)), { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(500)
 
-    // ── 8. toolDetail Sheet（点过程卡成员行；三 tab） ──
-    await page().evaluate(() => {
-      const rows = document.querySelectorAll('[data-testid$="-tool-row"], [data-testid^="segment-tool"]')
-      const row = rows[0] ?? document.querySelector('[class*="tool-row"]')
-      row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="tool-detail-sheet"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    // ── 8. toolDetail Sheet（展开 tape 后点成员行 agg-tool-row；三 tab） ──
+    await click('agg-summary-row')
+    await pollVisible(page(), 'agg-expanded', { timeoutMs: 6_000, intervalMs: 250 })
+    await click('agg-tool-row')
+    await pollVisible(page(), 'tool-detail-sheet', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(600)
     await ev.shot(page(), '09-tool-detail-overview')
-    // 参数 / 输出 tab（tab 键形态未知——尝试常见 testid；失败静默跳过）
+    // 参数 / 输出 tab
     for (const tab of ['tool-detail-tab-params', 'tool-detail-tab-output']) {
       await click(tab)
       await sleep(400)
       await ev.shot(page(), tab === 'tool-detail-tab-params' ? '10-tool-detail-params' : '11-tool-detail-output')
     }
-    await page().evaluate(() => {
-      document.querySelector('[data-testid="tool-detail-close"], [data-testid="sheet-close"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
+    await click('tool-detail-close')
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="tool-detail-sheet"]') === null)), { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(500)
 
     // ── 9. 第四轮：ask_user form Sheet ──
     await send('问我一个问题')
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="form-sheet"]') !== null)), { timeoutMs: 20_000, intervalMs: 300 }).catch(() => {})
-    await sleep(700)
+    // 表单请求到达：待回答条点亮；Sheet 自动开（单槽空闲时），未开则点条（幂等 openSheet）。
+    // Sheet 内 form 节根 = form-sheet-form-section（FormRequestSection 根；form-sheet 无此 testid）
+    await pollVisible(page(), 'chat-ask-bar', { timeoutMs: 20_000, intervalMs: 250 })
+    if (!(await pollVisible(page(), 'form-sheet-form-section', { timeoutMs: 3_000, intervalMs: 250 }))) {
+      await click('chat-ask-bar')
+      await pollVisible(page(), 'form-sheet-form-section', { timeoutMs: 8_000, intervalMs: 250 })
+    }
+    await sleep(600)
     await ev.shot(page(), '12-askuser-form-sheet')
-    // 提交（选第一项后提交）
+    // 提交（选第一项后提交；选项 testid = form-sheet-option-<label>）
     await page().evaluate(() => {
-      const opt = document.querySelector('[data-testid^="form-sheet-option"]')
+      const opt = document.querySelector('[data-testid^="form-sheet-option-"]')
       opt?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     await sleep(300)
     await click('form-sheet-form-submit')
+    // 作答后 form 槽三源全空 → Sheet 自动收槽
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="form-sheet-form-section"]') === null)), { timeoutMs: 8_000, intervalMs: 250 })
     await waitTurnEnd()
     await ev.shot(page(), '13-askuser-submitted')
 
     // ── 10. 活跃回合：队列 Strip + 队列 Sheet + 运行带 + 运行设置 ──
-    // 触发一轮长回复（读 + 停顿不可控；用连续两发制造在途+排队）
+    // R8 长回复（tps=25 ≈16s 流式窗口）内完成全部运行态截图
     await send('再来一轮：读取项目结构')
-    await sleep(1_200) // 等 turn 活跃（faux 进入 toolUse 步）
+    await pollVisible(page(), 'chat-status-running', { timeoutMs: 10_000, intervalMs: 250 })
     await send('排队第二条消息')
-    await sleep(600)
+    await pollVisible(page(), 'mobile-queue-strip', { timeoutMs: 8_000, intervalMs: 250 })
     await ev.shot(page(), '14-queue-strip-running')
-    // 运行带
+    // 运行带（与 14 拉开间隔：运行计时文字走秒，保证像素非重复）
+    await sleep(1_200)
+    await pollVisible(page(), 'mobile-run-band', { timeoutMs: 3_000, intervalMs: 250 }).catch(() => {})
     await ev.shot(page(), '15-run-band-running')
     // 队列 Sheet
     await click('mobile-queue-strip')
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="queue-sheet"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    await pollVisible(page(), 'mobile-queue-sheet', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(600)
     await ev.shot(page(), '16-queue-sheet')
-    // 关队列（遮罩）
-    await page().evaluate(() => {
-      const overlay = document.querySelector('[data-slot="sheet-overlay"], [data-slot="dialog-overlay"]')
-      overlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await sleep(600)
+    await escCloseSheet('mobile-queue-sheet')
     // 页头更多 → runSettings（运行中）
     await click('chat-more')
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="mobile-run-settings-sheet"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    await pollVisible(page(), 'mobile-run-settings-sheet', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(600)
     await ev.shot(page(), '17-run-settings-running')
     // 停止 → 已结束态
     await click('mobile-run-settings-stop')
-    await sleep(1_200)
+    await pollVisible(page(), 'mobile-run-settings-ended', { timeoutMs: 10_000, intervalMs: 250 })
+    await sleep(400)
     await ev.shot(page(), '18-run-settings-ended')
-    await click('mobile-run-settings-close').catch(() => {})
-    await page().evaluate(() => {
-      const overlay = document.querySelector('[data-slot="sheet-overlay"], [data-slot="dialog-overlay"]')
-      overlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await sleep(800)
-    await ev.shot(page(), '19-chat-header-stopped')
+    await escCloseSheet('mobile-run-settings-sheet')
+    // 排队第二条若因停止自动接跑，等它收束；随后页头状态行落「已停止」
     await waitTurnEnd()
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="chat-status-running"]') === null)), { timeoutMs: 15_000, intervalMs: 250 })
+    await sleep(600)
+    await ev.shot(page(), '19-chat-header-stopped')
 
     // ── 11. 输入浮层 + 紧凑态 + 时机菜单 ──
-    await click('mobile-composer-input-region').catch(() => {})
-    await page().evaluate(() => {
-      const region = document.querySelector('[data-testid="chat-input-region"], [data-testid="mobile-composer-input"]')
-      region?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="input-overlay"]') !== null)), { timeoutMs: 8_000, intervalMs: 250 }).catch(() => {})
+    await click('mobile-composer-preview')
+    await pollVisible(page(), 'mobile-input-overlay', { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(600)
     await ev.shot(page(), '20-input-overlay')
-    // 长草稿触发紧凑
-    await page().evaluate(() => {
-      const box = document.querySelector('[role="textbox"]')
-      if (box) {
-        box.innerHTML = Array.from({ length: 12 }, (_, i) => `<div>紧凑模式触发草稿第 ${i + 1} 行——输入区高度超过视口 45% 时进入紧凑形态，把手收窄候选折叠。</div>`).join('')
-        box.dispatchEvent(new Event('input', { bubbles: true }))
-      }
-    })
-    await sleep(1_200)
+    // 紧凑态（§14.2 footer/app 高 > 45%）：压缩 viewport 高 = 键盘弹起同族真实路径
+    // （visualViewport resize → --shell-viewport-h 收缩 → 紧凑重评估），非状态注入
+    await page().setViewportSize({ width: 390, height: 320 })
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="mobile-input-overlay-panel"]')?.getAttribute('data-compact'))) === 'true', { timeoutMs: 8_000, intervalMs: 250 })
+    await sleep(600)
     await ev.shot(page(), '21-input-overlay-compact')
-    // 时机菜单
-    await click('mobile-overlay-timing')
-    await sleep(500)
+    await page().setViewportSize({ width: 390, height: 664 })
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="mobile-input-overlay-panel"]')?.getAttribute('data-compact'))) === 'false', { timeoutMs: 8_000, intervalMs: 250 })
+    // 时机菜单：发送位 caret 钮（mobile-timing-caret）→ 菜单 mobile-timing-menu
+    await click('mobile-timing-caret')
+    await pollVisible(page(), 'mobile-timing-menu', { timeoutMs: 6_000, intervalMs: 250 })
+    await sleep(400)
     await ev.shot(page(), '22-timing-menu')
     await click('mobile-overlay-timing').catch(() => {})
     // Esc 关浮层
