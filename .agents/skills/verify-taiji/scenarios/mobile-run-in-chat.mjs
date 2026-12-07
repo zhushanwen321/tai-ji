@@ -122,26 +122,28 @@ export async function run(ctx) {
       channel: 'A', expected: '生成中 + 第 N 轮 + 已完成段 + 无子代理段', actual: `status=${JSON.stringify(statusText)} band=${JSON.stringify(bandText)}`,
     })
 
-    // ② 运行带点击开 runSettings（r2-s3 G4 设计裁决：运行管理主页；子代理段跳 subagentList）；
-    // 关闭后运行带仍在
+    // ② 运行带点击开 subagentList（P2-4 回归 §10.6 权威形态）；运行设置入口 = 页头「更多」
+    // （P1-1 §9.2.2-1）；关闭后运行带仍在
     await page().evaluate(() => {
       const el = document.querySelector('[data-testid="mobile-run-band"]')
       if (el instanceof HTMLElement) el.click()
     })
-    const sheetOpened = await pollFor(async () => (await bodyCount('sheet-content')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => false)
-    const sheetTitle = await page().evaluate(() => document.querySelector('[data-testid="sheet-title"]')?.textContent ?? '')
+    const subOpened = await pollFor(async () => (await bodyCount('subagent-sheet-list')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => false)
+    ev.assert('②a-1 运行带点击打开子代理列表（§10.6）', subOpened === true, {
+      channel: 'A', expected: 'subagent-sheet-list 在场', actual: `list=${subOpened}`,
+    })
+    // 换槽到 runSettings：页头「更多」（单槽替换语义保留——与旧「子代理段换槽」等价）
+    await page().evaluate(() => {
+      document.querySelector('[data-testid="chat-more"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
     const runSheetOpened = await pollFor(async () => (await bodyCount('mobile-run-settings-sheet')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => false)
-    ev.assert('②a 运行带点击打开运行设置 Sheet（数值段可表达）', runSheetOpened === true, {
-      channel: 'A', expected: 'run-settings-sheet 恰一份', actual: `title=${JSON.stringify(sheetTitle)}`,
+    ev.assert('②a-2 页头更多换槽打开运行设置 Sheet（§9.2.2-1）', runSheetOpened === true, {
+      channel: 'A', expected: 'run-settings-sheet 恰一份', actual: `sheet=${runSheetOpened}`,
     })
     await page().evaluate(() => {
-      // 关闭路径：点子代理段换槽 subagentList（其 close 钮可关）——同时验证 P-4A 换槽语义
-      document.querySelector('[data-testid="mobile-run-settings-subagents"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await pollFor(async () => (await bodyCount('subagent-sheet-close')) >= 1, { timeoutMs: 10_000, intervalMs: 300 }).catch(() => {})
-    await page().evaluate(() => {
-      const el = document.querySelector('[data-testid="subagent-sheet-close"]')
-      if (el instanceof HTMLElement) el.click()
+      // 关闭路径：Sheet 原语遮罩点击（@update:open=false）
+      const overlay = document.querySelector('[data-slot="sheet-overlay"], [data-slot="dialog-overlay"]')
+      overlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     await pollFor(async () => (await bodyCount('sheet-content')) === 0, { timeoutMs: 10_000, intervalMs: 250 }).catch(() => {})
     const bandAfterSheet = await textOf('mobile-run-band-count')

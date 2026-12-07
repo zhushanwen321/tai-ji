@@ -73,9 +73,20 @@ export async function run(ctx) {
     const bandShown = await pollVisible(page(), 'mobile-run-band', { timeoutMs: 30_000 }).catch(() => false)
     ev.assert('T2b 运行中 RunBand 在场', bandShown, { channel: 'A', expected: 'true', actual: `${bandShown}` })
     const bandText = await page().evaluate(() => document.querySelector('[data-testid="mobile-run-band"]')?.textContent ?? '')
+    // P2-4 回归 spec §10.6 权威形态：RunBand 点击开 subagentList；runSettings 入口 = 页头「更多」（P1-1）
     await page().evaluate(() => document.querySelector('[data-testid="mobile-run-band"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    const subListShown = await pollVisible(page(), 'subagent-sheet-list', { timeoutMs: 10_000 }).catch(() => false)
+    ev.assert('T2c-1 RunBand 点击开子代理列表（§10.6）', subListShown, { channel: 'A', expected: 'true', actual: `${subListShown}` })
+    // 关子代理列表（Sheet 原语 @update:open=false 路径 = 遮罩点击；等价驱动：点击 overlay）
+    await page().evaluate(() => {
+      const overlay = document.querySelector('[data-slot="sheet-overlay"], [data-slot="dialog-overlay"], [role="dialog"] [data-slot="overlay"]')
+      overlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await new Promise((r) => setTimeout(r, 300))
+    // 页头「更多」→ runSettings（P1-1 §9.2.2-1）
+    await page().evaluate(() => document.querySelector('[data-testid="chat-more"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     const sheetShown = await pollVisible(page(), 'mobile-run-settings-sheet', { timeoutMs: 10_000 }).catch(() => false)
-    ev.assert('T2c RunBand 点击开 runSettings Sheet', sheetShown, { channel: 'A', expected: 'true', actual: `${sheetShown}` })
+    ev.assert('T2c-2 页头更多打开运行设置 Sheet（§9.2.2-1）', sheetShown, { channel: 'A', expected: 'true', actual: `${sheetShown}` })
     const sheetCount = await q('mobile-run-settings-sheet')
     ev.assert('T2d Sheet 恰一份（单槽）', sheetCount === 1, { channel: 'A', expected: '1', actual: `${sheetCount}` })
 
