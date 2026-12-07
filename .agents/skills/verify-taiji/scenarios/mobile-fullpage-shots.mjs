@@ -21,7 +21,8 @@ export const meta = {
     // 「运行中→已停止」全部运行态截图（25 时窗口仅 ≈7s，17/18 已在 ended 态）。
     tps: 6,
     responses: [
-      { text: '第一条完整回复：这是一段用于全页截图的正文消息，覆盖消息流的基础形态——用户气泡、助手回复、正文排版与时间戳。', stopReason: 'stop' },
+      // R1 拉长（≈10s @ tps6）：04 要在流式中途截，窗口必须盖过导航+轮询延迟
+      { text: '第一条完整回复：这是一段用于全页截图的正文消息，覆盖消息流的基础形态——用户气泡、助手回复、正文排版与时间戳。'.repeat(3), stopReason: 'stop' },
       { toolCalls: [{ name: 'read', args: { path: 'README.md' } }], stopReason: 'toolUse' },
       { text: '已读取 README，内容是种子说明。', stopReason: 'stop' },
       { toolCalls: [{ name: 'write', args: { path: 'notes.md', content: '# 截图用笔记\n\n变更集卡演示文件。\n' } }], stopReason: 'toolUse' },
