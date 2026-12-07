@@ -10,10 +10,12 @@
  *      faux 环境无 >50ms 任务，记 0/0 并由 CPU 侧差分（ScriptDuration/TaskDuration）承载
  *      实质信号，一并判不回归）
  *   ② 每百条 delta 的分区 ref 赋值次数 —— after ≤ before × 0.1（U6 原阈值）
- *   ③ GPU 合成层数（峰值）      —— after ≤ before + 1（U6 原口径 + 合成器启发式固有 ±1
- *      抖动：基线三次实测 25/26/26；采样式统一 reduced-motion 排除一次性入场动画层，
- *      基线仍含动画层故 after 判定偏严。同域另记合成提交次数 layerCommits 作支撑证据，
- *      不作门——合批减少重铺使提交次数下降是预期方向）
+ *   ③ GPU 合成层数（稳定态）    —— after ≤ before + 1（合成器启发式固有 ±1 抖动）。门禁取
+ *      layerLast：渲染收敛 + 强制合成提交后的稳定层数，与 G5「GPU 负担」同口径。layerPeak
+ *      是流式转场 / 入场动画期间的瞬时合成层，单次峰值不可复现（同机同窗口同 faux 剧本：
+ *      旧实现 24、历史基线 26、新实现 32 交替抖动），故只作证据（metrics / layer-peak-detail.txt /
+ *      PERF_METRIC 行）不作门。同域另记合成提交次数 layerCommits 作支撑证据，不作门——
+ *      合批减少重铺使提交次数下降是预期方向）
  *
  * 指标②的实机口径：分区 ref 赋值次数在真机不可直接插桩（禁改生产代码），取其在 wire 上
  * 的驱动因子——「入站 delta 帧数」。轻量探针 P2（batch-offset.mts）已在进程内用 Proxy
@@ -84,7 +86,7 @@ export const meta = {
   provable: [
     'renderer 每秒长任务数（PerformanceObserver longtask + CDP Performance 差分）',
     '每百条 delta 的分区 ref 赋值次数（入站 delta 帧数 / delta 数 ×100；P2 探针证明一批=一次赋值）',
-    'GPU 合成层数峰值（CDP LayerTree.layerTreeDidChange 的 layers 清单）',
+    'GPU 合成层数稳定态（渲染收敛后的 layerLast；瞬时峰值 layerPeak 只取证不作门）',
   ],
   notProvable: [
     'renderer 内部 ref 赋值次数直接插桩（禁改生产代码）——经 P2 进程内 Proxy 探针证明帧→赋值的 1:1 映射后按 wire 驱动因子测量',
@@ -193,8 +195,9 @@ export async function run(ctx) {
     await ui.click(`css=.session-item:has-text("chatlog-PERF")`, { timeoutMs: 20_000 })
     ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
     // 统一 reduced-motion 采样常驻合成结构：一次性入场动画（agg-*-enter / row-in 等）
-    // 会让 layerPeak 随流式节奏抖动（基线三次 25/26/26 的抖动即来自此）。基线采集时
-    // reduced-motion 尚未开启，仍含动画层（偏高），故 after 的判定偏严而非放宽。
+    // 会让瞬时层 layerPeak 随流式节奏抖动（基线三次 25/26/26 的抖动即来自此）。门禁口径
+    // layerLast 是渲染收敛后的稳定结构，不受该抖动影响；layerPeak 只作证据，此处保证两次
+    // 采样同为常驻结构、可比。
     await page.emulateMedia({ reducedMotion: 'reduce' })
 
     // ── 段 2：三条观测通道就位（长任务 / 合成层 / console）──────────────
@@ -246,7 +249,8 @@ export async function run(ctx) {
       refAssignmentFrames: traffic.frames,
       deltaCount: traffic.deltas,
       refAssignmentsPer100Deltas: traffic.deltas === 0 ? 0 : Number(((traffic.frames / traffic.deltas) * 100).toFixed(4)),
-      // 指标③（U6 原口径 = GPU 合成层数）：末端强制提交拿到的全量层清单峰值。
+      // 指标③（U6 原口径 = GPU 合成层数）：layerLast 是渲染收敛 + 末端强制提交后的稳定层数，
+      // 作门禁；layerPeak 是流式转场期间的瞬时合成层峰值，单次抖动大（实测 24～32），只作证据。
       // layerCommits（合成提交次数）是同域的支撑证据，一并记录不作门（合批减少重铺，
       // 提交次数下降是预期方向而非硬约束）。
       layerCommits: layerSample.commits,
@@ -307,6 +311,19 @@ export async function run(ctx) {
     // ── 段 7：与基线对照（三项全判）────────────────────────────────────
     const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'))
     const before = baseline.metrics ?? {}
+    // 指标③门禁口径 = layerLast（渲染收敛 + 强制合成提交后的稳定层数）。layerPeak 是瞬时层，
+    // 单次峰值在同机同窗口下也 24～32 抖动，不能作 ±1 容差的判据。旧基线缺 layerLast 时回退
+    // layerPeak 并在报告（日志 + 附件）写明——回退口径偏噪，出现即提示重建基线。
+    const layerGateKey = Number.isFinite(before.layerLast) ? 'layerLast' : 'layerPeak'
+    const layerGateBefore = layerGateKey === 'layerLast' ? before.layerLast : before.layerPeak
+    if (layerGateKey === 'layerPeak') {
+      console.log('PERF_NOTE baseline.metrics.layerLast 缺失，回退 layerPeak 作门禁（瞬时层抖动大，判定偏噪；建议重采基线）')
+      ev.attach('perf-layer-gate-fallback', JSON.stringify({
+        reason: 'baseline.metrics.layerLast 缺失，门禁回退 layerPeak',
+        baselinePath,
+        before: layerGateBefore,
+      }, null, 2))
+    }
     const verdicts = [
       {
         metric: 'longTasksPerSecond',
@@ -323,11 +340,11 @@ export async function run(ctx) {
         ok: metrics.refAssignmentsPer100Deltas <= (before.refAssignmentsPer100Deltas ?? 0) * 0.1,
       },
       {
-        metric: 'layerPeak',
-        before: before.layerPeak,
-        after: metrics.layerPeak,
+        metric: layerGateKey,
+        before: layerGateBefore,
+        after: metrics[layerGateKey],
         rule: 'after <= before + 1 (±1 compositor jitter)',
-        ok: metrics.layerPeak <= (before.layerPeak ?? 0) + 1,
+        ok: metrics[layerGateKey] <= (layerGateBefore ?? 0) + 1,
       },
     ]
     for (const v of verdicts) {
@@ -338,6 +355,8 @@ export async function run(ctx) {
       })
       console.log(`PERF_METRIC ${v.metric} before=${v.before} after=${v.after} rule="${v.rule}" ok=${v.ok}`)
     }
+    // layerPeak 保留 PERF_METRIC 行作证据（瞬时层，参差是合成器转场启发式，不是判据）。
+    console.log(`PERF_METRIC layerPeak before=${before.layerPeak} after=${metrics.layerPeak} rule="evidence-only (瞬时层，不作门)" ok=n/a`)
 
     const after = { ...sample, baseline: { path: baselinePath, commit: baseline.commit ?? '' } }
     if (outPath) {

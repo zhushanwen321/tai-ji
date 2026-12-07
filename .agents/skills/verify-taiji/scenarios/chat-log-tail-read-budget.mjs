@@ -283,6 +283,8 @@ export async function run(ctx) {
     }))
     // 回合展开 → 过程卡展开 → 工具行展开 → 详情：每一级都是异步渲染，点下一级前先 poll 上一级在场。
     // 折叠态回合只渲染末位正文（aggregate 摘要行不在 DOM），因此以过程卡计数作为展开信号。
+    // 所有展开动作都幂等——只点「未展开」的目标：turn-meta 无脑 toggle 会把已展开的回合点回收起
+    // （f7 实测 3 个回合轮完只剩 1 个展开 → 工具行只有 1 行、详情抽屉点不开）。
     const countLocator = async (selector) => page.locator(selector).count()
     const clickFailure = (phase) => (error) => {
       ev.step({
@@ -292,43 +294,73 @@ export async function run(ctx) {
         stats: { phase, error: String(error instanceof Error ? error.message : error) },
       })
     }
-    const clickAll = async (selector, phase) => {
-      const locator = page.locator(selector)
-      const count = await locator.count()
-      for (let index = 0; index < count; index += 1) {
-        await locator.nth(index).click({ timeoutMs: 20_000, force: true }).catch(clickFailure(`${phase}#${index}`))
-      }
-      return count
+    // poll 超时落证据：onPollTimeout 只吞轮询超时（页面中断照常上浮），超时本身是要归因的现场，
+    // 不能吞成一条无痕的 false。
+    const pollWithEvidence = async (label, predicate, { timeoutMs = 10_000, intervalMs = 250 } = {}) => pollUntil(
+      predicate,
+      { timeoutMs, intervalMs, label },
+    ).catch(onPollTimeout(() => {
+      ev.step({ step: 'image-surface.poll-timeout', channel: 'B', exitCode: 1, stats: { label, timeoutMs } })
+      return null
+    }))
+
+    // 回合展开：.chev 带 rotate-90 = 已展开（TurnMeta 的展开态事实源），只点未展开的；
+    // 无 .chev = 该轮无可折叠内容，跳过。倒序点：已点开的轮从待点集合里消失，倒序避免索引移位。
+    // 点击不带 force：force 跳过稳定性等待，虚拟滚动的回合刚落成时坐标会飘到占位 div
+    // （probe 实测：3 次 force 点击 0 次生效，click 事件 target 是无类名 div；不带 force 生效）。
+    const turnToggles = page.locator('button.turn-meta')
+    const turnCount = await turnToggles.count()
+    const collapsedTurns = []
+    for (let index = 0; index < turnCount; index += 1) {
+      const expanded = await turnToggles.nth(index).evaluate(
+        (button) => button.querySelector('.chev')?.classList.contains('rotate-90') ?? null,
+      )
+      if (expanded === false) collapsedTurns.push(index)
     }
-    if ((await countLocator('[data-testid="agg-summary-row"]')) === 0) {
-      await clickAll('button.turn-meta', 'expand-turn')
-      const expanded = await pollUntil(async () => ((await countLocator('[data-testid="agg-summary-row"]')) > 0 ? true : null), {
-        timeoutMs: 10_000,
-        intervalMs: 250,
-        label: '回合展开后过程卡在场',
-      }).catch(onPollTimeout(false))
-      if (!expanded) {
-        // 首轮点击可能把已展开的回合点回收起态；再点一轮切换回来，仍不在场则由后续断言暴露。
-        await clickAll('button.turn-meta', 'expand-turn-retry')
-        await pollUntil(async () => ((await countLocator('[data-testid="agg-summary-row"]')) > 0 ? true : null), {
-          timeoutMs: 10_000,
-          intervalMs: 250,
-          label: '回合再次展开后过程卡在场',
-        }).catch(onPollTimeout(false))
+    for (const index of [...collapsedTurns].reverse()) {
+      await turnToggles.nth(index).click({ timeoutMs: 20_000 }).catch(clickFailure(`expand-turn#${index}`))
+    }
+    if (collapsedTurns.length > 0) {
+      await pollWithEvidence('回合展开后过程卡在场', async () => ((await countLocator('[data-testid="agg-summary-row"]')) > 0 ? true : null))
+    }
+
+    // 聚合展开：只点 aria-expanded=false 的行（AggregateSummaryRow 是受控 button，aria-expanded
+    // 即展开态事实源）。倒序点：点开的行会退出选择器集合，倒序保证 nth 索引不被移位。
+    const collapsedAggRows = page.locator('[data-testid="agg-summary-row"][aria-expanded="false"]')
+    const collapsedAggCount = await collapsedAggRows.count()
+    for (let index = collapsedAggCount - 1; index >= 0; index -= 1) {
+      await collapsedAggRows.nth(index).click({ timeoutMs: 20_000 }).catch(clickFailure(`expand-process#${index}`))
+    }
+    if (collapsedAggCount > 0) {
+      await pollWithEvidence('过程卡展开后工具行在场', async () => ((await countLocator('[data-testid="agg-tool-row"]')) > 0 ? true : null))
+    }
+
+    // 详情抽屉（renderer ToolCallDetailPanel）：已在场则不点（幂等）；不在场时逐个点工具行，
+    // read 行优先，每次点后 poll 2.5s，一旦在场立即停。用真实鼠标事件（.click()），点击失败落 ev.step。
+    const detailPanel = page.locator('[data-testid="tool-call-detail"]')
+    let detailVisible = (await detailPanel.count()) > 0
+    if (!detailVisible) {
+      const toolRows = page.locator('[data-testid="agg-tool-row"]')
+      const rowCount = await toolRows.count()
+      if (rowCount === 0) {
+        ev.step({ step: 'image-surface.no-tool-row', channel: 'B', exitCode: 1, stats: { turnCount, collapsedTurns, collapsedAggCount } })
+      }
+      const rowOrder = []
+      for (let index = 0; index < rowCount; index += 1) {
+        const text = await toolRows.nth(index).innerText().catch(() => '')
+        rowOrder.push({ index, preferred: /\bread\b/.test(text) })
+      }
+      rowOrder.sort((a, b) => Number(b.preferred) - Number(a.preferred))
+      for (const { index } of rowOrder) {
+        await toolRows.nth(index).click({ timeoutMs: 20_000 }).catch(clickFailure(`open-detail#${index}`))
+        detailVisible = (await pollWithEvidence(
+          `工具行 #${index} 点击后详情面板在场`,
+          async () => ((await detailPanel.count()) > 0 ? true : null),
+          { timeoutMs: 2_500, intervalMs: 250 },
+        )) === true
+        if (detailVisible) break
       }
     }
-    await clickAll('[data-testid="agg-summary-row"]', 'expand-process')
-    await pollUntil(async () => ((await countLocator('[data-testid="agg-tool-row"]')) > 0 ? true : null), {
-      timeoutMs: 10_000,
-      intervalMs: 250,
-      label: '过程卡展开后工具行在场',
-    }).catch(onPollTimeout(false))
-    await clickAll('[data-testid="agg-tool-row"]', 'expand-tool')
-    await pollUntil(async () => ((await countLocator('[data-testid="tool-call-detail"]')) > 0 ? true : null), {
-      timeoutMs: 10_000,
-      intervalMs: 250,
-      label: '工具行展开后详情面板在场',
-    }).catch(onPollTimeout(false))
     const imageVisible = await pollUntil(async () => {
       const surface = await imageSurface()
       return surface.images + surface.placeholders + surface.fallbacks > 0 ? surface : null
@@ -346,15 +378,6 @@ export async function run(ctx) {
     })), null, 2))
     ev.attach('tool-image-surface', JSON.stringify(imageVisible ?? await imageSurface(), null, 2))
     const imageProjected = toolSummary.some((tool) => tool.images > 0)
-    if (!(await page.locator('body').innerText()).includes('image/png')) {
-      const readRows = page.locator('[data-testid="agg-tool-row"]').filter({ hasText: 'read' })
-      if (await readRows.count() > 0) await readRows.first().dispatchEvent('click').catch(() => {})
-    }
-    const detailVisible = await pollUntil(async () => (await page.locator('[data-testid="tool-call-detail"]').count()) > 0 ? true : null, {
-      timeoutMs: 10_000,
-      intervalMs: 250,
-      label: '工具详情面板在场',
-    }).then(() => true).catch(onPollTimeout(false))
     ev.assert('A: 含图工具结果仍在对话流投影与详情入口在场', imageProjected && detailVisible, {
       channel: 'A',
       expected: 'history.toolCalls.images≥1 且 tool-call-detail 面板在场',
