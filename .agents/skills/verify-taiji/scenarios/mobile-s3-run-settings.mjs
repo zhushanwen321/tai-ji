@@ -88,14 +88,27 @@ export async function run(ctx) {
     const stepsText = await page().evaluate(() => document.querySelector('[data-testid="mobile-run-settings-steps"]')?.textContent ?? '')
     ev.assert('T2f Sheet 步数形态 M/K（快照）', /^\d+\/\d+$/.test(stepsText), { channel: 'A', expected: 'M/K', actual: stepsText })
 
-    // ── Sheet 内停止 → 三处一致（页头已停止/运行带隐藏/Sheet 关闭） ──
+    // ── Sheet 内停止 → 三处一致（页头已停止 / 运行带隐藏 / **Sheet 显示「已结束」**）──
+    // spec §9.2.9 原文要求停止后「Sheet 子代理 / 进度显示『已结束』且操作区去强调色」，
+    // 所以断言是 Sheet 仍在且出现结束标记，而不是 Sheet 消失。
     await page().evaluate(() => document.querySelector('[data-testid="mobile-run-settings-stop"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     await new Promise((r) => setTimeout(r, 1_000))
     const bandAfter = await q('mobile-run-band')
     const sheetAfter = await q('mobile-run-settings-sheet')
-    ev.assert('T2g 停止后运行带隐藏 + Sheet 关闭（§9.2.9 一致性）', bandAfter === 0 && sheetAfter === 0, {
-      channel: 'A', expected: 'band=0 sheet=0', actual: `band=${bandAfter} sheet=${sheetAfter}`,
-    })
+    const endedMark = await q('mobile-run-settings-ended')
+    const subagentValue = await page().evaluate(
+      () => document.querySelector('[data-testid="mobile-run-settings-subagents-value"]')?.textContent?.trim() ?? '',
+    )
+    const stopBtnAfter = await q('mobile-run-settings-stop')
+    ev.assert(
+      'T2g 停止后运行带隐藏 + Sheet 显示「已结束」+ 停止钮消失（§9.2.9 三处一致）',
+      bandAfter === 0 && sheetAfter === 1 && endedMark === 1 && stopBtnAfter === 0 && subagentValue.length > 0,
+      {
+        channel: 'A',
+        expected: 'band=0 sheet=1 ended=1 stop=0 子代理值非空',
+        actual: `band=${bandAfter} sheet=${sheetAfter} ended=${endedMark} stop=${stopBtnAfter} subagents=${subagentValue}`,
+      },
+    )
 
     try {
       await ev.shot(page(), 's3-run-settings-final')
