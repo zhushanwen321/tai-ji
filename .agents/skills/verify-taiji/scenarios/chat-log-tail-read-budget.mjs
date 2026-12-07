@@ -281,19 +281,54 @@ export async function run(ctx) {
       fallbacks: document.querySelectorAll('[data-testid="tool-image-fallback"]').length,
       html: Array.from(document.querySelectorAll('.tool-result-images')).map((node) => node.outerHTML).join('\n'),
     }))
-    if (((await imageSurface()).images + (await imageSurface()).placeholders + (await imageSurface()).fallbacks) === 0) {
-      await page.locator('button.turn-meta').first().click({ timeoutMs: 20_000, force: true }).catch(() => {})
-      await page.locator('[data-testid="agg-summary-row"]').first().click({ timeoutMs: 20_000, force: true }).catch(() => {})
-      await pollUntil(async () => ((await page.locator('[data-testid="agg-tool-row"]').count()) > 0 ? true : null), {
+    // 回合展开 → 过程卡展开 → 工具行展开 → 详情：每一级都是异步渲染，点下一级前先 poll 上一级在场。
+    // 折叠态回合只渲染末位正文（aggregate 摘要行不在 DOM），因此以过程卡计数作为展开信号。
+    const countLocator = async (selector) => page.locator(selector).count()
+    const clickFailure = (phase) => (error) => {
+      ev.step({
+        step: 'image-surface.click-failed',
+        channel: 'B',
+        exitCode: 1,
+        stats: { phase, error: String(error instanceof Error ? error.message : error) },
+      })
+    }
+    const clickAll = async (selector, phase) => {
+      const locator = page.locator(selector)
+      const count = await locator.count()
+      for (let index = 0; index < count; index += 1) {
+        await locator.nth(index).click({ timeoutMs: 20_000, force: true }).catch(clickFailure(`${phase}#${index}`))
+      }
+      return count
+    }
+    if ((await countLocator('[data-testid="agg-summary-row"]')) === 0) {
+      await clickAll('button.turn-meta', 'expand-turn')
+      const expanded = await pollUntil(async () => ((await countLocator('[data-testid="agg-summary-row"]')) > 0 ? true : null), {
         timeoutMs: 10_000,
         intervalMs: 250,
-        label: '聚合工具行展开',
+        label: '回合展开后过程卡在场',
       }).catch(onPollTimeout(false))
-      const toolRows = page.locator('[data-testid="agg-tool-row"]')
-      for (let index = 0; index < await toolRows.count(); index += 1) {
-        await toolRows.nth(index).dispatchEvent('click').catch(() => {})
+      if (!expanded) {
+        // 首轮点击可能把已展开的回合点回收起态；再点一轮切换回来，仍不在场则由后续断言暴露。
+        await clickAll('button.turn-meta', 'expand-turn-retry')
+        await pollUntil(async () => ((await countLocator('[data-testid="agg-summary-row"]')) > 0 ? true : null), {
+          timeoutMs: 10_000,
+          intervalMs: 250,
+          label: '回合再次展开后过程卡在场',
+        }).catch(onPollTimeout(false))
       }
     }
+    await clickAll('[data-testid="agg-summary-row"]', 'expand-process')
+    await pollUntil(async () => ((await countLocator('[data-testid="agg-tool-row"]')) > 0 ? true : null), {
+      timeoutMs: 10_000,
+      intervalMs: 250,
+      label: '过程卡展开后工具行在场',
+    }).catch(onPollTimeout(false))
+    await clickAll('[data-testid="agg-tool-row"]', 'expand-tool')
+    await pollUntil(async () => ((await countLocator('[data-testid="tool-call-detail"]')) > 0 ? true : null), {
+      timeoutMs: 10_000,
+      intervalMs: 250,
+      label: '工具行展开后详情面板在场',
+    }).catch(onPollTimeout(false))
     const imageVisible = await pollUntil(async () => {
       const surface = await imageSurface()
       return surface.images + surface.placeholders + surface.fallbacks > 0 ? surface : null
