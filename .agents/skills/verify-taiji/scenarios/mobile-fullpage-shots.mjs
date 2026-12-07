@@ -16,10 +16,10 @@ export const meta = {
   estimateSec: 600,
   remoteAccess: {},
   faux: {
-    // tps=25：token 级限速拉长流式窗口——第 10 组长回复（R8 ≈16s）内完成队列 Strip /
-    // 运行带 / 运行设置「运行中→已停止」全部运行态截图（faux 不限速时回合毫秒级收束，
-    // running 态截不到）。前期短回合被限速到秒级，waitTurnEnd 预算内足够。
-    tps: 25,
+    // tps=6：faux 每块 3-5 token、delay=tokens/tps——实测 6 ≈ 24 字符/s，第 10 组长回复
+    // （≈165 token ≈ 27s）拉出足够 running 窗口完成队列 Strip / 运行带 / 运行设置
+    // 「运行中→已停止」全部运行态截图（25 时窗口仅 ≈7s，17/18 已在 ended 态）。
+    tps: 6,
     responses: [
       { text: '第一条完整回复：这是一段用于全页截图的正文消息，覆盖消息流的基础形态——用户气泡、助手回复、正文排版与时间戳。', stopReason: 'stop' },
       { toolCalls: [{ name: 'read', args: { path: 'README.md' } }], stopReason: 'toolUse' },
@@ -154,18 +154,29 @@ export async function run(ctx) {
     await waitTurnEnd()
     await ev.shot(page(), '05-chat-basic-stream')
 
-    // ── 5. 第二轮：read 过程卡（收起 + 展开） ──
+    // ── 5. 第二轮：read 过程卡（落成轮展开态）──
     await send('读一下 README')
     await waitTurnEnd()
-    // 聚合头展开钮 = agg-summary-row（真实 button，aria-expanded；agg-activity-chip 是
-    // 运行中活动 chip，点击语义是展开 thinking 而非开合 tape）
+    // 两步展开：落成轮默认折叠 trace（聚合块不在 DOM）——先点 TurnMeta 行钮
+    // （turn-meta-N > button，@click=toggle(turnKey)）展开 trace，聚合块卡头
+    // （agg-summary-row）才出现；再点卡头开聚合窗（agg-expanded）。
+    // agg-activity-chip 是运行中活动 chip，不是开合钮；agg-activity-chip/agg-summary-row
+    // 在收起 trace 下都不存在。
+    await page().evaluate(() => {
+      const metas = document.querySelectorAll('[data-testid^="turn-meta-"] button')
+      metas[metas.length - 1]?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await pollVisible(page(), 'agg-summary-row', { timeoutMs: 6_000, intervalMs: 250 })
     await click('agg-summary-row')
     await pollVisible(page(), 'agg-expanded', { timeoutMs: 6_000, intervalMs: 250 })
     await sleep(500)
     await ev.shot(page(), '06-process-card-expanded')
-    // 收起（再点一次）
-    await click('agg-summary-row')
-    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="agg-expanded"]') === null)), { timeoutMs: 6_000, intervalMs: 250 })
+    // 收起（再点一次 TurnMeta 行钮，trace 折叠后聚合块随之离场）
+    await page().evaluate(() => {
+      const metas = document.querySelectorAll('[data-testid^="turn-meta-"] button')
+      metas[metas.length - 1]?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="agg-summary-row"]') === null)), { timeoutMs: 6_000, intervalMs: 250 })
     await sleep(400)
 
     // ── 6. 第三轮：write 变更集卡 ──
@@ -184,7 +195,12 @@ export async function run(ctx) {
     await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="diff-review-sheet"]') === null)), { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(500)
 
-    // ── 8. toolDetail Sheet（展开 tape 后点成员行 agg-tool-row；三 tab） ──
+    // ── 8. toolDetail Sheet（展开 trace + 聚合窗后点成员行 agg-tool-row；三 tab） ──
+    await page().evaluate(() => {
+      const metas = document.querySelectorAll('[data-testid^="turn-meta-"] button')
+      metas[metas.length - 1]?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await pollVisible(page(), 'agg-summary-row', { timeoutMs: 6_000, intervalMs: 250 })
     await click('agg-summary-row')
     await pollVisible(page(), 'agg-expanded', { timeoutMs: 6_000, intervalMs: 250 })
     await click('agg-tool-row')
@@ -271,13 +287,22 @@ export async function run(ctx) {
     await ev.shot(page(), '21-input-overlay-compact')
     await page().setViewportSize({ width: 390, height: 664 })
     await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="mobile-input-overlay-panel"]')?.getAttribute('data-compact'))) === 'false', { timeoutMs: 8_000, intervalMs: 250 })
-    // 时机菜单：发送位 caret 钮（mobile-timing-caret）→ 菜单 mobile-timing-menu
-    await click('mobile-timing-caret')
-    await pollVisible(page(), 'mobile-timing-menu', { timeoutMs: 6_000, intervalMs: 250 })
+    // 时机菜单：发送位 caret 钮 → 菜单。两处限定浮层子树——收起态 Composer 也有同
+    // testid 实例（TimingMenu 双实例），全局 querySelector 会点到遮罩后面的那个
+    const overlayClick = (testid) => page().evaluate((id) => {
+      document.querySelector(`[data-testid="mobile-input-overlay"] [data-testid="${id}"]`)
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    }, testid)
+    const overlayVisible = (testid) => page().evaluate(
+      (id) => document.querySelector(`[data-testid="mobile-input-overlay"] [data-testid="${id}"]`) !== null,
+      testid,
+    )
+    await overlayClick('mobile-timing-caret')
+    await pollFor(() => overlayVisible('mobile-timing-menu'), { timeoutMs: 6_000, intervalMs: 250 })
     await sleep(400)
     await ev.shot(page(), '22-timing-menu')
     // 收回时机菜单 + 关浮层（把手 @click 直连 closeSheet）
-    await click('mobile-timing-caret')
+    await overlayClick('mobile-timing-caret')
     await click('mobile-input-overlay-handle')
     await pollFor(async () => !(await overlayOpen()), { timeoutMs: 8_000, intervalMs: 250 })
     await sleep(400)
