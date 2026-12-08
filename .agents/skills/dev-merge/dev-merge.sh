@@ -253,6 +253,18 @@ rm -rf $CUR_DIR && git -C $DEV_DIR worktree prune && git -C $DEV_DIR branch -D $
     # 落点 = 当前 cwd = dev worktree 的 .review/（feat 侧目录此刻已删；消费方按 SKILL 读 dev 侧路径）
     write_result "cleanup-result.json" '"status": "cleaned", "branch": "'"$CUR_BRANCH"'", "worktree": "'"$CUR_DIR"'"'
     echo ">> worktree $CUR_DIR 与分支 $CUR_BRANCH 已清理"
+    # 孤儿进程卫生检查（只报不杀，非质量门）：扫描非零退出 = 发现孤儿，打印清单与恢复动作；
+    # 脚本缺失（dev worktree 早于该脚本合入）/ node 缺失 / 扫描器自身故障都不阻断 cleanup 成功终态。
+    # scriptDir 动态解析（此时 cwd 已在 dev worktree），禁写死其他 worktree 路径——见本文件头部约定
+    if command -v node >/dev/null 2>&1 && ORPHAN_SCRIPT="$(git rev-parse --show-toplevel 2>/dev/null)/scripts/orphan-process-scan.mjs" && [[ -f "$ORPHAN_SCRIPT" ]]; then
+      if ORPHAN_REPORT="$(node "$ORPHAN_SCRIPT" 2>&1)"; then
+        echo ">> 孤儿进程扫描：未发现孤儿进程"
+      else
+        echo "WARN: taiji 域孤儿进程扫描发现残留（卫生检查，不阻断 cleanup 终态）："
+        echo "$ORPHAN_REPORT"
+        echo "NEXT: 可用 --kill 清理或逐个核实后 kill <pid>"
+      fi
+    fi
     obs end cleanup cleanup
     echo "NOTE: 原 worktree 目录已删除，会话默认 cwd 已悬空。手动终端：显式 cd 到 ${DEV_DIR} 继续；agent 会话：见 SKILL.md「bash 会话报废信号解码」，停止 bash 调用直接收尾"
     ;;

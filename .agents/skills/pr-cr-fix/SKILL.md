@@ -433,6 +433,8 @@ bash scripts/pr-pre-merge.sh --test-result <PASS|FAIL> --quiet
 
 **e2e 影响面披露（非门禁）**：Gate-3a 通过后跑 `node scripts/select-affected-e2e.mjs --base <base>`，向用户披露本次 diff 影响的 e2e 资产（受影响 rule 清单 + 各自运行命令，SSOT = `docs/testing/e2e-map.json`）。PR/merge 门禁不跑真实 LLM e2e（见下方「real-pi 测试分工」），此披露只保证「哪些 e2e 面被本次改动触及、由开发阶段承接」对用户可见，不阻塞流程。
 
+**孤儿进程卫生检查（非门禁）**：PR 合并收尾时跑一次 `node scripts/orphan-process-scan.mjs`（taiji 域孤儿进程扫描，默认只报不杀）。发现孤儿（exit 1）→ 向用户呈报清单（PID / PPID / lstart / command），会话决策是否 `--kill` 清理或逐个核实后精确 kill；未发现或扫描器自身故障都不阻断交付终态（卫生检查，非质量门）。
+
 **real-pi 测试分工 [MANDATORY]**：CI 不跑 real-pi 测试（ci.yml test-runtime 显式设 `TAIJI_SKIP_REAL_PI=1`，只跑凭证无关子集）；**PR/merge 门禁同样不跑**（SSOT = AGENTS.md「测试」节）——3a 的 `test:runtime` 以 `TAIJI_SKIP_REAL_PI=1` 只跑 unit 轨，与 CI 完全同口径（skip 标记属预期输出，不是验收缺口）。真实 pi 等价性用例（live ≡ reload 基线，SSOT 见 TEST-STRATEGY.md「等价性测试双轨」）在**开发阶段按改动范围**执行：清单由 tech-design 设计文档的 e2e 影响面评估圈定、dev-flow 验收计划表承接，空载串行跑（跨包并发会饱和 CPU 使真实 LLM 轮次延迟越过事件预算）；涉及 pi 协议链路 / entry reducer / replicated-states 失效收敛的改动，开发期跑对应子集，不进 PR/merge。
 
 ### 本地验证缩窄声明（CI 承接）
