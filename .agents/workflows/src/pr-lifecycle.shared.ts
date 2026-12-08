@@ -279,6 +279,8 @@ let prUrl: string | null = null;
 let crFixTerminated: string | null = null;
 let simplifySummary: string | null = null;
 let sweptFiles: string[] = [];
+// 孤儿清理收尾结果（终态摘要披露；null = 未执行——扫描器缺失走 skippedSteps 披露）
+let orphanSweepNote: string | null = null;
 let failure: { step: string; error: string } | null = null;
 // 当前分支名仅作披露（PR 规模展示等），不参与任何行为分流——流程不按分支名做决策
 let crFixBranch = "";
