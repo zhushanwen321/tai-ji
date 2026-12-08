@@ -18,6 +18,14 @@ export const meta = {
       { text: '开始。', stopReason: 'stop' },
       { toolCalls: [{ name: 'write', args: { path: 'notes.md', content: '# 笔记\n\n演示文件。\n' } }], stopReason: 'toolUse' },
       { text: '已写入。', stopReason: 'stop' },
+      {
+        toolCalls: [{
+          name: 'ask_user',
+          args: { questions: [{ header: '数据库', question: '选哪个？', options: [{ label: 'SQLite', description: '单文件' }, { label: 'Postgres', description: '强一致' }] }] },
+        }],
+        stopReason: 'toolUse',
+      },
+      { text: '收到选择，演示结束。', stopReason: 'stop' },
     ],
   },
   provable: ['DOM 实际渲染值取证'],
@@ -99,9 +107,17 @@ export async function run(ctx) {
 
     await fillOverlay('写一个 notes.md 文件')
     await waitTurnEnd()
-    await fillOverlay('继续')
-    await waitTurnEnd()
-    await fillOverlay('再继续')
+    await fillOverlay('问我一个问题')
+    await sleep(6_000)
+    await page().evaluate(() => {
+      const opt = document.querySelector('[data-testid^="form-sheet-option-"]')
+      opt?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await page().evaluate(() => {
+      const btn = document.querySelector('[data-testid="form-sheet-form-submit"]')
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await sleep(1_500)
     await waitTurnEnd()
     await sleep(1_000)
 
@@ -109,8 +125,9 @@ export async function run(ctx) {
     const cardCount = await page().evaluate(() => document.querySelectorAll('[data-testid="change-set-card"]').length)
     const cardTexts = await page().evaluate(() => Array.from(document.querySelectorAll('[data-testid="change-set-card"]')).map((c) => c.textContent?.slice(0, 60)))
     console.log('[probe] card count =', cardCount, JSON.stringify(cardTexts))
-    console.log('[probe] derive logs:')
-    for (const l of deriveLogs) console.log('  ', l)
+    const probeData = await page().evaluate(() => window.__parityProbe || [])
+    console.log('[probe] derive probe entries:')
+    for (const e of probeData) console.log('  ', JSON.stringify(e))
     const cardText = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.textContent ?? 'NO CARD')
     const barExists = await page().evaluate(() => document.querySelector('[data-testid="change-set-bar"]') !== null)
     const cardHtmlLen = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.innerHTML.length ?? 0)
