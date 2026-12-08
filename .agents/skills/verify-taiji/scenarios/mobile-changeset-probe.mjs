@@ -100,6 +100,13 @@ export async function run(ctx) {
     const cardText = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.textContent ?? 'NO CARD')
     const barExists = await page().evaluate(() => document.querySelector('[data-testid="change-set-bar"]') !== null)
     const cardHtmlLen = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.innerHTML.length ?? 0)
+    const cardClass = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.className ?? 'NONE')
+    const cardBg = await page().evaluate(() => {
+      const el = document.querySelector('[data-testid="change-set-card"]')
+      return el ? getComputedStyle(el).backgroundColor : 'NONE'
+    })
+    console.log('[probe] cardClass =', cardClass)
+    console.log('[probe] computed bg =', cardBg)
     console.log('[probe] cardText =', JSON.stringify(cardText))
     console.log('[probe] change-set-bar exists =', barExists, '| innerHTML len =', cardHtmlLen)
     await ev.shot(page(), 'probe-changeset-card')
