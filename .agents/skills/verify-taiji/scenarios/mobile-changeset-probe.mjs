@@ -43,6 +43,11 @@ export async function run(ctx) {
   const cwd = setupRepo()
   const opened = await openConnectedShell(ctx)
   const ctxShell = opened.shell
+  const deriveLogs = []
+  ctxShell.page.on('console', (msg) => {
+    const t = msg.text()
+    if (t.includes('parity-probe')) deriveLogs.push(t.slice(0, 220))
+  })
   const page = () => ctxShell.page
   const click = (testid) => page().evaluate((id) => {
     document.querySelector(`[data-testid="${id}"]`)?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
@@ -94,9 +99,18 @@ export async function run(ctx) {
 
     await fillOverlay('写一个 notes.md 文件')
     await waitTurnEnd()
+    await fillOverlay('继续')
+    await waitTurnEnd()
+    await fillOverlay('再继续')
+    await waitTurnEnd()
     await sleep(1_000)
 
     // DOM 取证：卡内文本 + 比例条元素
+    const cardCount = await page().evaluate(() => document.querySelectorAll('[data-testid="change-set-card"]').length)
+    const cardTexts = await page().evaluate(() => Array.from(document.querySelectorAll('[data-testid="change-set-card"]')).map((c) => c.textContent?.slice(0, 60)))
+    console.log('[probe] card count =', cardCount, JSON.stringify(cardTexts))
+    console.log('[probe] derive logs:')
+    for (const l of deriveLogs) console.log('  ', l)
     const cardText = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.textContent ?? 'NO CARD')
     const barExists = await page().evaluate(() => document.querySelector('[data-testid="change-set-bar"]') !== null)
     const cardHtmlLen = await page().evaluate(() => document.querySelector('[data-testid="change-set-card"]')?.innerHTML.length ?? 0)
@@ -110,7 +124,7 @@ export async function run(ctx) {
     console.log('[probe] cardText =', JSON.stringify(cardText))
     console.log('[probe] change-set-bar exists =', barExists, '| innerHTML len =', cardHtmlLen)
     await ev.shot(page(), 'probe-changeset-card')
-    return { cardText, barExists }
+    return { cardText, barExists, cardCount, deriveLogs }
   } finally {
     await closeShell(ctxShell)
   }
