@@ -21,8 +21,11 @@ export const meta = {
     // 「运行中→已停止」全部运行态截图（25 时窗口仅 ≈7s，17/18 已在 ended 态）。
     tps: 6,
     responses: [
-      // R1 拉长（≈10s @ tps6）：04 要在流式中途截，窗口必须盖过导航+轮询延迟
-      { text: '第一条完整回复：这是一段用于全页截图的正文消息，覆盖消息流的基础形态——用户气泡、助手回复、正文排版与时间戳。'.repeat(3), stopReason: 'stop' },
+      // R1：创建流自动首条的回合（send promise 在回合结束后才 resolve——入口屏截图总在
+      // T0 完成后，拉长 R1 无法让 04 截到流式中途，故不拉长）
+      { text: '第一条完整回复：这是一段用于全页截图的正文消息，覆盖消息流的基础形态——用户气泡、助手回复、正文排版与时间戳。', stopReason: 'stop' },
+      // R1b：入口屏显式补发条（05 两轮基础消息流形态）
+      { text: '第二条演示回复：基础消息流补一轮，用于入口屏多轮形态截图。', stopReason: 'stop' },
       { toolCalls: [{ name: 'read', args: { path: 'README.md' } }], stopReason: 'toolUse' },
       { text: '已读取 README，内容是种子说明。', stopReason: 'stop' },
       { toolCalls: [{ name: 'write', args: { path: 'notes.md', content: '# 截图用笔记\n\n变更集卡演示文件。\n' } }], stopReason: 'toolUse' },
@@ -148,10 +151,13 @@ export async function run(ctx) {
     await pollFor(async () => (await page().evaluate(() => document.querySelector('[data-testid="screen-chat"]') !== null)), { timeoutMs: 20_000, intervalMs: 300 })
     await sleep(800)
 
-    // ── 3. 进入聊天页（首条消息已由创建流自动发出——T0 消费脚本步 1） ──
+    // ── 3. 进入聊天页（首条消息已由创建流自动发出；send promise 回合末才 resolve，
+    //       此处 T0 已完成——04 = 入口屏单轮完成态） ──
     await ev.shot(page(), '04-chat-empty-history')
 
-    // ── 4. T0 基础消息流（创建流自动首条的完整回合） ──
+    // ── 4. 基础消息流两轮形态（T0 = 自动首条；T0b = 显式补发） ──
+    await waitTurnEnd()
+    await send('再补一轮基础回复')
     await waitTurnEnd()
     await ev.shot(page(), '05-chat-basic-stream')
 
