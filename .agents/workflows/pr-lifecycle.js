@@ -617,7 +617,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-2e1aa5b7"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-059b10c7"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -862,6 +862,8 @@ let prUrl = null;
 let crFixTerminated = null;
 let simplifySummary = null;
 let sweptFiles = [];
+// 孤儿清理收尾结果（终态摘要披露；null = 未执行——扫描器缺失走 skippedSteps 披露）
+let orphanSweepNote = null;
 let failure = null;
 // 当前分支名仅作披露（PR 规模展示等），不参与任何行为分流——流程不按分支名做决策
 let crFixBranch = "";
@@ -3015,6 +3017,35 @@ await step("final-gates", async () => {
         log(`[final-gates] WARN: select-affected-e2e.mjs exit ${e2e.exitCode}——披露跳过（非门禁，不阻塞）：\n${tailLines(e2e.stderr || e2e.stdout, 10)}`);
     }
 });
+// step 10：孤儿清理（2026-12-08 用户裁决「一定确保孤儿清理」）：与 dev-merge cleanup
+// 前置闸同构——taiji 域内父已死的无主进程（验证实例树 / 会话探针遗留）在 PR 交付收尾
+// 强制清理。只杀父已死的无主进程（prod 在册树经 pi-holder.json 闭包豁免、crashpad 形态
+// 白名单豁免），自动 --kill 安全。扫描器缺失（旧分支）→ skippedSteps 披露跳过；
+// 扫描器自身故障（exit ∉ {0,1}）→ 工具错误 fail；清理后复扫仍残留（SIGTERM+SIGKILL
+// 后仍存活，极端态）→ fail 交人工核实。
+await step("orphan-sweep", async () => {
+    if (!(await existsViaNode("scripts/orphan-process-scan.mjs"))) {
+        skippedSteps.push({ step: "orphan-sweep", reason: "scripts/orphan-process-scan.mjs 不存在（旧分支未含孤儿扫描器），本轮跳过孤儿清理并披露；恢复通道：源分支吸收含扫描器的集成分支后重跑" });
+        log("[orphan-sweep] 扫描器不存在（旧分支），跳过并披露");
+        return;
+    }
+    const scan = await runNode(["scripts/orphan-process-scan.mjs"]);
+    if (scan.exitCode === 0) {
+        orphanSweepNote = "未发现孤儿进程";
+        log("[orphan-sweep] 未发现孤儿进程");
+        return;
+    }
+    if (scan.exitCode !== 1) {
+        throw new Error(`orphan-sweep：扫描器自身故障 exit ${scan.exitCode}（工具错误，不自动重试）：\n${tailLines(`${scan.stderr}\n${scan.stdout}`, 15)}\n按脚本输出指引处理（多为环境形态漂移，需人看）`);
+    }
+    log(`[orphan-sweep] 发现孤儿进程，执行清理（--kill）：\n${tailLines(scan.stdout, 30)}`);
+    const kill = await runNode(["scripts/orphan-process-scan.mjs", "--kill"]);
+    if (kill.exitCode !== 0) {
+        throw new Error(`orphan-sweep：孤儿进程经 SIGTERM+SIGKILL 后仍存活（极端态）：\n${tailLines(`${kill.stderr}\n${kill.stdout}`, 20)}\n逐个核实残留清单（ps -p <pid> 看归属）后精确 kill，处置后重新发起本 workflow`);
+    }
+    orphanSweepNote = `已清理（清单见上方日志）`;
+    log(`[orphan-sweep] 孤儿进程已清理：\n${tailLines(kill.stdout, 30)}`);
+});
 // ══ 终态 ══
 // as 断言：failure 只在 step() 闭包内赋值，控制流窄化会把它收窄为 never（已探针
 // 复现——模块模式下同样发生），断言回联合类型保证终态读取编译稳定
@@ -3025,7 +3056,7 @@ const summaryLines = [
     "",
     fail
         ? `- failedStep: **${fail.step}**${prUrl ? `\n- prUrl: ${prUrl}（PR 已开，处置后重跑 pr-submit 幂等更新）` : ""}`
-        : `- prUrl: ${prUrl ?? "（未知）"}\n- cr-fix: ${crFixTerminated ?? "（未执行）"}\n- simplify: ${simplifySummary ?? "（未执行）"}\n- gates: coverage=${gates.coverage} / metrics=${gates.metrics} / premerge=${gates.premerge} / test-budget=${gates.testBudget ?? "（未判定）"} / test-growth=${gates.testGrowth ?? "（未判定）"}\n- sweptFiles: ${sweptFiles.length > 0 ? `${sweptFiles.length} 项（终态清扫已提交，随 push 推出）` : "无"}`,
+        : `- prUrl: ${prUrl ?? "（未知）"}\n- cr-fix: ${crFixTerminated ?? "（未执行）"}\n- simplify: ${simplifySummary ?? "（未执行）"}\n- gates: coverage=${gates.coverage} / metrics=${gates.metrics} / premerge=${gates.premerge} / test-budget=${gates.testBudget ?? "（未判定）"} / test-growth=${gates.testGrowth ?? "（未判定）"}\n- sweptFiles: ${sweptFiles.length > 0 ? `${sweptFiles.length} 项（终态清扫已提交，随 push 推出）` : "无"}\n- orphan-sweep: ${orphanSweepNote ?? "（未执行——见 skippedSteps）"}`,
     skippedSteps.length ? `- skippedSteps:\n${skippedSteps.map((s) => `  - ${s.step}: ${s.reason}`).join("\n")}` : "- skippedSteps: 无",
     reviewModeNote ? `- review 判定: ${reviewModeNote}` : "- review 判定: （cr-fix 无判定披露——step 被 skipSteps 接管或未产出）",
     fail ? `\n> ${fail.error}` : "\n> push 需用户授权：主 agent 披露上述结果并请求授权后执行 `git push github HEAD:<branch> --force-with-lease`",

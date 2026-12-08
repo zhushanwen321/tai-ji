@@ -46,6 +46,11 @@ async function __harness(deps) {
   const shq = (s) => "'" + s.replace(/'/g, "'\\\\''") + "'";
   const tailLines = (text, n) => String(text || "").trimEnd().split("\\n").slice(-n).join("\\n");
   const READ_METRICS_SLIM = "slim";
+  // 与单源 preamble 常量区对齐的切片注入（切片按标记提取不含声明区——常量漂移时
+  // 与单源同步更新，值失配会让防放宽断言对不上真实门行为）
+  const GROWTH_SNAPSHOT_REL = "scripts/test-growth-snapshot.json";
+  const WRITE_FILE =
+    "require('fs').mkdirSync(require('path').dirname(process.argv[1]),{recursive:true});require('fs').writeFileSync(process.argv[1],process.argv[2])";
 ${slice}
   return { gates, skippedSteps };
 }

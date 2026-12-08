@@ -20,6 +20,11 @@
 #   宿主应用链（zcode-cli / ZCode* / Claude* / ~/.zcode 下 MCP 子进程）永不自动终止——
 #   杀宿主 = 杀死发起本脚本的会话自身（2026-10-04 双事故：dev 实例写句柄阻断 rm；命令名宽
 #   匹配误把 ZCode 宿主当占用者杀死致会话断开）
+# - cleanup 孤儿前置闸（硬保证）：占用预检之后、rm -rf 之前扫描 taiji 域孤儿进程，发现即
+#   自动清理（扫描器 --kill：SIGTERM → 轮询 5s → 残留 SIGKILL）并复扫，仍残留则 die——
+#   闸在删除之前，die 时 worktree/分支/登记全部未动，可直接重跑；node/扫描器缺失只 WARN
+#   跳过（显式披露，不阻断）。扫描器只杀父已死的无主进程，prod 在册树（pi-holder.json
+#   闭包）与 crashpad 形态豁免，自动 kill 安全
 # - 删除用显式两步 rm -rf + worktree prune（先删目录后清登记，顺序与 git worktree remove 内部相反，
 #   后者先删登记，目录删除失败时留下登记已失、目录内 git 全废的半删态且曾被误诊，2026-09 事故后改此）
 #
@@ -232,6 +237,41 @@ $OCCUPANTS
       fi
     fi
 
+    # 闸 5：孤儿进程前置闸（硬保证：cleanup 必须确保孤儿清理，不只呈报）。
+    # 放在 rm -rf 之前而非删后收尾检查的原因：本闸 die 时 worktree 目录、分支、worktree
+    # 登记全部未动，git 状态完好，直接重跑 cleanup 即可；收尾位置 die 会落在「目录已删、
+    # 清理未完成」的模糊态，状态机不干净。探测写法沿用收尾检查原写法（git rev-parse 动态
+    # 解析 toplevel，禁写死其他 worktree 路径——见本文件头部约定）
+    if command -v node >/dev/null 2>&1 && ORPHAN_SCRIPT="$(git rev-parse --show-toplevel 2>/dev/null)/scripts/orphan-process-scan.mjs" && [[ -f "$ORPHAN_SCRIPT" ]]; then
+      if ORPHAN_REPORT="$(node "$ORPHAN_SCRIPT" 2>&1)"; then
+        ORPHAN_SCAN_PASSED=true
+        echo ">> 孤儿进程扫描：未发现孤儿进程"
+      else
+        ORPHAN_SCAN_PASSED=false
+        echo ">> 发现孤儿进程，先打印清单再自动清理（--kill：SIGTERM → 轮询 5s → 残留 SIGKILL）："
+        echo "$ORPHAN_REPORT"
+        ORPHAN_KILL_OUT="$(node "$ORPHAN_SCRIPT" --kill 2>&1)" || true
+        echo "$ORPHAN_KILL_OUT"
+        # --kill 后复扫裁决：通过才算清理完成；未通过 die（本闸在 rm -rf 之前，git 状态未动可安全重试）
+        if ORPHAN_RECHECK="$(node "$ORPHAN_SCRIPT" 2>&1)"; then
+          echo "$ORPHAN_RECHECK"
+          # N 取 --kill 终态行（格式固定 `PID  exited  command`）计数；解析不到不硬凑数字
+          ORPHAN_KILLED_N="$(printf '%s\n' "$ORPHAN_KILL_OUT" | grep -cE '^[[:space:]]*[0-9]+[[:space:]]+exited[[:space:]]' || true)"
+          if [[ "$ORPHAN_KILLED_N" =~ ^[0-9]+$ ]] && [[ "$ORPHAN_KILLED_N" -gt 0 ]]; then
+            echo ">> 孤儿进程已清理（$ORPHAN_KILLED_N 个）"
+          else
+            echo ">> 孤儿进程已清理"
+          fi
+        else
+          echo "$ORPHAN_RECHECK" >&2
+          die "孤儿进程清理失败（--kill 后复扫未通过：SIGTERM+SIGKILL 后仍存活，或扫描器自身故障，原始输出见上方 stderr）。cleanup 中止于删除 worktree 之前：目录、分支、worktree 登记全部未动，git 状态完好，可安全重试。
+恢复动作：逐个核实上方 stderr 残留清单后精确 kill <pid>（禁 pkill 宽杀），再重跑：bash $0 cleanup $DEV_BRANCH"
+        fi
+      fi
+    else
+      echo "WARN: 孤儿进程前置闸跳过：node 或 <worktree>/scripts/orphan-process-scan.mjs 不可用（多为 feat 分支早于该脚本合入），孤儿清理硬保证未执行"
+    fi
+
     # 先 cd 出待删目录（macOS 删除 cwd 所在目录后 shell cwd 悬空，后续命令无法执行）
     cd "$DEV_DIR"
     obs start cleanup cleanup
@@ -253,18 +293,6 @@ rm -rf $CUR_DIR && git -C $DEV_DIR worktree prune && git -C $DEV_DIR branch -D $
     # 落点 = 当前 cwd = dev worktree 的 .review/（feat 侧目录此刻已删；消费方按 SKILL 读 dev 侧路径）
     write_result "cleanup-result.json" '"status": "cleaned", "branch": "'"$CUR_BRANCH"'", "worktree": "'"$CUR_DIR"'"'
     echo ">> worktree $CUR_DIR 与分支 $CUR_BRANCH 已清理"
-    # 孤儿进程卫生检查（只报不杀，非质量门）：扫描非零退出 = 发现孤儿，打印清单与恢复动作；
-    # 脚本缺失（dev worktree 早于该脚本合入）/ node 缺失 / 扫描器自身故障都不阻断 cleanup 成功终态。
-    # scriptDir 动态解析（此时 cwd 已在 dev worktree），禁写死其他 worktree 路径——见本文件头部约定
-    if command -v node >/dev/null 2>&1 && ORPHAN_SCRIPT="$(git rev-parse --show-toplevel 2>/dev/null)/scripts/orphan-process-scan.mjs" && [[ -f "$ORPHAN_SCRIPT" ]]; then
-      if ORPHAN_REPORT="$(node "$ORPHAN_SCRIPT" 2>&1)"; then
-        echo ">> 孤儿进程扫描：未发现孤儿进程"
-      else
-        echo "WARN: taiji 域孤儿进程扫描发现残留（卫生检查，不阻断 cleanup 终态）："
-        echo "$ORPHAN_REPORT"
-        echo "NEXT: 可用 --kill 清理或逐个核实后 kill <pid>"
-      fi
-    fi
     obs end cleanup cleanup
     echo "NOTE: 原 worktree 目录已删除，会话默认 cwd 已悬空。手动终端：显式 cd 到 ${DEV_DIR} 继续；agent 会话：见 SKILL.md「bash 会话报废信号解码」，停止 bash 调用直接收尾"
     ;;
