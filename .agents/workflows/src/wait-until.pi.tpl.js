@@ -1,12 +1,8 @@
 /* @pi-meta
 name: wait-until
-description: >-
-  通用条件等待 workflow：参数化确定性检查原语（git-ancestor / dir-absent / dir-present /
-  file-absent / file-present / file-contains）按间隔轮询，全部满足返回结构化报告，
-  超时带终态停回。零 subagent 纯机器判定。由 .agents/workflows/src/wait-until.shared.ts
-  单源生成（本文件为构建产物，勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs）
+description: 通用条件等待 workflow（git-ancestor/dir-absent/dir-present/file-absent/file-present/file-contains 六种确定性检查原语按间隔轮询），全部满足返回结构化报告，超时带终态停回，零 subagent 纯机器判定
 when: 需要等待另一个会话/进程/后台任务完成机器可判定的落盘动作（合并落盘 / 清理 / 文件出现）后再继续
-notFor: 需要语义判断的等待（模型判定场景请派 subagent）；观测参数 taskId/executionId 未接入（零 agent 无阶段归属）
+notFor: 需要语义判断的等待（模型判定场景请派 subagent），观测参数 taskId/executionId 未接入（零 agent 无阶段归属）
 phases: ['确认起点状态', '按间隔轮询，等待条件全部满足', '终态复核并汇总结果']
 parameters:
   type: object
@@ -36,6 +32,8 @@ usage: |
     超时 = 带各条件终态的停回报告（被等待方可能卡在人工裁决环节）
   - 命令词表：全部判定经 bash 包装（git / test / grep / sleep），argv 传参无注入面
 */
+// 构建产物注记：.js 与 .dwf.ts 产物由构建器生成（源 = 本壳 + src/*.shared.ts），
+// 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
 // 公共体（wait-until.shared.ts）以 zcode 原生形态书写（world.run / report / artifact /

@@ -1,10 +1,6 @@
 /* @pi-meta
 name: dev-merge-gates
-description: >-
-  dev-merge 的前置两步 workflow（gates + branch-review）。由
-  .agents/workflows/src/dev-merge-gates.shared.ts 单源生成（本文件为构建产物，勿手工维护；
-  重建入口 node .agents/workflows/scripts/build-workflows.mjs）。zcode 版同源 =
-  .agents/workflows/dev-merge-gates.dwf.ts。
+description: dev-merge 的前置两步 workflow（质量门禁与 changeset 前置 + 分支增量多维审查修复循环），由 dev-merge skill 第 1.6/1.7 步发起，终态产出合并裁决结论
 when: pi 主 agent 执行 dev-merge skill 第 1.6/1.7 步时发起（workflow 工具 action=run +
   name=<本脚本绝对路径>，从 <available_workflows> 清单的 location 取；发起前 cwd 必须已在
   待合并 feat worktree 根）
@@ -37,6 +33,8 @@ usage: |
     或 failed（failedStep/terminated/remaining/disputed/deferredCommits/recovery——按
     dev-merge SKILL 审查失败分级处置，打回级不进第 2 步合并）
 */
+// 构建产物注记：.js 与 .dwf.ts 产物由构建器生成（源 = 本壳 + src/*.shared.ts），
+// 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
 // 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)

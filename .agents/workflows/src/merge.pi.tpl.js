@@ -1,10 +1,6 @@
 /* @pi-meta
 name: merge
-description: >-
-  taiji 九阶段合并发布单 workflow：15 step 串行（含 rescue 兜底 agent 与机器分类路由），
-  终态 released/failed/needs-squash-approval/needs-human。
-  由 .agents/workflows/src/merge.shared.ts 单源生成（本文件为构建产物，勿手工维护；
-  重建入口 node .agents/workflows/scripts/build-workflows.mjs）
+description: taiji 九阶段合并发布 workflow（15 step 串行，含 rescue 兜底与机器分类路由，终态 released/failed/needs-squash-approval/needs-human），承载 merge skill 的合并发布全流程
 when: zcode 之外的 pi 主 agent 执行 merge skill（含 pr-cr-fix-merge 第二段）的合并发布流程
 notFor: 纯分支合并不发布、npm 预发布（prerelease skill 线）、非 taiji 仓库
 phases: ['环境预检', '发起前检查', '初始化与 PR 发现', 'commit 整理判定', '本地验证', 'Dev-Link 清理', 'PR CI 与合并', 'Post-merge CI', '版本校验', 'e2e 圈定', '版本 bump 与发布', 'npm 发布检测', 'Release Notes 撰写', '交付物复核', 'GitCode 镜像同步', '清理 worktree']
@@ -47,6 +43,8 @@ usage: |
     4N 检测到 extensions 改动时主链继续、移交主 agent 人工段；3.7 真机 e2e 默认只圈不跑
   - 恢复：failed 处置后重新发起 + skipSteps 跳过已完成 step（squash-check 之外被跳过会触发清理门禁）
 */
+// 构建产物注记：.js 与 .dwf.ts 产物由构建器生成（源 = 本壳 + src/*.shared.ts），
+// 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
 // 公共体（merge.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...) 链式

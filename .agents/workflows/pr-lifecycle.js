@@ -1,9 +1,6 @@
 /* @pi-meta
 name: pr-lifecycle
-description: >-
-  taiji PR 全链生命周期单 workflow：9 step 门禁与条件评审修复循环，终态停在 push 授权前。
-  由 .agents/workflows/src/pr-lifecycle.shared.ts 单源生成（本文件为构建产物，勿手工维护；
-  重建入口 node .agents/workflows/scripts/build-workflows.mjs）
+description: taiji PR 全链生命周期 workflow（9 step 门禁与条件评审修复循环，终态停在 push 授权前），承载 pr-cr-fix skill 的开 PR 到 push 授权全流程
 when: zcode 之外的 pi 主 agent 执行 pr-cr-fix skill 的完整 PR 生命周期
 notFor: 只跑 review+fix 循环不进门禁不开 PR 的场景（用内置 review-fix-loop）与非 taiji 仓库
 phases: ['发起前检查', '静态门禁', 'PR 元数据起草与 changeset 复核', '约束加载与覆盖率/度量门禁', '条件评审修复循环', '并行多维审查（4 个一批）', '聚合去重与修复分组', '分组并行修复（3 个一批）', '代码简化', '终局门禁']
@@ -46,6 +43,8 @@ usage: |
   - 终态 return：status=awaiting-push（成功，含 prUrl/terminated/simplify/gates/review/skippedSteps/nextAction）
     或 failed（含 failedStep/error/recovery）；push 需用户授权，主 agent 披露后请求确认
 */
+// 构建产物注记：.js 与 .dwf.ts 产物由构建器生成（源 = 本壳 + src/*.shared.ts），
+// 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
 // 公共体（pr-lifecycle.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)
