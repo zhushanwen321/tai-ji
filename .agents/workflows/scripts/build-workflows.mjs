@@ -21,10 +21,13 @@
 //   （既有调用路径，改动会中断 SKILL.md 引用与发起方习惯）
 //
 // pi 管线（zcode 产物 = 壳 + 观测层 + shared 原文，零转换）：
-//   ① 词法安全改写：代码区的 agent( → wfAgent(（字符串/模板/注释/正则内不动）。
-//      pi worker 以同作用域 function 声明拼入平台 agent，壳内同名声明会静默覆盖它，
-//      壳内调用将递归——改写后壳的 wfAgent 体内才能安全调用平台原生 agent
-//   ② .ask<T>( → .ask("T", ：泛型参数转 typeKey 字符串，pi 壳据此查 SCHEMA_BY_KEY
+//   [阶段 1b] pi 引擎原生支持两字符串 agent 链式签名，旧①（代码区 agent( → wfAgent( 词法
+//   改写）整体退役——壳的 wfAgent 适配层同步删除，schema 经壳顶层 registerAskSchemas 注入
+//   引擎注册表
+//   ② .ask<T>( → .ask("T", ：泛型参数值化为 typeKey 字符串，pi 引擎据此查 registerAskSchemas
+//      注册表。用 TypeScript 编译器 API 定位（CallExpression.typeArguments）——旧词法分段器
+//      会被嵌套模板字面量代码区（如 git rev-parse v${v}^{commit}）扰乱分段致调用点漏改
+//      （merge.js L1349 事故）；AST 版从节点坐标出发，字符串/模板/注释里的形似文本天然不可见
 //   ③ typescript.transpileModule 剥 TS（interface/as/非空!/类型谓词/泛型函数）
 //
 // 用法：node .agents/workflows/scripts/build-workflows.mjs [--check]
@@ -129,105 +132,99 @@ function stitch(template, shared) {
   return out.join("\n");
 }
 
-// ── 词法扫描：输出段列表 { code, text }——code=true 的段是可改写区，其余原样透传 ──
-// （状态机与全局 review-fix-loop 族构建器同款设计）
-function lexSegments(src) {
-  const segments = [];
-  let i = 0;
-  const n = src.length;
-  let prevSig = "\n";
-  const REGEX_PRECEDING = new Set(["(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "<", ">", "~", "^", "\n"]);
-  const REGEX_KEYWORDS = new Set(["return", "case", "do", "else", "in", "of", "typeof", "void", "delete", "yield", "await"]);
-  const codeStart = () => {
-    const last = segments[segments.length - 1];
-    if (last && last.code) return last;
-    const seg = { code: true, text: "" };
-    segments.push(seg);
-    return seg;
+// ── AST 工具（ts 编译器 API）：agent 调用点计数 + ask 泛型值化 ──
+// 两者共享 createSourceFile；从节点坐标出发，字符串/模板/注释里的形似文本天然不可见
+//（旧 lexSegments 词法分段器对嵌套模板字面量（^{commit} 形态）分段错位，是 merge.js
+// L1349 调用点漏改的根因——阶段 1b 删除）。
+
+function parseSharedAst(src) {
+  return ts.createSourceFile("shared.ts", src, ts.ScriptTarget.Latest, /* setParentNodes */ true);
+}
+
+/** 代码中 callee 为裸标识符 agent 的调用点数（含两字符串构造点与对象分支）。
+ *  消费：① shared 零调用点断言（NO_AGENT 登记面）；② 观测层零调用点断言（观测层不派 agent）。 */
+function countAgentCalls(src) {
+  const sf = parseSharedAst(src);
+  let count = 0;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "agent") count++;
+    ts.forEachChild(node, visit);
   };
-  const rawStart = () => {
-    const last = segments[segments.length - 1];
-    if (last && !last.code) return last;
-    const seg = { code: false, text: "" };
-    segments.push(seg);
-    return seg;
-  };
-  while (i < n) {
-    const c = src[i];
-    if (c === "/" && src[i + 1] === "/") {
-      const j = src.indexOf("\n", i);
-      rawStart().text += src.slice(i, j < 0 ? n : j);
-      i = j < 0 ? n : j;
-      prevSig = "\n";
-    } else if (c === "/" && src[i + 1] === "*") {
-      const j = src.indexOf("*/", i + 2);
-      const end = j < 0 ? n : j + 2;
-      rawStart().text += src.slice(i, end);
-      i = end;
-      prevSig = "\n";
-    } else if (c === "/" && (REGEX_PRECEDING.has(prevSig) || (/[A-Za-z_$]/.test(prevSig) && REGEX_KEYWORDS.has(prevWord())))) {
-      const start = i;
-      let j = i + 1;
-      let inClass = false;
-      while (j < n && src[j] !== "\n") {
-        if (src[j] === "\\") { j += 2; continue; }
-        if (src[j] === "[") inClass = true;
-        else if (src[j] === "]") inClass = false;
-        else if (src[j] === "/" && !inClass) break;
-        j++;
+  visit(sf);
+  return count;
+}
+
+const skipWs = (src, i) => {
+  while (i < src.length && /\s/.test(src[i])) i++;
+  return i;
+};
+
+/**
+ * pi 管线 ②：`.ask<T>(` → `.ask("T", `（泛型参数值化为 typeKey 字符串）。
+ * 仅处理 callee 为 ask 属性访问且带单类型参数的调用点；多参/非标识符类型参数 fail-fast
+ *（方言不收——静默透传会让 transpile 剥掉泛型后 ask 丢失 typeKey 实参，schema 静默失效）。
+ */
+function rewriteAskGenerics(src) {
+  const sf = parseSharedAst(src);
+  const edits = [];
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.typeArguments !== undefined && node.typeArguments.length > 0) {
+      const callee = node.expression;
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "ask") {
+        const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        // 单类型参数且源文本为单标识符形态（含 string/number 等关键字——ask<string> 的
+        // "string" 是合法 typeKey，注册表不命中即散文返回，与旧正则版语义一致）
+        const typeName = node.typeArguments.length === 1
+          ? src.slice(node.typeArguments[0].getStart(sf), node.typeArguments[0].getEnd())
+          : "";
+        if (!/^[A-Za-z_$][\w$]*$/.test(typeName)) {
+          throw new Error(`.ask<...> 仅支持单个标识符/关键字类型参数（L${pos.line + 1}）——多参/复杂类型形态请改为显式字符串 typeKey`);
+        }
+        // AST 不直接暴露标点位置：从 callee 末尾按源文本定位 <T> 与 (（节点间只可能有空白）
+        const lt = skipWs(src, callee.getEnd());
+        if (src[lt] !== "<") {
+          throw new Error(`ask 调用点源文本形态异常（callee 后缺 <，L${pos.line + 1}）`);
+        }
+        const gt = src.indexOf(">", lt);
+        const paren = skipWs(src, gt + 1);
+        if (gt < 0 || src[paren] !== "(") {
+          throw new Error(`ask 泛型区间扫描失败（缺 > 或 (，L${pos.line + 1}）`);
+        }
+        // 从后往前应用：插入在 paren+1（paren > gt ≥ lt，降序后先插入后删除，偏移不互相干扰）
+        edits.push({ start: paren + 1, end: paren + 1, text: `"${typeName}", ` });
+        edits.push({ start: lt, end: gt + 1, text: "" });
       }
-      rawStart().text += src.slice(start, j);
-      i = j;
-      prevSig = "/";
-    } else if (c === '"' || c === "'") {
-      const start = i;
-      let j = i + 1;
-      while (j < n && src[j] !== c) { if (src[j] === "\\") j += 2; else j++; }
-      rawStart().text += src.slice(start, Math.min(j + 1, n));
-      i = j + 1;
-      prevSig = c;
-    } else if (c === "`") {
-      const start = i;
-      let j = i + 1;
-      let depth = 0;
-      while (j < n && (src[j] !== "`" || depth > 0)) {
-        if (src[j] === "\\") { j += 2; continue; }
-        if (src[j] === "$" && src[j + 1] === "{") { depth++; j += 2; continue; }
-        if (src[j] === "}" && depth > 0) { depth--; j++; continue; }
-        if (depth === 0) { j++; continue; }
-        j++;
-      }
-      rawStart().text += src.slice(start, Math.min(j + 1, n));
-      i = j + 1;
-      prevSig = "`";
-    } else {
-      codeStart().text += c;
-      if (!" \t\r".includes(c)) prevSig = c;
-      i++;
     }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  let out = src;
+  for (const e of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
   }
-  function prevWord() {
-    let j = i;
-    while (j > 0 && /[A-Za-z_$]/.test(src[j - 1])) j--;
-    return src.slice(j, i);
-  }
-  return segments;
+  return out;
 }
 
 // ── pi 管线 ①：代码区 agent( → wfAgent(（词法安全，字符串/注释/正则内不动） ──
+// ── pi 管线：产物语法闸（宿主预声明名对账）──
+// 返回 null = 通过或跳过（skip 文案的三个分支：仓根定位失败 / 引擎源缺失 / 锚失配之前两
+// 种——形态上「跳过检查」不得记 dirty，否则 .agents symlink 共享形态（cwd 为 workspace
+// 根实体，非仓内）下构建必然假红；锚失配属真异常仍返回错误串）。
 function checkPiArtifactSyntax(name, piOut) {
   let root;
   try {
     root = execSync("git rev-parse --show-toplevel", { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
   } catch {
-    return "构建闸无法定位仓根（git rev-parse --show-toplevel 失败，cwd 非仓内）——pi 产物语法闸跳过检查，请手动核验或在工作区内构建";
+    console.error(`  ${name}: 构建闸无法定位仓根（cwd 非仓内，如 .agents symlink 形态）——pi 产物语法闸跳过，请在仓内 cwd 构建以启用该闸`);
+    return null;
   }
   const syntaxSrcPath = join(root, "packages", "subagent-core", "src", "orchestration", "script-syntax.ts");
   let namesSrc;
   try {
     namesSrc = readFileSync(syntaxSrcPath, "utf8");
   } catch {
-    return `构建闸无法读引擎保留名清单（${syntaxSrcPath}）——该分支未含 subagent-core 时跳过检查，请手动核验`;
+    console.error(`  ${name}: 构建闸无法读引擎保留名清单（${syntaxSrcPath}）——该分支未含 subagent-core，跳过检查`);
+    return null;
   }
   const m = namesSrc.match(/WORKER_IIFE_HOST_DECLARED_NAMES = \[([\s\S]*?)\] as const/);
   if (!m) {
@@ -246,19 +243,9 @@ function checkPiArtifactSyntax(name, piOut) {
   }
 }
 
-function rewriteAgentCalls(src) {
-  const segments = lexSegments(src);
-  let count = 0;
-  for (const seg of segments) {
-    if (!seg.code) continue;
-    seg.text = seg.text.replace(/(?<![\w.$])agent\(/g, () => { count++; return "wfAgent("; });
-  }
-  return { text: segments.map((s) => s.text).join(""), count };
-}
-
-// ── pi 管线 ②③：ask 泛型转 typeKey + transpile 剥 TS ──
+// ── pi 管线 ②③：ask 泛型值化（AST）+ transpile 剥 TS ──
 function stripTs(sharedTs) {
-  const pre = sharedTs.replace(/\.\s*ask<([A-Za-z_$][\w$]*)>\(/g, '.ask("$1", ');
+  const pre = rewriteAskGenerics(sharedTs);
   const { outputText, diagnostics } = ts.transpileModule(pre, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
     reportDiagnostics: true,
@@ -392,15 +379,15 @@ for (const name of NAMES) {
     : "";
   const sharedFull = obsPatched ? `${obsLayer}\n${injectLines}${shared}` : shared;
 
-  const rewritten = rewriteAgentCalls(shared);
-  if (rewritten.count === 0 && !NO_AGENT.has(name)) {
+  const agentCalls = countAgentCalls(shared);
+  if (agentCalls === 0 && !NO_AGENT.has(name)) {
     throw new Error(`${name}: 公共体未发现 agent( 调用点——切分错误或调用点被遮蔽（纯机器检查型 workflow 须在 NO_AGENT 显式登记）`);
   }
-  const rewrittenFull = rewriteAgentCalls(sharedFull);
-  if (rewrittenFull.count !== rewritten.count) {
+  const agentCallsFull = countAgentCalls(sharedFull);
+  if (agentCallsFull !== agentCalls) {
     throw new Error(`${name}: 观测层中出现 agent( 调用点（不应发生——观测层不派 agent）`);
   }
-  const piShared = stripTs(rewrittenFull.text);
+  const piShared = stripTs(sharedFull);
   const zcOut = stitch(zcTpl, sharedFull);
   const piOut = stitch(piTpl, piShared);
 

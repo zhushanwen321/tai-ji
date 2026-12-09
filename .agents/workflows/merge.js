@@ -49,10 +49,11 @@ usage: |
 */
 
 // ══ pi 壳（平台适配层）══
-// 公共体（merge.shared.ts）以 zcode 原生形态书写：字面 agent( 调用 + ask<T> 泛型
-// + world.run + report + artifact。构建管线（scripts/build-workflows.mjs）对公共体做
-// 词法安全改写（agent( → wfAgent(、.ask<T>( → .ask("T", ）并剥离 TS 后在 @@STITCH@@ 处
-// 拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
+// 公共体（merge.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...) 链式
+// 调用 + ask<T> 泛型 + world.run + report + artifact。pi 引擎原生支持两字符串 agent 链式
+// 签名（阶段 1b），schema 经本壳顶层 registerAskSchemas 注入引擎注册表；构建管线
+// （scripts/build-workflows.mjs）只做 .ask<T>( 类型参数值化（.ask("T", ）与 TS 剥离，
+// 在 @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 本层只做承载形态转换（字符串 → 对象/数字/数组）；白名单校验与类型 fail-fast 全部由
@@ -113,54 +114,11 @@ const SCHEMA_BY_KEY = {
   },
 };;
 
-// ── agent 适配（wfAgent：zcode 链式形态 → pi callSpec 单发形态）──
-// persona 参数拼进 prompt 头部（pi 引擎无独立 persona 槽）。ask 判别：第一参数命中
-// SCHEMA_BY_KEY = typeKey 形态（带 schema 结构化返回）；否则整串是 prompt。
-function parseResult(value) {
-  if (value && typeof value === "object") return value;
-  if (typeof value === "string" && value.trim() !== "") {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function wfAgent(name, persona) {
-  return {
-    ask: async (typeKeyOrPrompt, maybePrompt) => {
-      const hasSchema = typeof typeKeyOrPrompt === "string" && Object.prototype.hasOwnProperty.call(SCHEMA_BY_KEY, typeKeyOrPrompt);
-      // 两参调用（ask<T>(X) 改写形态）真 prompt 恒在第二参——hasSchema=false 时若取第一参
-      // 会把 typeKey（如 "string"）当 prompt、丢弃真指令（2026-12-09 dev-merge-gates
-      // fixer 只收到 persona+"string"、全量指令丢失的根因）；单参调用（散文 ask(prompt)）第一参才是 prompt。
-      const prompt = maybePrompt !== undefined ? maybePrompt : typeKeyOrPrompt;
-      const callSpec = { prompt: persona + "\n\n" + prompt, description: name, model: $MODEL, returnMeta: true };
-      if (hasSchema) callSpec.schema = SCHEMA_BY_KEY[typeKeyOrPrompt];
-      const raw = await agent(callSpec);
-      if (raw && typeof raw === "object" && raw.error) {
-        // 调用层失败同样不抛：传回 __invalidAsk 标记对象，由公共体校验器识别后回喂
-        // 重试（与 zcode 侧「校验失败把错误清单发回同一 agent 重试」行为对齐）
-        return { __invalidAsk: name + " 调用失败：" + raw.error };
-      }
-      if (!hasSchema) {
-        // 散文返回（ask<string> / 未登记 typeKey）：原样回传文本，不做结构化硬校验——
-        // 硬校验会让散文回复必然落「返回无效」分支（同日 fixer 两轮死因）。
-        return typeof raw === "string"
-          ? raw
-          : raw && typeof raw === "object" && "value" in raw ? String(raw.value) : String(raw?.text ?? raw ?? "");
-      }
-      const parsed = parseResult(raw && typeof raw === "object" && "value" in raw ? raw.value : raw);
-      if (!parsed) {
-        return { __invalidAsk: name + " 返回无效（无法解析为结构化对象）：" +
-          String(typeof raw === "object" ? JSON.stringify(raw.value ?? raw) : raw).slice(0, 200) };
-      }
-      return parsed;
-    },
-  };
-}
+// ── schema 注册（引擎原生链式签名的 typeKey 表）──
+// 公共体字面 agent(name, persona).ask<T>(...) 的 T 经构建器值化为 typeKey 字符串；
+// 引擎 ask 按本表命中决定是否带 schema 结构化返回。注册发生在壳顶层（任何公共体
+// 正文执行前生效）；表内容不变，wfAgent 适配层已随引擎原生化退役。
+registerAskSchemas(SCHEMA_BY_KEY);
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
 // 发布脚本会派生 pnpm/vitest/curl 子树，spawnSync 超时只杀直接子进程会留孤儿——超时
@@ -903,7 +861,7 @@ async function rescueOnce(stage, round, failureText, rerunHint) {
     // 三个白名单场景各持字面 agent 名（第一个插值前的字面前缀互斥，GUI 泳道可区分）；
     // 分步赋值持引用以支持回喂（校验失败把错误清单发回同一 agent 重试一次）
     if (stage === "premerge") {
-        const a = wfAgent(`rescue-premerge-r${round}`, "merge 发布流程阶段 1 的兜底修复 agent，只在 feature worktree 内修门禁失败，严格遵守红线。");
+        const a = agent(`rescue-premerge-r${round}`, "merge 发布流程阶段 1 的兜底修复 agent，只在 feature worktree 内修门禁失败，严格遵守红线。");
         for (let attempt = 1; attempt <= 2; attempt++) {
             const v = await a.ask("RescueReport", attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${lastErr}）。重新输出有效 JSON。`);
             const err = validate(v);
@@ -913,7 +871,7 @@ async function rescueOnce(stage, round, failureText, rerunHint) {
         }
     }
     else if (stage === "version-check") {
-        const a = wfAgent(`rescue-version-r${round}`, "merge 发布流程阶段 3.5 的兜底恢复 agent，只做非破坏版本回退，严格遵守红线。");
+        const a = agent(`rescue-version-r${round}`, "merge 发布流程阶段 3.5 的兜底恢复 agent，只做非破坏版本回退，严格遵守红线。");
         for (let attempt = 1; attempt <= 2; attempt++) {
             const v = await a.ask("RescueReport", attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${lastErr}）。重新输出有效 JSON。`);
             const err = validate(v);
@@ -923,7 +881,7 @@ async function rescueOnce(stage, round, failureText, rerunHint) {
         }
     }
     else {
-        const a = wfAgent(`rescue-bump-r${round}`, "merge 发布流程阶段 4 的兜底修复 agent，只修 pre-commit 拦截点名的文件，严格遵守红线。");
+        const a = agent(`rescue-bump-r${round}`, "merge 发布流程阶段 4 的兜底修复 agent，只修 pre-commit 拦截点名的文件，严格遵守红线。");
         for (let attempt = 1; attempt <= 2; attempt++) {
             const v = await a.ask("RescueReport", attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${lastErr}）。重新输出有效 JSON。`);
             const err = validate(v);
@@ -1057,7 +1015,7 @@ commit 清单（${commits.length} 笔，hash<TAB>author<TAB>message，区间 = �
 ${commits.join("\n")}
 
 返回 SquashVerdict：action=no-need（粒度已合理，直接放行）/ needs-squash（确需整理，plan 填完整重组计划表）/ uncertain（拿不准——流程按无需整理放行并披露你的理由）；reason=一句判定理由；plan=no-need/uncertain 时填空串。`;
-    const a = wfAgent("squash-plan", "merge 发布流程的 commit 粒度判定 agent，只判不执行，拿不准一律倾向保留。");
+    const a = agent("squash-plan", "merge 发布流程的 commit 粒度判定 agent，只判不执行，拿不准一律倾向保留。");
     // 校验失败回喂一次（畸形返回不得静默按无需整理放行）
     const validateVerdict = (v) => {
         if (v === null || typeof v !== "object")

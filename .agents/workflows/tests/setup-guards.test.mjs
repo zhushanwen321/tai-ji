@@ -142,6 +142,9 @@ function runPiReal(productPath, { argsObj = {}, mutateLayer = false } = {}) {
       'globalThis.agent = async () => ({ error: "selftest-mock: agent 不应被走到（守卫失败在任何 agent 调用前）" });',
       "globalThis.log = (m) => logs.push(String(m));",
       "globalThis.phase = () => {};",
+      // 引擎 PRE 契约面：registerAskSchemas 真实由 worker PRE 模块级提供（产物不含 PRE），
+      // 模拟宿主补空注入否则壳顶层注册调用 ReferenceError（阶段 1b 起）
+      "globalThis.registerAskSchemas = () => {};",
       "globalThis.require = createRequire(import.meta.url);",
       "let ret = null, err = null;",
       'try { ret = await eval("(async () => {\\n" + code + "\\n})()"); } catch (e) { err = String(e && e.message ? e.message : e); }',

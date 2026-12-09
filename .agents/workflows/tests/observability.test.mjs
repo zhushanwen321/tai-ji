@@ -106,6 +106,9 @@ function runPiProduct(productPath, { argsObj = {}, gitVariant = "default" } = {}
       '  agent: async () => ({ error: "selftest-mock: agent 调用不可用" }),',
       "  log: (m) => logs.push(String(m)),",
       "  phase: () => {},",
+      // 引擎 PRE 契约面（真实由 worker PRE 模块级提供，产物不含 PRE）：模拟宿主补空注入
+      // 否则壳顶层 registerAskSchemas(SCHEMA_BY_KEY) 调用 ReferenceError（阶段 1b 起）
+      '  registerAskSchemas: () => {},',
       '  require: createRequire(import.meta.url),',
       "};",
       "for (const k of Object.keys(sandbox)) globalThis[k] = sandbox[k];",

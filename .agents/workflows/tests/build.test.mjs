@@ -140,23 +140,32 @@ test("--check 拦截产物篡改：改产物后 --check 失败，重建后恢复
   runBuild(["--check"], env);
 });
 
-test("pi 产物改写完整性：shared 调用点全部改写为 wfAgent(，壳 shim 保留唯一平台原生 agent 调用", () => {
-  // wait-until 是构建器 NO_AGENT 显式登记的零 agent workflow（纯机器检查），
-  // 无 wfAgent 改写点与壳原生 agent 调用，按登记例外
-  const NO_AGENT_WORKFLOWS = new Set(["wait-until"]);
+test("pi 产物原生签名完整性：shared 字面 agent( 调用点原样保留（引擎原生链式签名），wfAgent 适配层已退役", () => {
   for (const name of Object.keys(PRODUCTS)) {
     const pi = readFileSync(PRODUCTS[name].pi, "utf8");
-    if (NO_AGENT_WORKFLOWS.has(name)) {
-      assert.equal((pi.match(/(?<![\w.$])wfAgent\(/g) ?? []).length, 0, `${name} 零 agent workflow 不应有 wfAgent(`);
-      continue;
-    }
-    const wfCount = (pi.match(/(?<![\w.$])wfAgent\(/g) ?? []).length;
-    assert.ok(wfCount >= 3, `${name} pi 产物 wfAgent( 调用点应来自 shared 改写（实际 ${wfCount}）`);
-    const strayCallSpec = (pi.match(/(?<![\w.$])agent\(\{/g) ?? []).length;
-    assert.equal(strayCallSpec, 0, `${name} pi 产物出现 callSpec 形态裸 agent(（shared 改写遗漏）`);
-    const shimCalls = (pi.match(/await agent\(callSpec\)/g) ?? []).length;
-    assert.equal(shimCalls, 1, `${name} pi 产物壳内平台原生 agent 调用应恰 1 处（实际 ${shimCalls}）`);
+    // 阶段 1b：壳 shim 与 shared 正文都不再有 wfAgent（引擎原生两字符串签名 + registerAskSchemas）
+    assert.equal((pi.match(/(?<![\w.$])wfAgent\(/g) ?? []).length, 0, `${name} pi 产物不应再有 wfAgent(`);
+    if (name === "wait-until") continue; // NO_AGENT 登记：零 agent workflow
+    const agentCount = (pi.match(/(?<![\w.$])agent\(/g) ?? []).length;
+    assert.ok(agentCount >= 3, `${name} pi 产物应含原生 agent( 调用点（实际 ${agentCount}）`);
+    assert.match(pi, /registerAskSchemas\(SCHEMA_BY_KEY\);/, `${name} 壳顶层应注册 schema 表（引擎注册表注入单点）`);
+    // 旧壳适配层的 callSpec 单发派发不应残留
+    assert.equal((pi.match(/await agent\(callSpec\)/g) ?? []).length, 0, `${name} pi 产物不应残留壳 callSpec 派发形态`);
   }
+});
+
+test("pi 产物 ask 泛型值化（AST 改写②）：模板字面量代码区（^{commit} 形态）不受干扰，泛型全部值化，notes-draft 原生签名直呼", () => {
+  const merge = readFileSync(PRODUCTS.merge.pi, "utf8");
+  // V1-5：notes-draft 两字符串构造点原样保留——不再需要改写即正确（旧改写①的词法分段器
+  // 对嵌套模板字面量 ^{commit} 分段错位，曾致本行漏改成裸 agent( 运行时 a.ask TypeError）
+  assert.match(merge, /const a = agent\("notes-draft",/);
+  // 泛型值化：代码区零 .ask< 残留（注释里的说明性文字除外）；NotesDraft/RescueReport 已值化
+  const codeOnly = merge.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  assert.equal((codeOnly.match(/\.ask</g) ?? []).length, 0, "merge.js 代码区不应残留未值化的 .ask<");
+  assert.ok(merge.includes('.ask("NotesDraft", '), "NotesDraft 泛型应值化为 typeKey 实参");
+  assert.ok(merge.includes('.ask("RescueReport", '), "RescueReport 泛型应值化为 typeKey 实参");
+  // ^{commit} 模板字面量代码区完好（git rev-parse 的 tag 解析验证脚本）
+  assert.ok(merge.includes("^{commit}"), "git rev-parse ^{commit} 模板字面量应原样保留");
 });
 
 test("两平台产物语法有效（按真实执行形态 = async 函数体包装后解析）", () => {

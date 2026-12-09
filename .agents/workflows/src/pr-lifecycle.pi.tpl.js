@@ -48,10 +48,11 @@ usage: |
 */
 
 // ══ pi 壳（平台适配层）══
-// 公共体（pr-lifecycle.shared.ts）以 zcode 原生形态书写：字面 agent( 调用 + ask<T> 泛型
-// + world.run + files.read + report + artifact。构建管线（scripts/build-workflows.mjs）
-// 对公共体做词法安全改写（agent( → wfAgent(、.ask<T>( → .ask("T", ）并剥离 TS 后在
-// @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
+// 公共体（pr-lifecycle.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)
+// 链式调用 + ask<T> 泛型 + world.run + files.read + report + artifact。pi 引擎原生支持
+// 两字符串 agent 链式签名（阶段 1b），schema 经本壳顶层 registerAskSchemas 注入引擎注册表；
+// 构建管线（scripts/build-workflows.mjs）只做 .ask<T>( 类型参数值化（.ask("T", ）与 TS 剥离，
+// 在 @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 本层只做承载形态转换（字符串 → 对象/数字/数组）；白名单校验与类型 fail-fast 全部由
@@ -264,53 +265,14 @@ const SCHEMA_BY_KEY = {
 },
 };;
 
-// ── agent 适配（wfAgent：zcode 链式形态 → pi callSpec 单发形态）──
-// persona 参数拼进 prompt 头部（pi 引擎无独立 persona 槽；与既有 pi 版 prompt 首段
-// persona 文本形态一致）。ask 判别：第一参数命中 SCHEMA_BY_KEY = typeKey 形态（带
-// schema 结构化返回）；否则整串是 prompt（无 schema 散文返回——gate 修复 agent /
-// 环境恢复 agent 的 ask<string> 与无泛型 ask 都落在此路）。
-function parseResult(value) {
-  if (value && typeof value === "object") return value;
-  if (typeof value === "string" && value.trim() !== "") {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function wfAgent(name, persona) {
-  return {
-    ask: async (typeKeyOrPrompt, maybePrompt) => {
-      const hasSchema = typeof typeKeyOrPrompt === "string" && Object.prototype.hasOwnProperty.call(SCHEMA_BY_KEY, typeKeyOrPrompt);
-      // 两参调用（ask<T>(X) 改写形态）真 prompt 恒在第二参——hasSchema=false 时若取第一参
-      // 会把 typeKey（如 "string"）当 prompt、丢弃真指令（2026-12-09 dev-merge-gates
-      // 同款缺陷三连实证）；单参调用（散文 ask(prompt)）第一参才是 prompt。
-      const prompt = maybePrompt !== undefined ? maybePrompt : typeKeyOrPrompt;
-      const callSpec = { prompt: persona + "\n\n" + prompt, description: name, model: $MODEL, returnMeta: true };
-      if (hasSchema) callSpec.schema = SCHEMA_BY_KEY[typeKeyOrPrompt];
-      const raw = await agent(callSpec);
-      if (raw && typeof raw === "object" && raw.error) {
-        throw new Error(name + " 调用失败： " + raw.error);
-      }
-      if (!hasSchema) {
-        // 散文返回（ask<string> / 未登记 typeKey）：原样回传文本，不做结构化硬校验。
-        return typeof raw === "string"
-          ? raw
-          : raw && typeof raw === "object" && "value" in raw ? String(raw.value) : String(raw?.text ?? raw ?? "");
-      }
-      const parsed = parseResult(raw && typeof raw === "object" && "value" in raw ? raw.value : raw);
-      if (!parsed) {
-        throw new Error(name + " 返回无效（无法解析为结构化对象）： " +
-          String(typeof raw === "object" ? JSON.stringify(raw.value ?? raw) : raw).slice(0, 200));
-      }
-      return parsed;
-    },
-  };
-}
+// ── schema 注册（引擎原生链式签名的 typeKey 表）──
+// 公共体字面 agent(name, persona).ask<T>(...) 的 T 经构建器值化为 typeKey 字符串；
+// 引擎 ask 按本表命中决定是否带 schema 结构化返回；未命中 = 无 schema 散文返回（gate
+// 修复 agent / 环境恢复 agent 的 ask<string> 与无泛型 ask 都落此路）。注册发生在壳顶层
+//（任何公共体正文执行前生效）；wfAgent 适配层已随引擎原生化退役（阶段 1b）。
+// 注：引擎 ask 失败/结构化无效不抛，返回 { __invalidAsk } 标记对象；公共体自有校验
+//（normalizeReviewResult 等字段检查）会拒绝标记对象走既有重试分支。
+registerAskSchemas(SCHEMA_BY_KEY);
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
 // gate 脚本会派生 pnpm/vitest 子树，spawnSync 超时只杀直接子进程会留孤儿继续写

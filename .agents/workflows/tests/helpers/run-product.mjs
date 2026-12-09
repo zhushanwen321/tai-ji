@@ -146,6 +146,10 @@ export async function runProduct(productPath, platform, injected) {
     agent: injected.agent,
     log: injected.log ?? (() => {}),
     phase: injected.phase ?? (() => {}),
+    // 引擎 PRE 契约面（registerAskSchemas 在真实引擎的 worker PRE 模块级提供，脚本体闭包
+    // 可见）：模拟宿主只包脚本文本（PRE 由引擎运行时拼接，不在产物内），须补空注入否则
+    // 壳顶层的 registerAskSchemas(SCHEMA_BY_KEY) 调用 ReferenceError（阶段 1b 起）
+    registerAskSchemas: injected.registerAskSchemas ?? (() => {}),
     // zcode 引擎注入物（zcode 产物用；pi 产物壳内自带 world/files/report/artifact 定义，
     // 与此处同名注入物不冲突——sandbox 键被壳内 const 覆盖属预期）
     args: injected.args ?? {},

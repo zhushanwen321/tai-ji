@@ -39,9 +39,9 @@ usage: |
 
 // ══ pi 壳（平台适配层）══
 // 公共体（wait-until.shared.ts）以 zcode 原生形态书写（world.run / report / artifact /
-// phase / args），构建管线对公共体做词法安全改写并剥离 TS 后在 @@STITCH@@ 处拼入本壳。
-// 本壳提供宿主注入物。生成物勿手工维护。
-// 本 workflow 无 agent( 调用点（构建器 NO_AGENT 显式登记），故无 wfAgent/SCHEMA_BY_KEY。
+// phase / args），构建管线剥离 TS 后在 @@STITCH@@ 处拼入本壳。本壳提供宿主注入物。
+// 生成物勿手工维护。
+// 本 workflow 无 agent( 调用点（构建器 NO_AGENT 显式登记），故无 SCHEMA_BY_KEY 注册。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 只做承载形态转换；白名单校验与类型 fail-fast 全部由公共体参数段接管（单一权威，

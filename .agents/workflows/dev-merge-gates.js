@@ -39,10 +39,11 @@ usage: |
 */
 
 // ══ pi 壳（平台适配层）══
-// 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent( 调用 + ask<T> 泛型
-// + world.run + report + artifact。构建管线（scripts/build-workflows.mjs）对公共体做词法
-// 安全改写（agent( → wfAgent(、.ask<T>( → .ask("T", ）并剥离 TS 后在 @@STITCH@@ 处拼入
-// 本壳；本段提供全部宿主注入物。生成物勿手工维护。
+// 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)
+// 链式调用 + ask<T> 泛型 + world.run + report + artifact。pi 引擎原生支持两字符串 agent
+// 链式签名（阶段 1b），schema 经本壳顶层 registerAskSchemas 注入引擎注册表；构建管线
+// （scripts/build-workflows.mjs）只做 .ask<T>( 类型参数值化（.ask("T", ）与 TS 剥离，
+// 在 @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
 // 本层只做承载形态转换；白名单校验与类型 fail-fast 全部由公共体参数段接管（单一权威，
@@ -246,53 +247,14 @@ const SCHEMA_BY_KEY = {
   },
 };
 
-// ── agent 适配（wfAgent：zcode 链式形态 → pi callSpec 单发形态）──
-// persona 参数拼进 prompt 头部（pi 引擎无独立 persona 槽）。ask 判别：第一参数命中
-// SCHEMA_BY_KEY = typeKey 形态（带 schema 结构化返回）；ask<string> 的 "string" 不在表内
-// = 无 schema 散文返回（环境恢复 agent 等回复即散文的调用落在此路）。
-function parseResult(value) {
-  if (value && typeof value === "object") return value;
-  if (typeof value === "string" && value.trim() !== "") {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function wfAgent(name, persona) {
-  return {
-    ask: async (typeKeyOrPrompt, maybePrompt) => {
-      const hasSchema = typeof typeKeyOrPrompt === "string" && Object.prototype.hasOwnProperty.call(SCHEMA_BY_KEY, typeKeyOrPrompt);
-      // 两参调用（ask<T>(X) 改写形态）真 prompt 恒在第二参——hasSchema=false 时若取第一参
-      // 会把 typeKey（如 "string"）当 prompt、丢弃真指令（2026-12-09 三轮 dev-merge-gates
-      // fixer 只收到 persona+"string"、全量指令丢失的根因）；单参调用（散文 ask(prompt)）第一参才是 prompt。
-      const prompt = maybePrompt !== undefined ? maybePrompt : typeKeyOrPrompt;
-      const callSpec = { prompt: persona + "\n\n" + prompt, description: name, model: $MODEL, returnMeta: true };
-      if (hasSchema) callSpec.schema = SCHEMA_BY_KEY[typeKeyOrPrompt];
-      const raw = await agent(callSpec);
-      if (raw && typeof raw === "object" && raw.error) {
-        throw new Error(name + " 调用失败： " + raw.error);
-      }
-      if (!hasSchema) {
-        // 散文返回（ask<string> / 未登记 typeKey）：原样回传文本，不做结构化硬校验——
-        // 硬校验会让散文回复必然 throw「返回无效」（同日 fixer 两轮死因）。
-        return typeof raw === "string"
-          ? raw
-          : raw && typeof raw === "object" && "value" in raw ? String(raw.value) : String(raw?.text ?? raw ?? "");
-      }
-      const parsed = parseResult(raw && typeof raw === "object" && "value" in raw ? raw.value : raw);
-      if (!parsed) {
-        throw new Error(name + " 返回无效（无法解析为结构化对象）： " +
-          String(typeof raw === "object" ? JSON.stringify(raw.value ?? raw) : raw).slice(0, 200));
-      }
-      return parsed;
-    },
-  };
-}
+// ── schema 注册（引擎原生链式签名的 typeKey 表）──
+// 公共体字面 agent(name, persona).ask<T>(...) 的 T 经构建器值化为 typeKey 字符串；
+// 引擎 ask 按本表命中决定是否带 schema 结构化返回；ask<string> 的 "string" 不在表内
+// = 无 schema 散文返回（环境恢复 agent 等回复即散文的调用落在此路）。注册发生在壳
+// 顶层（任何公共体正文执行前生效）；wfAgent 适配层已随引擎原生化退役（阶段 1b）。
+// 注：引擎 ask 失败/结构化无效不抛，返回 { __invalidAsk } 标记对象；公共体自有校验
+//（isRecord / 字段检查）会拒绝标记对象走既有重试分支。
+registerAskSchemas(SCHEMA_BY_KEY);
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
 // gate 脚本会派生 pnpm/vitest 子树，超时必须整组 kill；async 化同时让 worker 事件循环
@@ -1080,7 +1042,7 @@ async function main() {
         const repairedAll = [];
         // actor 名带调用语境 tag（gates/changeset/sweep/br 各自的轮次计数器都从 1 起，裸 r<轮>
         // 跨语境必撞 DuplicateActorName——2026-10-02 D3 真机验收实证）
-        const committer = wfAgent(`dmg-committer-${opts.tag ?? "br"}-r${round}`, "你是提交执行员：只执行指定的 git add / git commit 与提交前检查报错中写明的环境恢复命令；绝不修改任何文件内容，绝不跳过检查，绝不提交清单外的文件。无法靠环境恢复解决的失败如实申报，绝不绕过。");
+        const committer = agent(`dmg-committer-${opts.tag ?? "br"}-r${round}`, "你是提交执行员：只执行指定的 git add / git commit 与提交前检查报错中写明的环境恢复命令；绝不修改任何文件内容，绝不跳过检查，绝不提交清单外的文件。无法靠环境恢复解决的失败如实申报，绝不绕过。");
         // committer 调用 + 结构化校验（回注失败原因重试一次——CR 门现行语义形态，仍败 fix-failure）
         async function askCommitter(batch, note) {
             let cr = null;
@@ -1185,7 +1147,7 @@ async function main() {
         async function askRepairFixer(gid, detail) {
             // actor 名带尝试序号：同组多次补修每次重建 actor，裸 r<轮>-<组> 第二次尝试必撞名
             const repairActorSeq = (repairTries.get(gid) ?? 0) + 1;
-            const fixer = wfAgent(`dmg-commit-fix-r${round}-${gid}-a${repairActorSeq}`, "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件，不 commit（工作流统一提交）。");
+            const fixer = agent(`dmg-commit-fix-r${round}-${gid}-a${repairActorSeq}`, "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件，不 commit（工作流统一提交）。");
             let v = null;
             let lastWhy = "";
             for (let attempt = 1; attempt <= 2 && v === null; attempt++) {
@@ -1486,7 +1448,7 @@ async function main() {
                 break;
             // 机械防放宽基线：fixer 发起前锁 HEAD（残留统一提交入库后核查区间内快照提交）
             const beforeSha = await headShaNow();
-            const fixer = wfAgent(`dmg-gate-fix-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。");
+            const fixer = agent(`dmg-gate-fix-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。");
             const reply = await fixer.ask("string", [
                 `workflow dev-merge-gates 第 ${round} 轮质量门失败（quality-gates --side dev-merge，base=${base}），失败门与详情（每门 detail 已截断）：`,
                 lastSummary,
@@ -1568,7 +1530,7 @@ async function main() {
                     `人工修复对应 extension 包并 commit 后重新发起本 workflow（冒烟面对已 commit 的改动正常判定）`,
                 ].join("\n"));
             }
-            const fixer = wfAgent(`dmg-smoke-fix-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。");
+            const fixer = agent(`dmg-smoke-fix-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。");
             const reply = await fixer.ask("string", [
                 `workflow dev-merge-gates 第 ${round} 轮 pi extension 启动冒烟失败（${SMOKE_SCRIPT}），失败明细：`,
                 failDetail,
@@ -1608,7 +1570,7 @@ async function main() {
         const csRoundMissing = [];
         let csSettled = false;
         let csSettledStatus = "";
-        const drafter = wfAgent("dmg-changeset-draft", "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。");
+        const drafter = agent("dmg-changeset-draft", "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。");
         for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
             const cs = await runSh("node", [CHANGESET_SCRIPT, "--json"]);
             if (cs.exitCode !== 0) {
@@ -2038,7 +2000,7 @@ async function main() {
                     ? wrapUntrusted(disputedPending.map((r) => `- ${r.id} [${r.severity}] ${r.title}\n  finding 原证据: ${r.evidence}\n  fixer 反证: ${r.disputeEvidence ?? "（无）"}\n  涉及文件: ${r.files.join(", ")}`).join("\n"))
                     : "-（无）", `escalate 规则：仅当本轮修复改变了某 deferred 条目的相关上下文才可申报复活——reconciliation 中对该 prevId 置 status="escalate"（结构化申报是 deferred 唯一复活入口）；无上下文变化时保持 deferred，不重报、不升级。`, `申述核实规则：只依据代码事实裁决，双方的声称都不算证据，维持与推翻都必须附你亲自验证的依据；维持 = dispute-upheld，推翻 = dispute-overturned。`, `在返回 JSON 增加字段："reconciliation": [ { "prevId", "status": "fixed"|"not-fixed"|"regressed"|"escalate"|"dispute-upheld"|"dispute-overturned", "evidence" } ]（fixed 与 dispute 两态须附你亲自核实的依据）；本轮新发现并入 issues（severity/files/evidence/guidance 同款）。`);
             }
-            const reviewer = wfAgent(`dmg-reviewer-${dim}-r${round}`, "你是资深代码评审员：只读审查，绝不修改任何文件；每个发现都要有你亲自读到的代码证据。");
+            const reviewer = agent(`dmg-reviewer-${dim}-r${round}`, "你是资深代码评审员：只读审查，绝不修改任何文件；每个发现都要有你亲自读到的代码证据。");
             let v = null;
             let lastWhy = "";
             for (let attempt = 1; attempt <= 2 && v === null; attempt++) {
@@ -2066,7 +2028,7 @@ async function main() {
         // 跨维度合并去重 / 证据裁决三档（只有 evidence 进修复队列）/ 跨轮身份对齐 / 修复分组
         async function runAggregator(round, verdicts, activeBefore) {
             const reportPath = `${runDir}/round-${round}/aggregated.md`;
-            const aggAgent = wfAgent(`dmg-aggregator-r${round}`, "你是评审聚合裁决员：跨维度合并去重、证据裁决从严（无实证不进修复队列）、跨轮身份判定准确、修复分组遵循组内相关/组间独立；只读报告与代码，不改代码。");
+            const aggAgent = agent(`dmg-aggregator-r${round}`, "你是评审聚合裁决员：跨维度合并去重、证据裁决从严（无实证不进修复队列）、跨轮身份判定准确、修复分组遵循组内相关/组间独立；只读报告与代码，不改代码。");
             const aggPrompt = [
                 `dev-merge-gates branch-review 第 ${round} 轮评审聚合裁决。`,
                 "",
@@ -2384,7 +2346,7 @@ async function main() {
             const indexed = groups.map((g, i) => ({ g, k: i + 1 }));
             const reports = await mapBatch(indexed, FIXER_CONCURRENCY, async ({ g, k }) => {
                 const docPath = `${runDir}/round-${round}/aggregate-4-fixer-${k}.md`;
-                const fixer = wfAgent(`dmg-fixer-r${round}-${g.id}`, "你是审查修复工程师：只修指定问题直接相关的文件，不做无关重构，不 commit（工作流统一提交）。");
+                const fixer = agent(`dmg-fixer-r${round}-${g.id}`, "你是审查修复工程师：只修指定问题直接相关的文件，不做无关重构，不 commit（工作流统一提交）。");
                 return await fixer.ask("FixReport", [
                     `workflow dev-merge-gates branch-review 第 ${round} 轮修复——修复组 ${g.id}（${g.issueIds.length} 条）。`,
                     "",
