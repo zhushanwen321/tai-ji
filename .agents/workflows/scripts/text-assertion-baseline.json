@@ -86,69 +86,69 @@
    "protocol-parse"
   ],
   [
-   1338,
+   1351,
    "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   1342,
+   1355,
    "if (!csSkipReasons.includes(display)) csSkipReasons.push(display);",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   1378,
+   1391,
    "const isTestPath = (f: string): boolean => /(^|\\/)(__tests__|tests?)\\/|(\\.test\\.|\\.spec\\.)/.test(f);",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1379,
+   1392,
    "const sourceFiles = allFiles.filter((f) => !isTestPath(f) && !f.endsWith(\".md\"));",
-   "path-set"
+   "unclassified"
   ],
   [
-   1397,
+   1410,
    "if (allFiles.some((f) => rule.re.test(f))) dims.push(rule.dim);",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1433,
+   1446,
    "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1442,
+   1455,
    "if (reportHome === \"\" || !/^.+-[0-9a-f]{8}$/.test(reportSlug)) {",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1585,
+   1598,
    "if (!left.includes(f)) left.push(f);",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   1825,
+   1838,
    "if (prev && prev.files.filter((f) => files.includes(f)).length === 0 && prev.files.length > 0 && files.length > 0) {",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   1832,
+   1845,
    "if (prev !== undefined && next.includes(prev)) {",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   1842,
+   1855,
    "const sd = strArr(i.sourceDims).filter((d) => !prev!.sourceDims.includes(d));",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   2010,
+   2023,
    "const groupRecsOf = (g: FixGroup): DmgRecord[] => records.filter((r) => g.issueIds.includes(r.id));",
-   "protocol-parse"
+   "unclassified"
   ],
   [
-   2115,
+   2128,
    "if (p !== \"\" && !tokens.includes(p)) tokens.push(p);",
-   "protocol-parse"
+   "unclassified"
   ]
  ],
  ".agents/workflows/src/pr-lifecycle.shared.ts": [

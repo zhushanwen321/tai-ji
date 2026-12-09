@@ -1020,6 +1020,7 @@ async function main(): Promise<Record<string, unknown>> {
     // 分离呈报，detail 单独截断不与头部共用尾部窗口）：FAIL → fixer 修复重跑 ≤3 轮
     // （fixer 自行显式路径 commit，修完 porcelain 验证止损）
     let lastSummary = "";
+    let lockYields = 0;
     const roundFailGateNames: string[] = [];
     for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
       // timeoutMs 必设：quality-gates 全量（typecheck 三处 + 增量 coverage + metrics）
@@ -1084,6 +1085,18 @@ async function main(): Promise<Record<string, unknown>> {
         }
       } else if (last.exitCode === 2) {
         const err = lastJson?.error ?? null;
+        // 锁冲突让位重跑（2026-12-09）：同 worktree 存在多个合法 quality-gates 入口（主循环
+        // /fixer 验证/主会话手动），锁语义 = 撞活锁立即冲突退出（时间机制删除裁决，无等待窗）。
+        // 持锁方合法在跑时冲突是瞬时编排状态而非环境损坏——重跑本步骤消化，不消耗 fixer 轮
+        // 预算（lockYields 独立计数）。无 sleep 无时间窗：重跑自然间隔 = gates 启动+撞锁退出
+        // 的秒级耗时。超限仍走原 exit 2 呈报。判定 = 结构化字段（quality-gates exit 2 的
+        // error.lockConflict），不对文本做证据搜索。
+        if (err?.lockConflict === true && lockYields < 5) {
+          lockYields += 1;
+          round -= 1;
+          log(`[gates] quality-gates 锁冲突（持锁方合法在跑），让位后重跑（第 ${lockYields}/5 次）`);
+          continue;
+        }
         throw new Error(
           [
             `quality-gates exit 2（用法/环境错误，不自动重试）：`,
@@ -1119,7 +1132,7 @@ async function main(): Promise<Record<string, unknown>> {
           `workflow dev-merge-gates 第 ${round} 轮质量门失败（quality-gates --side dev-merge，base=${base}），失败门与详情（每门 detail 已截断）：`,
           lastSummary,
           "",
-          `需要全量输出时可自行重跑：node scripts/quality-gates.mjs --side dev-merge --base ${base}。`,
+          `禁止运行 scripts/quality-gates.mjs（含 --only 形态）：主循环统一跑它，你并发跑会互撞 worktree 互斥锁令整轮 workflow 失败（2026-12-09 三杀实证）。验证用与失败直接相关的具体检查命令（单测文件级 / 单包 tsc / 具体门脚本）。`,
           "",
           "要求：",
           "1. 修复上述失败门的全部问题，只改与失败直接相关的文件。",
