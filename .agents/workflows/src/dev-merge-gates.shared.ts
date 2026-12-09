@@ -358,7 +358,7 @@ interface DmgBrResult {
 interface GatesJsonResult {
   verdict?: unknown;
   gates?: unknown;
-  error?: { message?: unknown; missing?: unknown; recover?: unknown; detail?: unknown } | null;
+  error?: { message?: unknown; missing?: unknown; recover?: unknown; detail?: unknown; lockConflict?: unknown } | null;
 }
 
 // ── 终态收集面（失败形态沿 W2/W3 终态族：failed-as-return + 披露清单 + 恢复指引） ──

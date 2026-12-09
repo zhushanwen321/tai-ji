@@ -286,12 +286,21 @@ function wfAgent(name, persona) {
   return {
     ask: async (typeKeyOrPrompt, maybePrompt) => {
       const hasSchema = typeof typeKeyOrPrompt === "string" && Object.prototype.hasOwnProperty.call(SCHEMA_BY_KEY, typeKeyOrPrompt);
-      const prompt = hasSchema ? maybePrompt : typeKeyOrPrompt;
+      // 两参调用（ask<T>(X) 改写形态）真 prompt 恒在第二参——hasSchema=false 时若取第一参
+      // 会把 typeKey（如 "string"）当 prompt、丢弃真指令（2026-12-09 dev-merge-gates
+      // 同款缺陷三连实证）；单参调用（散文 ask(prompt)）第一参才是 prompt。
+      const prompt = maybePrompt !== undefined ? maybePrompt : typeKeyOrPrompt;
       const callSpec = { prompt: persona + "\n\n" + prompt, description: name, model: $MODEL, returnMeta: true };
       if (hasSchema) callSpec.schema = SCHEMA_BY_KEY[typeKeyOrPrompt];
       const raw = await agent(callSpec);
       if (raw && typeof raw === "object" && raw.error) {
         throw new Error(name + " 调用失败： " + raw.error);
+      }
+      if (!hasSchema) {
+        // 散文返回（ask<string> / 未登记 typeKey）：原样回传文本，不做结构化硬校验。
+        return typeof raw === "string"
+          ? raw
+          : raw && typeof raw === "object" && "value" in raw ? String(raw.value) : String(raw?.text ?? raw ?? "");
       }
       const parsed = parseResult(raw && typeof raw === "object" && "value" in raw ? raw.value : raw);
       if (!parsed) {

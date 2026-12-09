@@ -267,12 +267,22 @@ function wfAgent(name, persona) {
   return {
     ask: async (typeKeyOrPrompt, maybePrompt) => {
       const hasSchema = typeof typeKeyOrPrompt === "string" && Object.prototype.hasOwnProperty.call(SCHEMA_BY_KEY, typeKeyOrPrompt);
-      const prompt = hasSchema ? maybePrompt : typeKeyOrPrompt;
+      // 两参调用（ask<T>(X) 改写形态）真 prompt 恒在第二参——hasSchema=false 时若取第一参
+      // 会把 typeKey（如 "string"）当 prompt、丢弃真指令（2026-12-09 三轮 dev-merge-gates
+      // fixer 只收到 persona+"string"、全量指令丢失的根因）；单参调用（散文 ask(prompt)）第一参才是 prompt。
+      const prompt = maybePrompt !== undefined ? maybePrompt : typeKeyOrPrompt;
       const callSpec = { prompt: persona + "\n\n" + prompt, description: name, model: $MODEL, returnMeta: true };
       if (hasSchema) callSpec.schema = SCHEMA_BY_KEY[typeKeyOrPrompt];
       const raw = await agent(callSpec);
       if (raw && typeof raw === "object" && raw.error) {
         throw new Error(name + " 调用失败： " + raw.error);
+      }
+      if (!hasSchema) {
+        // 散文返回（ask<string> / 未登记 typeKey）：原样回传文本，不做结构化硬校验——
+        // 硬校验会让散文回复必然 throw「返回无效」（同日 fixer 两轮死因）。
+        return typeof raw === "string"
+          ? raw
+          : raw && typeof raw === "object" && "value" in raw ? String(raw.value) : String(raw?.text ?? raw ?? "");
       }
       const parsed = parseResult(raw && typeof raw === "object" && "value" in raw ? raw.value : raw);
       if (!parsed) {
@@ -585,7 +595,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-76f8a172"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-d994baea"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
 // 结构化 verdict 硬校验 / 分组修复 / R2+ 对账 / 熔断），已登记差异：

@@ -292,7 +292,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-76f8a172"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-d994baea"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -653,7 +653,7 @@ interface DmgBrResult {
 interface GatesJsonResult {
   verdict?: unknown;
   gates?: unknown;
-  error?: { message?: unknown; missing?: unknown; recover?: unknown; detail?: unknown } | null;
+  error?: { message?: unknown; missing?: unknown; recover?: unknown; detail?: unknown; lockConflict?: unknown } | null;
 }
 
 // ── 终态收集面（失败形态沿 W2/W3 终态族：failed-as-return + 披露清单 + 恢复指引） ──
