@@ -98,6 +98,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 MIN_INCREMENTAL_DEFAULT = 80.0
@@ -139,6 +140,38 @@ DEBUG = False
 def debug(msg: str) -> None:
     if DEBUG:
         print(f"[debug] {msg}", file=sys.stderr)
+
+
+# ── 通道 3：gates 增量进度落盘（gates-concurrency 分析 §3）─────────────────────
+# quality-gates.mjs 持锁后经环境变量传入本桶进度文件路径（与互斥锁同桶）；未设置
+# （本地单跑本脚本）时零开销不写。包级事件把挂死定位从「哪道门」下沉到「哪个包」
+# ——2026-12-11 三轮挂死停在 runtime 包的 coverage，包级 started 事件就是末行答案。
+GATES_PROGRESS_ENV = "TAIJI_GATES_PROGRESS_FILE"
+_progress_path = os.environ.get(GATES_PROGRESS_ENV, "").strip()
+_progress_seq = 0
+
+
+def progress_event(event: str, **fields) -> None:
+    """追写一行 JSONL 进度事件（只追加；O_APPEND 单行原子，与 quality-gates 写者不串行拆行）。
+
+    写失败静默：进度文件是排障证据不是判定输入，任何写入故障不得影响门禁本身。
+    """
+    global _progress_seq
+    if not _progress_path:
+        return
+    _progress_seq += 1
+    payload = {
+        "seq": _progress_seq,
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "event": event,
+        "pid": os.getpid(),
+        **fields,
+    }
+    try:
+        with open(_progress_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def sh(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -784,6 +817,8 @@ def main() -> None:
     for pkg, files in sorted(pkgs.items()):
         pkg_dir = repo_root / pkg
         entry: dict = {"changed_src_files": len(files)}
+        # 包级进度事件（通道 3）：started 先落盘——挂死时末行停在哪个包一目了然
+        progress_event("package-started", gate="coverage-gate", pkg=pkg)
         if pkg in downstream_of:
             entry["downstream_of"] = downstream_of[pkg]
         # --extra-packages 追加包合法性失败（路径无效/缺 config）：记 FAIL 条目，
@@ -793,12 +828,16 @@ def main() -> None:
             report[pkg] = entry
             verdict = "fail"
             print(f"  FAIL {pkg}: {extra_invalid[pkg]}")
+            progress_event("package-finished", gate="coverage-gate", pkg=pkg, status="FAIL",
+                           durationMs=0, keyLines=[extra_invalid[pkg][:300]])
             continue
         if not coverage_declared(pkg_dir):
             entry["status"] = "SKIP"
             entry["note"] = "未声明 @vitest/coverage-v8；启用：cd %s && pnpm add -D @vitest/coverage-v8" % pkg
             report[pkg] = entry
             print(f"  SKIP {pkg}: {entry['note']}")
+            progress_event("package-finished", gate="coverage-gate", pkg=pkg, status="SKIP",
+                           durationMs=0, keyLines=[entry["note"][:300]])
             continue
         ok, err, pkg_timing[pkg] = run_coverage(pkg_dir, npx_cmd, flat_layout=pkg.startswith("resources/plugins/"))
         if pkg_timing[pkg]["race_detected"]:
@@ -809,6 +848,9 @@ def main() -> None:
             report[pkg] = entry
             verdict = "fail"
             print(f"  FAIL {pkg}: {err.splitlines()[0] if err else ''}")
+            progress_event("package-finished", gate="coverage-gate", pkg=pkg, status="FAIL",
+                           durationMs=int(pkg_timing[pkg]["wall_seconds"] * 1000),
+                           keyLines=[(err.splitlines()[0] if err else "")[:300]])
             continue
         cov = parse_lcov(pkg_dir / "coverage" / "lcov.info")
         debug(f"{pkg}: lcov SF={len(cov)} files, changed={len(files)}")
@@ -886,6 +928,10 @@ def main() -> None:
         pool_txt = (f" [池内轨道 {len(pool_entries)} 文件 {sum(e['executable'] for e in pool_entries)} 行已并入分母]"
                     if pool_entries else "")
         print(f"  {entry['status']:<4} {pkg}: 增量 {pct:.1f}% ({covered}/{total} 可执行新增行){pool_txt} {overall}")
+        # 包完成事件：status 与 duration 对齐 coverage.json 的记账；keyLine 取判定行首
+        progress_event("package-finished", gate="coverage-gate", pkg=pkg, status=entry["status"],
+                       durationMs=int(pkg_timing[pkg]["wall_seconds"] * 1000),
+                       keyLines=[entry.get("reason", f"增量 {pct:.1f}% ({covered}/{total} 可执行新增行)").splitlines()[0][:300]])
 
     # 记账闭合：每个进入迭代的包必须产出 report 条目，堵住任何静默路径
     if len(report) != len(pkgs):
