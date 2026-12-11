@@ -162,7 +162,7 @@ def progress_event(event: str, **fields) -> None:
     _progress_seq += 1
     payload = {
         "seq": _progress_seq,
-        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "event": event,
         "pid": os.getpid(),
         **fields,
