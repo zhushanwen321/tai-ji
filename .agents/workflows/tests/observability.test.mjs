@@ -58,7 +58,9 @@ function assertEventShape(rec, taskId, executionId, skill, opts = {}) {
 // git 假脚本按 variant 提供形态：default = 全成功应答（preflight 经 gh/fallow 失败）、
 // drift = status 脏区（dev-merge-gates 发起前预检 fail-fast）、basenull = rev-parse 空输出
 //（pr-lifecycle baseLock setup 失败）。不执行真实 merge 或 agent。
+// base 必填（两个 workflow 入口校验）：夹具缺省传 "main"，专测缺 base 的用例显式传 base: undefined 覆盖
 function runPiProduct(productPath, { argsObj = {}, gitVariant = "default" } = {}) {
+  argsObj = { base: "main", ...argsObj };
   const home = mkdtempSync(join(tmpdir(), "wf-obs-home-"));
   // B-1 观测层源 hash 探针经真实子进程读 $HOME 安装位：临时 HOME 装观测层副本（与产物
   // 构建输入同内容 → 现算 hash 与产物内嵌一致，守卫放行）
@@ -231,7 +233,7 @@ test("dev-merge-gates zcode 产物执行：预检 fail-fast 终态 + 事件经 o
   const captured = [];
   const { runProduct, makeMockWorldRun } = await import("./helpers/run-product.mjs");
   const ret = await runProduct(DMG_ZCODE, "zcode", {
-    args: { taskId: "selftest-dmg-zc", executionId: "selftest-dmg-zc-exec", sampleType: "selftest" },
+    args: { taskId: "selftest-dmg-zc", executionId: "selftest-dmg-zc-exec", sampleType: "selftest", base: "main" },
     agent: async () => {
       throw new Error("selftest-mock: agent 调用不可用");
     },
@@ -259,7 +261,7 @@ test("dev-merge-gates zcode 产物执行：invalid-args 早退 → errored + exe
   const { runProduct, makeMockWorldRun } = await import("./helpers/run-product.mjs");
   await assert.rejects(
     () => runProduct(DMG_ZCODE, "zcode", {
-      args: { taskId: "selftest-dmg-ia", executionId: "selftest-dmg-ia-exec", sampleType: "selftest", maxRounds: 0 },
+      args: { taskId: "selftest-dmg-ia", executionId: "selftest-dmg-ia-exec", sampleType: "selftest", base: "main", maxRounds: 0 },
       agent: async () => ({ error: "selftest-mock" }),
       world: { run: makeMockWorldRun(captured, { obsLayerHash: productObsLayerHash(DMG_ZCODE) }) },
       files: { read: async () => { throw new Error("x"); } },
@@ -324,7 +326,7 @@ test("zcode 产物执行：obsAppend 经 world.run 捕获，execution end 带 ou
   const captured = [];
   const { runProduct, makeMockWorldRun } = await import("./helpers/run-product.mjs");
   const ret = await runProduct(PRL_ZCODE, "zcode", {
-    args: { taskId: "selftest-zc-task", executionId: "selftest-zc-exec", sampleType: "selftest" },
+    args: { taskId: "selftest-zc-task", executionId: "selftest-zc-exec", sampleType: "selftest", base: "main" },
     agent: async () => {
       throw new Error("selftest-mock: agent 调用不可用");
     },
@@ -349,7 +351,7 @@ test("观测可选：不传 taskId/executionId 时零观测（旧调用兼容）
   const captured = [];
   const logs = [];
   const ret = await runProduct(PRL_ZCODE, "zcode", {
-    args: {},
+    args: { base: "main" },
     agent: async () => ({ error: "selftest-mock" }),
     world: { run: makeMockWorldRun(captured, { obsLayerHash: productObsLayerHash(PRL_ZCODE) }) },
     files: { read: async () => { throw new Error("x"); } },
@@ -367,7 +369,7 @@ test("观测半配置：只传一个 id 时给可操作提示且不启用（公�
   const captured = [];
   const logs = [];
   await runProduct(PRL_ZCODE, "zcode", {
-    args: { taskId: "selftest-only-task" },
+    args: { taskId: "selftest-only-task", base: "main" },
     agent: async () => ({ error: "selftest-mock" }),
     world: { run: makeMockWorldRun(captured, { obsLayerHash: productObsLayerHash(PRL_ZCODE) }) },
     files: { read: async () => { throw new Error("x"); } },

@@ -1,375 +1,375 @@
 {
- ".agents/workflows/src/dev-merge-gates.shared.ts": [
-  [
-   459,
-   "return detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
-   "protocol-parse"
+  ".agents/workflows/src/dev-merge-gates.shared.ts": [
+    [
+      464,
+      "return detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
+      "protocol-parse"
+    ],
+    [
+      481,
+      "if (detail !== \"\" && detail.split(\"\\n\").some((l) => RUNNER_ENV_FAIL_RES.some((re) => re.test(l)))) {",
+      "protocol-parse"
+    ],
+    [
+      515,
+      "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
+      "protocol-parse"
+    ],
+    [
+      562,
+      "if (fi.some((f) => fj.includes(f))) {",
+      "protocol-parse"
+    ],
+    [
+      656,
+      "if (rawWorktree !== \"\" && !rawWorktree.startsWith(\"/\")) {",
+      "protocol-parse"
+    ],
+    [
+      698,
+      "const arrow = p.indexOf(\" -> \");",
+      "protocol-parse"
+    ],
+    [
+      702,
+      ".filter((p) => !p.startsWith(\".review/\") && !p.startsWith(\".tmp/\"));",
+      "protocol-parse"
+    ],
+    [
+      905,
+      "const undeclared = actualNew.filter((f) => !declared.includes(f));",
+      "protocol-parse"
+    ],
+    [
+      913,
+      "for (const f of allRepaired) if (!repairedAll.includes(f)) repairedAll.push(f);",
+      "protocol-parse"
+    ],
+    [
+      915,
+      "for (const f of allRepaired) if (!groupAcc.includes(f)) groupAcc.push(f);",
+      "protocol-parse"
+    ],
+    [
+      926,
+      "const owner = plan.find((p) => p.group !== gid && planOf.get(p.group)!.files.includes(f));",
+      "protocol-parse"
+    ],
+    [
+      929,
+      "if (!ownerFiles.includes(f)) ownerFiles.push(f);",
+      "protocol-parse"
+    ],
+    [
+      931,
+      "if (contentQueue.includes(owner.group) && owner.group !== gid) {",
+      "protocol-parse"
+    ],
+    [
+      937,
+      "if (reserved.includes(f)) {",
+      "protocol-parse"
+    ],
+    [
+      939,
+      "if (cur.files.includes(f)) cur.files.splice(cur.files.indexOf(f), 1);",
+      "protocol-parse"
+    ],
+    [
+      940,
+      "if (!reservedHits.includes(f)) reservedHits.push(f);",
+      "protocol-parse"
+    ],
+    [
+      944,
+      "if (!cur.files.includes(f)) cur.files.push(f);",
+      "protocol-parse"
+    ],
+    [
+      1219,
+      "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
+      "path-set"
+    ],
+    [
+      1223,
+      "if (!csSkipReasons.includes(display)) csSkipReasons.push(display);",
+      "path-set"
+    ],
+    [
+      1398,
+      "const isTestPath = (f: string): boolean => /(^|\\/)(__tests__|tests?)\\/|(\\.test\\.|\\.spec\\.)/.test(f);",
+      "path-set"
+    ],
+    [
+      1399,
+      "const sourceFiles = allFiles.filter((f) => !isTestPath(f) && !f.endsWith(\".md\"));",
+      "path-set"
+    ],
+    [
+      1417,
+      "if (allFiles.some((f) => rule.re.test(f))) dims.push(rule.dim);",
+      "path-set"
+    ],
+    [
+      1453,
+      "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
+      "format-validation"
+    ],
+    [
+      1462,
+      "if (reportHome === \"\" || !/^.+-[0-9a-f]{8}$/.test(reportSlug)) {",
+      "format-validation"
+    ],
+    [
+      1605,
+      "if (!left.includes(f)) left.push(f);",
+      "path-set"
+    ],
+    [
+      1845,
+      "if (prev && prev.files.filter((f) => files.includes(f)).length === 0 && prev.files.length > 0 && files.length > 0) {",
+      "path-set"
+    ],
+    [
+      1852,
+      "if (prev !== undefined && next.includes(prev)) {",
+      "enum-check"
+    ],
+    [
+      1862,
+      "const sd = strArr(i.sourceDims).filter((d) => !prev!.sourceDims.includes(d));",
+      "enum-check"
+    ],
+    [
+      2030,
+      "const groupRecsOf = (g: FixGroup): DmgRecord[] => records.filter((r) => g.issueIds.includes(r.id));",
+      "path-set"
+    ],
+    [
+      2135,
+      "if (p !== \"\" && !tokens.includes(p)) tokens.push(p);",
+      "enum-check"
+    ]
   ],
-  [
-   476,
-   "if (detail !== \"\" && detail.split(\"\\n\").some((l) => RUNNER_ENV_FAIL_RES.some((re) => re.test(l)))) {",
-   "protocol-parse"
+  ".agents/workflows/src/pr-lifecycle.shared.ts": [
+    [
+      117,
+      "if (rawWorktree !== \"\" && !rawWorktree.startsWith(\"/\")) {",
+      "path-set"
+    ],
+    [
+      171,
+      "if (!(STEP_IDS as readonly string[]).includes(s)) {",
+      "enum-check"
+    ],
+    [
+      316,
+      "const arrow = p.indexOf(\" -> \");",
+      "path-set"
+    ],
+    [
+      333,
+      "return !p.startsWith(\".review/\") && !p.startsWith(\".tmp/\");",
+      "path-set"
+    ],
+    [
+      680,
+      "if (fi.some((f) => fj.includes(f))) {",
+      "path-set"
+    ],
+    [
+      710,
+      "if (name.includes(\"monorepo-impact\")) return diffStats.pkgCount / SLOW_PKG_THRESHOLD;",
+      "format-validation"
+    ],
+    [
+      711,
+      "if (name.includes(\"business-logic\")) return diffStats.churnLines / SLOW_CHURN_THRESHOLD;",
+      "format-validation"
+    ],
+    [
+      725,
+      "if (typeof items[i]!.name === \"string\" && items[i]!.name.includes(k)) {",
+      "enum-check"
+    ],
+    [
+      749,
+      "const slowDrifter = batch1.find((it) => DRIFTER_POOL.some((k) => it.name.includes(k))) ?? null;",
+      "format-validation"
+    ],
+    [
+      760,
+      "const m = line.match(/^(\\d+|-)\\s+(\\d+|-)\\s+(.+)$/);",
+      "format-validation"
+    ],
+    [
+      1184,
+      "if (prev && prev.files.filter((f) => i.files.includes(f)).length === 0 && prev.files.length > 0 && i.files.length > 0) {",
+      "path-set"
+    ],
+    [
+      1339,
+      "const groupIssues = active.filter((it) => g.issueIds.includes(it.id));",
+      "path-set"
+    ],
+    [
+      1461,
+      "if (p && !paths.includes(p)) paths.push(p);",
+      "path-set"
+    ],
+    [
+      1577,
+      "const undeclared = actualNew.filter((f) => !declared.includes(f));",
+      "path-set"
+    ],
+    [
+      1582,
+      "for (const f of roundRepairFiles) if (!allRepairFiles.includes(f)) allRepairFiles.push(f);",
+      "path-set"
+    ],
+    [
+      1670,
+      "if (p.startsWith(\"/\")) {",
+      "path-set"
+    ],
+    [
+      1694,
+      "if (wt === \"\" && /not a git repository/i.test(topRes.stderr)) {",
+      "format-validation"
+    ],
+    [
+      1703,
+      "if (home === \"\" || !/^.+-[0-9a-f]{8}$/.test(slug)) {",
+      "format-validation"
+    ],
+    [
+      1789,
+      "const legacyHit = pr === null || pr.changeset === null ? /WARN changeset-check/.test(out.stdout) : false;",
+      "format-validation"
+    ],
+    [
+      1801,
+      "const skillFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => f.startsWith(\".agents/skills/\"));",
+      "path-set"
+    ],
+    [
+      1820,
+      "if (parseErr instanceof Error && parseErr.message.startsWith(\"skill YAML 校验\")) throw parseErr;",
+      "format-validation"
+    ],
+    [
+      1843,
+      "const changesetFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => /^\\.changeset\\/.+\\.md$/.test(f));",
+      "path-set"
+    ],
+    [
+      1912,
+      "const illegal = declared.filter((f) => !f.trim().startsWith(\".changeset/\"));",
+      "path-set"
+    ],
+    [
+      2015,
+      "return /(?:^|\\n)packages\\/shared\\/(?:.+\\/*\\/)?src\\//.test(`\\n${names.stdout}`)",
+      "path-set"
+    ],
+    [
+      2192,
+      "const needsHuman = detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
+      "format-validation"
+    ],
+    [
+      2280,
+      "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
+      "path-set"
+    ],
+    [
+      2462,
+      "const relReviewers = (await runSh(\"sh\", [\"-c\", shq(nodeAbs) + \" -e \" + shq(\"const fs=require('fs'),d='.agents/skills/dev-merge/agents';try{process.stdout.write(",
+      "enum-check"
+    ],
+    [
+      2466,
+      "picked = relReviewers.filter((f) => reviewers.some((kw) => f.includes(kw)));",
+      "enum-check"
+    ],
+    [
+      2517,
+      "const reportRef = last.aggregatedFile && last.aggregatedFile.startsWith(last.runDir)",
+      "path-set"
+    ]
   ],
-  [
-   510,
-   "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
-   "protocol-parse"
+  ".agents/workflows/src/wait-until.shared.ts": [
+    [
+      89,
+      "if (!VALID_ARG_KEYS.has(k) && !k.startsWith(\"_\")) return k;",
+      "enum-check"
+    ],
+    [
+      157,
+      "const n = typeof v === \"number\" ? v : typeof v === \"string\" && /^\\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;",
+      "format-validation"
+    ]
   ],
-  [
-   557,
-   "if (fi.some((f) => fj.includes(f))) {",
-   "protocol-parse"
-  ],
-  [
-   645,
-   "if (rawWorktree !== \"\" && !rawWorktree.startsWith(\"/\")) {",
-   "protocol-parse"
-  ],
-  [
-   687,
-   "const arrow = p.indexOf(\" -> \");",
-   "protocol-parse"
-  ],
-  [
-   691,
-   ".filter((p) => !p.startsWith(\".review/\") && !p.startsWith(\".tmp/\"));",
-   "protocol-parse"
-  ],
-  [
-   894,
-   "const undeclared = actualNew.filter((f) => !declared.includes(f));",
-   "protocol-parse"
-  ],
-  [
-   902,
-   "for (const f of allRepaired) if (!repairedAll.includes(f)) repairedAll.push(f);",
-   "protocol-parse"
-  ],
-  [
-   904,
-   "for (const f of allRepaired) if (!groupAcc.includes(f)) groupAcc.push(f);",
-   "protocol-parse"
-  ],
-  [
-   915,
-   "const owner = plan.find((p) => p.group !== gid && planOf.get(p.group)!.files.includes(f));",
-   "protocol-parse"
-  ],
-  [
-   918,
-   "if (!ownerFiles.includes(f)) ownerFiles.push(f);",
-   "protocol-parse"
-  ],
-  [
-   920,
-   "if (contentQueue.includes(owner.group) && owner.group !== gid) {",
-   "protocol-parse"
-  ],
-  [
-   926,
-   "if (reserved.includes(f)) {",
-   "protocol-parse"
-  ],
-  [
-   928,
-   "if (cur.files.includes(f)) cur.files.splice(cur.files.indexOf(f), 1);",
-   "protocol-parse"
-  ],
-  [
-   929,
-   "if (!reservedHits.includes(f)) reservedHits.push(f);",
-   "protocol-parse"
-  ],
-  [
-   933,
-   "if (!cur.files.includes(f)) cur.files.push(f);",
-   "protocol-parse"
-  ],
-  [
-   1351,
-   "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
-   "unclassified"
-  ],
-  [
-   1355,
-   "if (!csSkipReasons.includes(display)) csSkipReasons.push(display);",
-   "unclassified"
-  ],
-  [
-   1391,
-   "const isTestPath = (f: string): boolean => /(^|\\/)(__tests__|tests?)\\/|(\\.test\\.|\\.spec\\.)/.test(f);",
-   "unclassified"
-  ],
-  [
-   1392,
-   "const sourceFiles = allFiles.filter((f) => !isTestPath(f) && !f.endsWith(\".md\"));",
-   "unclassified"
-  ],
-  [
-   1410,
-   "if (allFiles.some((f) => rule.re.test(f))) dims.push(rule.dim);",
-   "unclassified"
-  ],
-  [
-   1446,
-   "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
-   "unclassified"
-  ],
-  [
-   1455,
-   "if (reportHome === \"\" || !/^.+-[0-9a-f]{8}$/.test(reportSlug)) {",
-   "unclassified"
-  ],
-  [
-   1598,
-   "if (!left.includes(f)) left.push(f);",
-   "unclassified"
-  ],
-  [
-   1838,
-   "if (prev && prev.files.filter((f) => files.includes(f)).length === 0 && prev.files.length > 0 && files.length > 0) {",
-   "unclassified"
-  ],
-  [
-   1845,
-   "if (prev !== undefined && next.includes(prev)) {",
-   "unclassified"
-  ],
-  [
-   1855,
-   "const sd = strArr(i.sourceDims).filter((d) => !prev!.sourceDims.includes(d));",
-   "unclassified"
-  ],
-  [
-   2023,
-   "const groupRecsOf = (g: FixGroup): DmgRecord[] => records.filter((r) => g.issueIds.includes(r.id));",
-   "unclassified"
-  ],
-  [
-   2128,
-   "if (p !== \"\" && !tokens.includes(p)) tokens.push(p);",
-   "unclassified"
+  ".agents/workflows/src/merge.shared.ts": [
+    [
+      61,
+      "const timedOut = /timed?[- ]?out|timeout|超时/i.test(msg);",
+      "protocol-parse"
+    ],
+    [
+      151,
+      "if (rawWorktree === \"\" || !rawWorktree.startsWith(\"/\")) {",
+      "format-validation"
+    ],
+    [
+      179,
+      "const devVerMatch = /^dev-(\\d+\\.\\d+\\.\\d+)$/.exec(branchName);",
+      "format-validation"
+    ],
+    [
+      198,
+      "if (typeof s !== \"string\" || !(STEP_IDS as readonly string[]).includes(s)) {",
+      "enum-check"
+    ],
+    [
+      222,
+      "if (p.startsWith(\"/\")) {",
+      "path-set"
+    ],
+    [
+      400,
+      "const route = table.routes.find((x) => r.text.includes(x.match)) ?? null;",
+      "protocol-parse"
+    ],
+    [
+      602,
+      "const prMatch = /^[ \\t]*PR_NUMBER=(\\d+)[ \\t]*$/m.exec(r.text);",
+      "protocol-parse"
+    ],
+    [
+      750,
+      "if (!r.text.includes(\"未检测到 CI workflow\")) return;",
+      "protocol-parse"
+    ],
+    [
+      813,
+      "if (latest.exitCode !== 0 && !latest.text.includes(\"release not found\")) {",
+      "protocol-parse"
+    ],
+    [
+      895,
+      "const touched = files.filter((f) => f.startsWith(\"extensions/\"));",
+      "path-set"
+    ],
+    [
+      965,
+      "if (!body.includes(\"<!-- LANG:en -->\")) missing.push(\"<!-- LANG:en -->\");",
+      "format-validation"
+    ],
+    [
+      966,
+      "if (!body.includes(\"<!-- LANG:zh -->\")) missing.push(\"<!-- LANG:zh -->\");",
+      "format-validation"
+    ]
   ]
- ],
- ".agents/workflows/src/pr-lifecycle.shared.ts": [
-  [
-   117,
-   "if (rawWorktree !== \"\" && !rawWorktree.startsWith(\"/\")) {",
-   "path-set"
-  ],
-  [
-   169,
-   "if (!(STEP_IDS as readonly string[]).includes(s)) {",
-   "enum-check"
-  ],
-  [
-   314,
-   "const arrow = p.indexOf(\" -> \");",
-   "unclassified"
-  ],
-  [
-   331,
-   "return !p.startsWith(\".review/\") && !p.startsWith(\".tmp/\");",
-   "unclassified"
-  ],
-  [
-   678,
-   "if (fi.some((f) => fj.includes(f))) {",
-   "unclassified"
-  ],
-  [
-   708,
-   "if (name.includes(\"monorepo-impact\")) return diffStats.pkgCount / SLOW_PKG_THRESHOLD;",
-   "unclassified"
-  ],
-  [
-   709,
-   "if (name.includes(\"business-logic\")) return diffStats.churnLines / SLOW_CHURN_THRESHOLD;",
-   "unclassified"
-  ],
-  [
-   723,
-   "if (typeof items[i]!.name === \"string\" && items[i]!.name.includes(k)) {",
-   "unclassified"
-  ],
-  [
-   747,
-   "const slowDrifter = batch1.find((it) => DRIFTER_POOL.some((k) => it.name.includes(k))) ?? null;",
-   "unclassified"
-  ],
-  [
-   758,
-   "const m = line.match(/^(\\d+|-)\\s+(\\d+|-)\\s+(.+)$/);",
-   "unclassified"
-  ],
-  [
-   1182,
-   "if (prev && prev.files.filter((f) => i.files.includes(f)).length === 0 && prev.files.length > 0 && i.files.length > 0) {",
-   "unclassified"
-  ],
-  [
-   1337,
-   "const groupIssues = active.filter((it) => g.issueIds.includes(it.id));",
-   "unclassified"
-  ],
-  [
-   1459,
-   "if (p && !paths.includes(p)) paths.push(p);",
-   "unclassified"
-  ],
-  [
-   1575,
-   "const undeclared = actualNew.filter((f) => !declared.includes(f));",
-   "unclassified"
-  ],
-  [
-   1580,
-   "for (const f of roundRepairFiles) if (!allRepairFiles.includes(f)) allRepairFiles.push(f);",
-   "unclassified"
-  ],
-  [
-   1668,
-   "if (p.startsWith(\"/\")) {",
-   "unclassified"
-  ],
-  [
-   1692,
-   "if (wt === \"\" && /not a git repository/i.test(topRes.stderr)) {",
-   "unclassified"
-  ],
-  [
-   1701,
-   "if (home === \"\" || !/^.+-[0-9a-f]{8}$/.test(slug)) {",
-   "unclassified"
-  ],
-  [
-   1787,
-   "const legacyHit = pr === null || pr.changeset === null ? /WARN changeset-check/.test(out.stdout) : false;",
-   "unclassified"
-  ],
-  [
-   1799,
-   "const skillFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => f.startsWith(\".agents/skills/\"));",
-   "unclassified"
-  ],
-  [
-   1818,
-   "if (parseErr instanceof Error && parseErr.message.startsWith(\"skill YAML 校验\")) throw parseErr;",
-   "unclassified"
-  ],
-  [
-   1841,
-   "const changesetFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => /^\\.changeset\\/.+\\.md$/.test(f));",
-   "unclassified"
-  ],
-  [
-   1910,
-   "const illegal = declared.filter((f) => !f.trim().startsWith(\".changeset/\"));",
-   "unclassified"
-  ],
-  [
-   2013,
-   "return /(?:^|\\n)packages\\/shared\\/(?:.+\\/*\\/)?src\\//.test(`\\n${names.stdout}`)",
-   "unclassified"
-  ],
-  [
-   2190,
-   "const needsHuman = detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
-   "unclassified"
-  ],
-  [
-   2280,
-   "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
-   "unclassified"
-  ],
-  [
-   2462,
-   "const relReviewers = (await runSh(\"sh\", [\"-c\", shq(nodeAbs) + \" -e \" + shq(\"const fs=require('fs'),d='.agents/skills/dev-merge/agents';try{process.stdout.write(",
-   "unclassified"
-  ],
-  [
-   2466,
-   "picked = relReviewers.filter((f) => reviewers.some((kw) => f.includes(kw)));",
-   "unclassified"
-  ],
-  [
-   2517,
-   "const reportRef = last.aggregatedFile && last.aggregatedFile.startsWith(last.runDir)",
-   "unclassified"
-  ]
- ],
- ".agents/workflows/src/wait-until.shared.ts": [
-  [
-   89,
-   "if (!VALID_ARG_KEYS.has(k) && !k.startsWith(\"_\")) return k;",
-   "enum-check"
-  ],
-  [
-   157,
-   "const n = typeof v === \"number\" ? v : typeof v === \"string\" && /^\\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;",
-   "format-validation"
-  ]
- ],
- ".agents/workflows/src/merge.shared.ts": [
-  [
-   61,
-   "const timedOut = /timed?[- ]?out|timeout|超时/i.test(msg);",
-   "protocol-parse"
-  ],
-  [
-   151,
-   "if (rawWorktree === \"\" || !rawWorktree.startsWith(\"/\")) {",
-   "format-validation"
-  ],
-  [
-   179,
-   "const devVerMatch = /^dev-(\\d+\\.\\d+\\.\\d+)$/.exec(branchName);",
-   "format-validation"
-  ],
-  [
-   198,
-   "if (typeof s !== \"string\" || !(STEP_IDS as readonly string[]).includes(s)) {",
-   "enum-check"
-  ],
-  [
-   222,
-   "if (p.startsWith(\"/\")) {",
-   "path-set"
-  ],
-  [
-   400,
-   "const route = table.routes.find((x) => r.text.includes(x.match)) ?? null;",
-   "protocol-parse"
-  ],
-  [
-   602,
-   "const prMatch = /^[ \\t]*PR_NUMBER=(\\d+)[ \\t]*$/m.exec(r.text);",
-   "protocol-parse"
-  ],
-  [
-   750,
-   "if (!r.text.includes(\"未检测到 CI workflow\")) return;",
-   "protocol-parse"
-  ],
-  [
-   813,
-   "if (latest.exitCode !== 0 && !latest.text.includes(\"release not found\")) {",
-   "protocol-parse"
-  ],
-  [
-   895,
-   "const touched = files.filter((f) => f.startsWith(\"extensions/\"));",
-   "path-set"
-  ],
-  [
-   965,
-   "if (!body.includes(\"<!-- LANG:en -->\")) missing.push(\"<!-- LANG:en -->\");",
-   "format-validation"
-  ],
-  [
-   966,
-   "if (!body.includes(\"<!-- LANG:zh -->\")) missing.push(\"<!-- LANG:zh -->\");",
-   "format-validation"
-  ]
- ]
 }

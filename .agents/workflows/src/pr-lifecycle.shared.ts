@@ -134,13 +134,15 @@ if (rawWorktree !== "") {
     await failObs("invalid-args", `参数 worktree 指向的路径不是目录：${rawWorktree}（应为 feature worktree 目录路径）。恢复：ls <workspace 根> 核对后重新发起`);
   }
 }
+// base 必填：缺省 main 曾让 feature→dev 的 PR 增量口径静默含整条 dev 线未发布内容
+// （coverage / metrics / changeset 全部按错口径出数）。与 dev-merge-gates 同款入口校验；
+// dev→main 终局 PR 的调用方显式传 "main"（pr-cr-fix SKILL 的 PR_BASE 约定本就必传）。
+// 不按分支名推断目标：2026-09-26 用户裁决「流程不按分支名做决策」。
 const baseRaw = typeof args.base === "string" ? args.base.trim() : "";
-const base = baseRaw !== "" ? baseRaw : "main"; // 默认 main 仅适用 dev→main 终局 PR；feature→dev 的 PR 调用方必须传 args.base=<目标 dev 分支>（pr-cr-fix SKILL 的 PR_BASE 约定）
-// base 缺省披露（不改行为）：feature→dev 的 PR 忘传 base 时增量口径静默含整条 dev 线
-// 未发布内容（coverage/metrics/changeset 全部按错口径出数），至少在日志出声让发起方知情
 if (baseRaw === "") {
-  log("[args] base=main 为缺省值；若本分支目标为 dev 集成线，增量口径含整条 dev 线未发布内容——显式传 args.base=<目标 dev 分支> 可修正");
+  await failObs("invalid-args", `参数 base 必填（目标 dev 分支名或 "main"）——收到 ${JSON.stringify(args.base) ?? "undefined"}；缺省会按错口径出数（增量含整条集成分支未发布内容），不再默认 main`);
 }
+const base = baseRaw;
 // 上界 50：每轮 cr-fix 产生 ~2 条 report（逐轮 + 每 attempt 汇总），引擎 256 条/run
 // 上限会在 maxRounds ≥ ~126 时中途击穿整 run；50 已远超实际收敛轮数（stuck 阈值 3）。
 // 显式非法值（非数字/<1）fail-fast 不静默回落默认——与拼错键 fail-fast 同姿态
@@ -2153,7 +2155,7 @@ function testBudgetFixContext(report: TestBudgetReport): string {
 // 统一经 quality-gates.mjs 定向消费（--only test-growth --json，gates[] 内 name="test-growth"
 // 记录，status 映射单源在 quality-gates.mjs runTestGrowthGate）。三点 diff 语义由 --base 承载
 // （pr 侧 = 目标 dev 分支，即本 workflow 的 base）。SKIP = 快照缺失/未校准等门未执行形态，
-// 不是 PASS——复跑一次仍 SKIP 则披露跳过并标注「门未执行」。FAIL 且 detail 含协议行
+// 不是 PASS——直接披露跳过并标注「门未执行」（不自动复跑）。FAIL 且 detail 含协议行
 // `needs-human: `（首见包/零转非零等需人工裁决类）→ 短路交人工，不进修复子循环。
 // 机械防放宽（F5'.1）：修复 agent 的提交/工作区改动触及快照文件 = 放宽基线，workflow 直接
 // 失败；例外 = 校准提交（subject 以 GROWTH_CALIBRATE_PREFIX 开头，用户手动跑 --calibrate 的
@@ -2198,13 +2200,11 @@ async function runGrowthGateOnce(baseRef: string): Promise<GrowthGateVerdict> {
     ].join("\n"),
   );
 }
-/** SKIP 复跑一次的裁决入口（负载型 SKIP 的单次重试窗口；两次 SKIP = 门未执行）。 */
+/** 裁决入口：单次调用，不复跑。SKIP = 门未执行（快照缺失 / 未校准 / 机器型号不符等静态前置），
+ *  不是瞬时态——v3 CPU 口径已退役负载型 SKIP，自动复跑一次没有语义收益且违反 ADR-0122 ⑦
+ *  （内核不建自动重试）；旧的「单次重试窗口」每轮多付一次 quality-gates 启动 + 全仓 CPU 核算。 */
 async function judgeGrowthGate(baseRef: string): Promise<GrowthGateVerdict> {
-  const first = await runGrowthGateOnce(baseRef);
-  if (first.state !== "skip") return first;
-  const second = await runGrowthGateOnce(baseRef);
-  if (second.state !== "skip") return second;
-  return { state: "skip", detail: `${first.detail}\n复跑一次仍 SKIP——按门未执行披露（SKIP 不是 PASS）` };
+  return runGrowthGateOnce(baseRef);
 }
 /** needs-human 短路文案（gate-suite 与 final-gates 共用；不进 fixer，人工裁决后重发）。 */
 function growthNeedsHumanError(g: GrowthGateVerdict): Error {
@@ -2390,7 +2390,7 @@ await step("gate-suite", async () => {
       gates.testGrowth = growth === null ? "未执行（门脚本缺失，已披露）" : growth.state === "pass" ? "pass" : "skip（门未执行，已披露）";
       if (budget.verdict === "skip") skippedSteps.push({ step: "gate-suite/test-budget", reason: budget.detail });
       if (growth !== null && growth.state === "skip") {
-        skippedSteps.push({ step: "gate-suite/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足），复跑一次仍 SKIP——门未执行，不当 PASS 处理；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
+        skippedSteps.push({ step: "gate-suite/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足）——门未执行，不当 PASS 处理（SKIP 为静态前置，不自动复跑）；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
       }
       log(`[gate-suite] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} test-budget=${budget.verdict} test-growth=${gates.testGrowth}${round > 1 ? `（第 ${round} 轮收敛）` : "（首轮全绿）"}${budget.detail === "" ? "" : `\n[gate-suite] 耗时预算对账（插桩口径）：\n${budget.detail}`}`);
       // PR 规模披露（非门禁）：dev 线累积 diff 的体量让用户知情，供 push 授权决策参考
@@ -2618,7 +2618,7 @@ await step("final-gates", async () => {
   let lastCovJson: CoverageJson | null = null;
   // 增长快照门（final-gates 复用 gate-suite 同一调用：simplify 等后续落提交的改动也被
   // 覆盖——修补方案 v2 F1' 的防后续提交不设防）。脚本缺失一次性判定 → 披露跳过不崩；
-  // 轮内裁决：needs-human 抛错短路（不进 fixer）；SKIP 复跑一次仍 SKIP → 绿色档披露
+  // 轮内裁决：needs-human 抛错短路（不进 fixer）；SKIP → 绿色档披露（门未执行，不复跑）
   // 「门未执行」不阻塞链；FAIL 经返回值 exit 1 走既有修复分支（明细进摘要 + fixContext 增段）
   let lastGrowth: GrowthGateVerdict | null = null;
   const growthScriptPresent = await growthGateScriptPresent();
@@ -2626,9 +2626,23 @@ await step("final-gates", async () => {
     skippedSteps.push({ step: "final-gates/test-growth", reason: "scripts/test-growth-gate.mjs / scripts/quality-gates.mjs 不存在（旧分支未含门脚本 commit），本轮跳过增长快照门并披露；恢复通道：源 worktree git merge <当前活跃 dev 集成线或 main> 主动吸收后重跑" });
     log("[final-gates] test-growth 门脚本不存在（旧分支），跳过并披露");
   }
+  // Cheap-First（L2 静态门前置）：typecheck + lint（pr-pre-merge.sh --skip-tests，约 100s）排在
+  // coverage（约 5m）/ metrics / test-growth 之前。旧序把 pr-pre-merge 排在最末：cr-fix / simplify
+  // 落的提交若带类型错，要先烧完 5m 插桩 + 2m 增长门才报——而且「失败从 ① 头部重跑」会让 fixer
+  // 修一个类型错后再付一遍。独立小循环：红即进 fixer，绿才进重门循环；清扫/sweep 不在此处
+  //（sweep 归终态，位置不变——本门前置的是门本身，不是清扫）。
+  if ((await existsViaNode("scripts/pr-pre-merge.sh"))) {
+    await gateFixLoop(
+      "final-gates",
+      "final-gates 静态门（pr-pre-merge.sh --skip-tests：typecheck + lint）",
+      async () => runGateCapped("premerge-static-final", ["bash", "scripts/pr-pre-merge.sh", "--skip-tests", "--base", base, "--quiet"]),
+      () => null,
+      async () => "静态门 = 10 处 typecheck + 全仓 lint；修类型/lint 红即可，不要动测试与覆盖率。",
+    );
+  }
   const out = await gateFixLoop(
     "final-gates",
-    "final-gates（coverage → metrics → test-growth → pr-pre-merge --test-result，失败从 ① 头部重跑）",
+    "final-gates（coverage → metrics → test-growth → pr-pre-merge --test-result，失败从 ① 头部重跑；typecheck/lint 已由前置静态门兜住）",
     async () => {
       // 同 HEAD 读数复用（2026-12-04 用户裁决 C）：gate-suite 绿锚命中（HEAD 未变）时
       // coverage/metrics 读数直接复用，不重跑插桩全量。锚缺失 / HEAD 已前移（cr-fix、
@@ -2694,7 +2708,7 @@ await step("final-gates", async () => {
       gates.metrics = met?.verdict ?? "pass";
       gates.testGrowth = !growthScriptPresent ? "未执行（门脚本缺失，已披露）" : lastGrowth === null ? "未执行" : lastGrowth.state === "pass" ? "pass" : "skip（门未执行，已披露）";
       if (lastGrowth !== null && lastGrowth.state === "skip") {
-        skippedSteps.push({ step: "final-gates/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足），复跑一次仍 SKIP——门未执行，不当 PASS 处理；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
+        skippedSteps.push({ step: "final-gates/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足）——门未执行，不当 PASS 处理（SKIP 为静态前置，不自动复跑）；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
       }
       // 结果文件读取失败不推翻 gate 判定（pre-merge exit 0 才走到这里，是权威），但披露
       // 不伪造 PASS——标注未读到；只有读到的真实非 PASS 值才拦

@@ -151,6 +151,9 @@ function makeDeps({
         calls.growth.push(args);
         return growth ? growth(calls.growth.length) : GROWTH_PASS;
       }
+      // 只把 check-slow-tests.mjs 记为 checker 调用：gate-suite 还会用 node -e 写绿锚产物
+      //（gate-suite-result.json，2026-12-04 同 HEAD 复用），那不是耗时对账
+      if (!target.endsWith("check-slow-tests.mjs")) return { exitCode: 0, stdout: "", stderr: "" };
       calls.checker.push(args);
       return checker ? checker(args, calls.checker.length) : { exitCode: 0, stdout: JSON.stringify({ verdict: "pass", lines: [] }), stderr: "" };
     },
@@ -318,14 +321,14 @@ test("test-growth needs-human → 短路交人工：不派修复 agent，错误�
   assert.equal(deps.calls.agent.length, 0, "needs-human 短路不烧 fixer 轮");
 });
 
-test("test-growth SKIP 复跑一次仍 SKIP → 门未执行独立披露：不当 PASS，不阻塞其余门放行", async () => {
+test("test-growth SKIP → 门未执行独立披露，不自动复跑（v3 已退役负载型 SKIP；ADR-0122 ⑦ 内核不建自动重试）：不当 PASS，不阻塞其余门放行", async () => {
   const deps = makeDeps({ growth: () => growthResponse("SKIP", "status=SKIP 快照未校准（machineClass=PENDING-CALIBRATION）", 0) });
   const out = await runGateSuite(deps);
   assert.equal(deps.calls.agent.length, 0);
-  assert.equal(deps.calls.growth.length, 2, "SKIP 后定向复跑一次（共 2 次调用）");
+  assert.equal(deps.calls.growth.length, 1, "SKIP = 静态前置不满足，复跑无语义收益——只调一次");
   assert.equal(out.gates.testGrowth, "skip（门未执行，已披露）");
   const skipEntry = out.skippedSteps.find((s) => s.step === "gate-suite/test-growth");
-  assert.ok(skipEntry, "SKIP×2 应有 skippedSteps 独立披露");
+  assert.ok(skipEntry, "SKIP 应有 skippedSteps 独立披露");
   assert.match(skipEntry.reason, /门未执行，不当 PASS 处理/);
   assert.match(deps.calls.log.join("\n"), /test-growth=skip（门未执行，已披露）/);
 });

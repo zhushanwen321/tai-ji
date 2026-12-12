@@ -292,7 +292,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-d994baea"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-42823c01"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -725,10 +725,15 @@ function gatesFailSummary(json: GatesJsonResult | null, raw: string): string {
   if (fails.length === 0) {
     return `（--json 解析无 FAIL 门信息，回退原始输出末 60 行）\n${tailLines(raw, 60)}`;
   }
+  // 每门保留行数：test-growth 的 FAIL 明细是逐包 CPU 比对表（quality-gates.mjs 侧已保留 1000 行），
+  // 统一截 30 行会把触发文件、包清单与阈值依据全部截掉——fixer 拿不到定位信息只能盲修重跑
+  // （实测 3 轮全量重跑）。其余门维持 30 行。
+  const DETAIL_MAX_LINES: Record<string, number> = { "test-growth": 1000 };
   return fails
     .map((g) => {
       const detail = nonEmptyStr(g.detail);
-      const body = detail !== "" ? tailLines(detail, 30).split("\n").map((l) => `  ${l}`).join("\n") : "  （无 detail）";
+      const maxLines = DETAIL_MAX_LINES[String(g.name ?? "")] ?? 30;
+      const body = detail !== "" ? tailLines(detail, maxLines).split("\n").map((l) => `  ${l}`).join("\n") : "  （无 detail）";
       return `- ${String(g.name ?? "?")}: FAIL\n${body}`;
     })
     .join("\n");
@@ -925,8 +930,14 @@ async function main(): Promise<Record<string, unknown>> {
       await failObs("invalid-args", `未知参数: ${key}（合法参数: ${[...VALID_ARG_KEYS].join("/")}）`);
     }
   }
-  if (args.base !== undefined && (typeof args.base !== "string" || args.base.trim() === "")) {
-    await failObs("invalid-args", `参数 base 非法：${String(args.base)}（应为非空 ref 名，缺省由 workflow 自解析 merge-base）`);
+  // base 必填：缺省静默回退 merge-base(github/main, HEAD) 曾把整条 dev 线未发布内容吃进增量口径
+  // （实测 443 笔 / 2h12m vs 显式传值 7m）。与 dev-merge/SKILL.md 的 [MANDATORY] base 对齐，
+  // 入口参数校验层拦——仓内脚本的 --base 校验拦不住 workflow 在调脚本前自己塞一个「合法非空」值。
+  if (args.base === undefined || args.base === null || args.base === "" || (typeof args.base === "string" && args.base.trim() === "")) {
+    await failObs("invalid-args", `参数 base 必填且须为非空 ref 名（收到 ${JSON.stringify(args.base) ?? "undefined"}）——传目标集成分支名（如 dev-0.11.16）或其 commit；不再静默回退 merge-base(github/main, HEAD)`);
+  }
+  if (typeof args.base !== "string") {
+    await failObs("invalid-args", `参数 base 非法：${String(args.base)}（应为非空 ref 名）`);
   }
   const rawMaxRounds: unknown = args.maxRounds;
   if (rawMaxRounds !== undefined && (typeof rawMaxRounds !== "number" || !Number.isFinite(rawMaxRounds) || rawMaxRounds < 1)) {
@@ -958,7 +969,7 @@ async function main(): Promise<Record<string, unknown>> {
     }
   }
 
-  report({ stage: "start", base: args.base ?? "auto(merge-base github/main HEAD)" });
+  report({ stage: "start", base: args.base });
 
   // （观测 home 装配与 execution start 已在参数校验前完成）
 
@@ -1272,16 +1283,12 @@ async function main(): Promise<Record<string, unknown>> {
   }
 
   // ════════════ step 1：gates（质量门聚合 + changeset 前置） ════════════
-  phase("gates（质量门聚合 + changeset 前置）");
+  phase("gates（冒烟 + changeset 前置 → 质量门聚合）");
   report({ stage: "gates" });
 
-  // base 解析（与 quality-gates.mjs resolveBase 的 dev-merge 侧同口径：显式 > merge-base github/main HEAD > main）
-  let base = typeof args.base === "string" ? args.base.trim() : "";
-  if (base === "") {
-    const mb = await runSh("git", ["merge-base", "github/main", "HEAD"]);
-    base = mb.exitCode === 0 ? mb.stdout.trim() : "main";
-  }
-  log(`[gates] base=${base}（分支增量口径，显式传值恒优先）`);
+  // base 已在入口参数校验层强制必填（缺省不再回退 merge-base）——与 SKILL.md [MANDATORY] 对齐
+  const base = (args.base as string).trim();
+  log(`[gates] base=${base}（分支增量口径，入口已校验必填）`);
 
   // 发起前预检：工作区不干净（含未跟踪文件）直接 fail-fast——fixer/commit 止损检查全以
   // 「干净区」为前提，带脏区发起会把发起前遗留改动混进 fixer 归因与统一 commit
@@ -1309,164 +1316,6 @@ async function main(): Promise<Record<string, unknown>> {
       log(`[gates] quality-gates 脚本不存在（该分支未含 U1 commit），本轮跳过 gates 并披露；恢复通道：源 worktree git merge <当前活跃 dev 集成线或 main> 主动吸收后重跑`);
       return;
     }
-
-    // 质量门聚合（--json：失败摘要按门组装——每个 FAIL 门一行状态 + detail 每门独立
-    // 截断 ≤30 行，全部 FAIL 门可见；exit 2 的 error 按 message/missing/recover/detail
-    // 分离呈报，detail 单独截断不与头部共用尾部窗口）：FAIL → fixer 修复重跑 ≤3 轮
-    // （fixer 自行显式路径 commit，修完 porcelain 验证止损）
-    let lastSummary = "";
-    let lockYields = 0;
-    const roundFailGateNames: string[] = [];
-    for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
-      // timeoutMs 必设：quality-gates 全量（typecheck 三处 + 增量 coverage + metrics）
-      // 真机耗时在分钟级，300s 默认上限会把正常执行误判为超时拒绝（连续两跑实证）
-      const last = await runSh("node", [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"], { timeoutMs: 1_800_000 });
-      const lastJson = parseGatesJson(last.stdout);
-      // test-growth 独立消费（P1-7/P1-8 修补）：needs-human 短路先于一切 exit 码分支——
-      // 混合失败轮里只要 test-growth 标需人工裁决，整轮即短路交人工（不烧 fixer 轮）
-      const growth0 = growthGateRecord(lastJson);
-      if (growth0 !== null && growth0.status === "FAIL" && growthDetailNeedsHuman(growth0.detail)) {
-        throw growthNeedsHumanError(growth0.detail);
-      }
-      if (last.exitCode === 0) {
-        // exit 0 = 无 FAIL 门；test-growth 的 SKIP 计在其中（SKIP 不计 FAIL 但也不是 PASS）——
-        // PASS / 无记录（旧版脚本）直接收；SKIP 定向复跑一次（--only test-growth），仍 SKIP =
-        // 门未执行独立披露，复跑转 FAIL 转下方修复分支
-        const rec = growthGateRecord(lastJson);
-        if (rec === null) {
-          disclosures.push({ item: "test-growth", reason: "quality-gates 输出无 test-growth 门记录（旧版脚本未含门接线），增长快照门未执行——不当 PASS 处理并披露" });
-          log("[gates] test-growth 门记录缺失（旧版脚本），门未执行——独立披露");
-          gatesStatus = "pass";
-          break;
-        }
-        if (rec.status === "PASS") {
-          gatesStatus = "pass";
-          break;
-        }
-        if (rec.status === "SKIP") {
-          const rerun = await runSh("node", [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--only", "test-growth", "--json"], { timeoutMs: 1_800_000 });
-          if (rerun.exitCode === 2) {
-            throw new Error(`test-growth 定向复跑 exit 2（用法/环境错误，不自动重试）：\n${tailLines(`${rerun.stderr}\n${rerun.stdout}`, 15)}\n按输出指引处置后重新发起本 workflow`);
-          }
-          const rerunJson = parseGatesJson(rerun.stdout);
-          const rerunRec = growthGateRecord(rerunJson);
-          const rerunStatus = rerunRec?.status ?? "";
-          const rerunDetail = rerunRec?.detail ?? "";
-          if (rerunStatus === "FAIL" && growthDetailNeedsHuman(rerunDetail)) {
-            throw growthNeedsHumanError(rerunDetail);
-          }
-          if (rerunStatus === "FAIL") {
-            // 复跑转 FAIL：按门失败处置（进入修复分支，摘要用复跑输出组装——首跑 SKIP 无失败明细）
-            lastSummary = gatesFailSummary(rerunJson, `${rerun.stderr}\n${rerun.stdout}`);
-            roundFailGateNames.push(`第 ${round} 轮 FAIL 门：test-growth（SKIP 定向复跑转 FAIL）`);
-          } else if (rerunStatus === "PASS") {
-            log("[gates] test-growth 首轮 SKIP、定向复跑 PASS（瞬时运行条件恢复）——照常收");
-            gatesStatus = "pass";
-            break;
-          } else {
-            const stillNote = rerunStatus === "SKIP" ? "复跑一次仍 SKIP" : "复跑输出无 test-growth 门记录";
-            disclosures.push({
-              item: "test-growth",
-              reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）；${stillNote}——不当 PASS 处理，按披露原因修复运行条件（补快照 / 校准轮）或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
-            });
-            log("[gates] test-growth SKIP ×2 → 门未执行，独立披露（其余门全绿照常放行）");
-            gatesStatus = "pass";
-            break;
-          }
-        } else {
-          // 契约外形态（exit 0 与 FAIL 记录并存——脚本语义违约）：fail-safe 按失败处置
-          lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
-          roundFailGateNames.push(`第 ${round} 轮 FAIL 门：test-growth（exit 0 与 FAIL 记录并存，脚本语义违约）`);
-        }
-      } else if (last.exitCode === 2) {
-        const err = lastJson?.error ?? null;
-        // 锁冲突让位重跑（2026-12-09）：同 worktree 存在多个合法 quality-gates 入口（主循环
-        // /fixer 验证/主会话手动），锁语义 = 撞活锁立即冲突退出（时间机制删除裁决，无等待窗）。
-        // 持锁方合法在跑时冲突是瞬时编排状态而非环境损坏——重跑本步骤消化，不消耗 fixer 轮
-        // 预算（lockYields 独立计数）。无 sleep 无时间窗：重跑自然间隔 = gates 启动+撞锁退出
-        // 的秒级耗时。超限仍走原 exit 2 呈报。判定 = 结构化字段（quality-gates exit 2 的
-        // error.lockConflict），不对文本做证据搜索。
-        if (err?.lockConflict === true && lockYields < 5) {
-          lockYields += 1;
-          round -= 1;
-          log(`[gates] quality-gates 锁冲突（持锁方合法在跑），让位后重跑（第 ${lockYields}/5 次）`);
-          continue;
-        }
-        throw new Error(
-          [
-            `quality-gates exit 2（用法/环境错误，不自动重试）：`,
-            err && nonEmptyStr(err.message) !== "" ? String(err.message) : `（无 error.message，回退原始输出末 15 行）\n${tailLines(`${last.stderr}\n${last.stdout}`, 15)}`,
-            err && strArr(err.missing).length > 0 ? `缺失：\n${strArr(err.missing).map((m) => `  ${m}`).join("\n")}` : "",
-            err && nonEmptyStr(err.recover) !== "" ? `恢复：${String(err.recover)}` : "",
-            err && nonEmptyStr(err.detail) !== "" ? `detail：\n${tailLines(String(err.detail), 30)}` : "",
-            `按上述指明的缺失路径/恢复动作处置（py 实体缺失恢复通道 = refs/skills-snapshot 备份 ref），处理后重新发起本 workflow`,
-          ]
-            .filter((l) => l !== "")
-            .join("\n"),
-        );
-      } else {
-        lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
-        roundFailGateNames.push(`第 ${round} 轮 FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
-      }
-      // runner 环境态失败短路（先于 fixer 派发，含最后一轮）：test 门 detail 含 run-unit-tests
-      // 环境态特征行 = 失败主体在 runner 层，fixer 修代码无意义或被禁止——同 test-growth
-      // needs-human 同款整轮短路交人工，不烧 fixer 轮。
-      const envGate = runnerEnvFailGate(lastJson);
-      if (envGate !== null) {
-        throw runnerEnvNeedsHumanError(envGate, nonEmptyStr(failGateRecords(lastJson).find((g) => String(g.name ?? "?") === envGate)?.detail));
-      }
-      if (round === MAX_GATE_ROUNDS) break;
-      // 机械防放宽基线：fixer 发起前锁 HEAD（残留统一提交入库后核查区间内快照提交）
-      const beforeSha = await headShaNow();
-      const fixer = agent(
-        `dmg-gate-fix-r${round}`,
-        "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。",
-      );
-      const reply = await fixer.ask<string>(
-        [
-          `workflow dev-merge-gates 第 ${round} 轮质量门失败（quality-gates --side dev-merge，base=${base}），失败门与详情（每门 detail 已截断）：`,
-          lastSummary,
-          "",
-          `禁止运行 scripts/quality-gates.mjs（含 --only 形态）：主循环统一跑它，你并发跑会互撞 worktree 互斥锁令整轮 workflow 失败（2026-12-09 三杀实证）。验证用与失败直接相关的具体检查命令（单测文件级 / 单包 tsc / 具体门脚本）。`,
-          "",
-          "要求：",
-          "1. 修复上述失败门的全部问题，只改与失败直接相关的文件。",
-          `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge gates round ${round}"。`,
-          "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
-          "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-          `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
-          "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
-        ].join("\n"),
-      );
-      log(`[gates] 第 ${round} 轮 gate fixer 回复（末 20 行）：\n${tailLines(typeof reply === "string" ? reply : "", 20)}`);
-      const dirt = await dirtyFiles();
-      if (dirt.length > 0) {
-        // 脏区降级（改造点 3）：交统一提交 agent 三分类处置一笔 residual commit；三分类全部
-        // 失败才按现行语义终止（有界罕见路径）
-        const uc = await runUnifiedCommit([{ group: "gates-residual", files: dirt, message: "fix: dev-merge gates residual" }], round, { tag: "gates" });
-        if (uc.blocked.length > 0) {
-          throw new Error(
-            `gate fixer 返回后的残留改动统一提交处置后仍失败：\n${uc.blocked.map((b) => `${b.group}: ${tailLines(b.error, 3)}`).join("\n")}\n残留文件：\n${dirt.join("\n")}\n人工检查后显式路径 commit 或还原，再重新发起本 workflow`,
-          );
-        }
-        log(`[gates] 第 ${round} 轮 gate fixer 残留 ${dirt.length} 文件经统一提交 agent 三分类处置入库`);
-      }
-      // 机械防放宽（F5'.1）：fixer 残留已统一提交入库，核查本区间提交是否触及快照
-      //（触及即本 workflow 失败；本 workflow 发起前预检保证干净区，无「残留不提交」通道，
-      // 提交区间核查全覆盖；工作区通道由发起前预检承担）
-      await guardGrowthSnapshotCommits(beforeSha);
-    }
-    if (gatesStatus === null) {
-      throw new Error(
-        [
-          `quality-gates 经 ${MAX_GATE_ROUNDS} 轮修复子循环仍未通过。历轮摘要：${roundFailGateNames.join("；")}。`,
-          `末轮失败明细（按门分组）：`,
-          lastSummary,
-          `人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`,
-        ].join("\n"),
-      );
-    }
-    log(`[gates] quality-gates 全绿（base=${base}）`);
 
     // pi extension 启动冒烟（dev-merge SKILL 1.6 同款门禁）：本 worktree 全部 extension 源码
     // 入口经 pi 真实加载一遍（--mode rpc + stdin EOF，零 LLM 调用），抓 main 声明指向缺失
@@ -1546,7 +1395,7 @@ async function main(): Promise<Record<string, unknown>> {
     if (!(await existsViaNode(CHANGESET_SCRIPT))) {
       disclosures.push({ item: "changeset-check", reason: "changeset-check 脚本不存在（该分支未含 U1 commit），本轮跳过 changeset 检查并披露" });
       log(`[gates] changeset-check 脚本不存在（该分支未含 U1 commit），本轮跳过 changeset 检查并披露`);
-      return;
+      // 脚本缺失 = 披露跳过（不 return：后置的 quality-gates 重门仍须执行）
     }
     // WARN → 「检查 → 起草 agent 修复 → 重跑检查」循环（与上方 gates 修复子循环同构：末轮
     // 只检查不修复）。收敛出口有两个：status 过关；或剩余 missing 全部已有跳过裁决——
@@ -1564,17 +1413,36 @@ async function main(): Promise<Record<string, unknown>> {
       "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。",
     );
     for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
-      const cs = await runSh("node", [CHANGESET_SCRIPT, "--json"]);
-      if (cs.exitCode !== 0) {
+      // --base 显式透传（与 SKILL.md「changeset-check 按 base 增量」一致）：漏传时脚本自身回退
+      // merge-base(github/main, HEAD)，与 gates 阶段已校验的 base 口径分叉
+      const cs = await runSh("node", [CHANGESET_SCRIPT, "--base", base, "--json"]);
+      if (cs.exitCode === 2) {
+        throw new Error(`changeset-check exit 2（用法/环境错误，不自动重试）：\n${tailLines(`${cs.stderr}\n${cs.stdout}`, 15)}\n按输出处置后重新发起本 workflow`);
+      }
+      if (cs.exitCode !== 0 && cs.exitCode !== 1) {
         throw new Error(`changeset-check exit ${cs.exitCode}（工具错误）：\n${tailLines(`${cs.stderr}\n${cs.stdout}`, 15)}\n按输出处置后重新发起本 workflow`);
       }
-      let csJson: { status?: string; missing?: unknown; lines?: unknown };
+      let csJson: { status?: string; missing?: unknown; lines?: unknown; unversionable?: unknown };
       try {
         csJson = JSON.parse(cs.stdout) as typeof csJson;
       } catch {
         throw new Error(`changeset-check --json 输出解析失败：${tailLines(cs.stdout, 10)}`);
       }
       const csStatus = csJson.status ?? "skip";
+      // exit 1 + status=fail = .changeset/ 声明了 private/ignore 包（无效声明，阻断）——这是可修复的内容错误，
+      // 不是工具错误：交起草 agent 按 lines 删改无效声明，与缺 changeset 走同一修复子循环（SKILL.md 契约）。
+      if (cs.exitCode === 1 && csStatus === "fail") {
+        const badFiles = (Array.isArray(csJson.unversionable) ? csJson.unversionable : [])
+          .map((u) => (u && typeof u === "object" && typeof (u as { file?: unknown }).file === "string" ? (u as { file: string }).file : ""))
+          .filter(Boolean);
+        csRoundMissing.push(`第 ${round} 轮 无效声明：${badFiles.join("、") || "（见 lines）"}`);
+        if (round === MAX_GATE_ROUNDS) break;
+        await agent(
+          "dmg-changeset-draft",
+          `workflow dev-merge-gates changeset 无效声明修复第 ${round} 轮：以下 .changeset/*.md 声明了 private/ignore 包（${badFiles.join("、") || "见下方 lines"}），changeset-check 按 Gate-1a.5 判 fail 阻断。\n脚本输出（权威）：\n${wrapUntrusted(strArr(csJson.lines).join("\n"))}\n\n处置：逐文件核对声明包是否在 scripts/changeset-versionable.mjs 的可发布集合内——不可发布则删除该包声明（文件只剩无效声明时整文件删除）；确属可发布但漏登记则按 Gate-1a.5 流程处理。写完自行 commit：git add <显式路径> && git commit -m "chore: drop unversionable changeset declarations"。禁止 git add -A。返回严格 JSON：{ "action": "drop"|"fixed", "files": [改动的 .changeset 路径] }`,
+        );
+        continue;
+      }
       if (csStatus !== "warn") {
         csSettled = true;
         csSettledStatus = csStatus;
@@ -1670,6 +1538,145 @@ async function main(): Promise<Record<string, unknown>> {
     if (csDraftedFiles.length > 0 || csSkipReasons.length > 0) {
       log(`[gates] changeset WARN 处置完成：action=${csDraftedFiles.length > 0 ? "draft" : "no-release"}${csDraftedFiles.length > 0 ? ` files=${csDraftedFiles.join("、")}` : ` 跳过理由 ${csSkipReasons.length} 条`}`);
     }
+
+    // 质量门聚合（--json：失败摘要按门组装——每个 FAIL 门一行状态 + detail 每门独立
+    // 截断（test-growth 保留 1000 行，其余 30 行），全部 FAIL 门可见；exit 2 的 error 按 message/missing/recover/detail
+    // 分离呈报，detail 单独截断不与头部共用尾部窗口）：FAIL → fixer 修复重跑 ≤3 轮
+    // （fixer 自行显式路径 commit，修完 porcelain 验证止损）
+    let lastSummary = "";
+    const roundFailGateNames: string[] = [];
+    for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
+      // timeoutMs 必设：quality-gates 全量（typecheck 三处 + 增量 coverage + metrics）
+      // 真机耗时在分钟级，300s 默认上限会把正常执行误判为超时拒绝（连续两跑实证）
+      const last = await runSh("node", [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"], { timeoutMs: 1_800_000 });
+      const lastJson = parseGatesJson(last.stdout);
+      // test-growth 独立消费（P1-7/P1-8 修补）：needs-human 短路先于一切 exit 码分支——
+      // 混合失败轮里只要 test-growth 标需人工裁决，整轮即短路交人工（不烧 fixer 轮）
+      const growth0 = growthGateRecord(lastJson);
+      if (growth0 !== null && growth0.status === "FAIL" && growthDetailNeedsHuman(growth0.detail)) {
+        throw growthNeedsHumanError(growth0.detail);
+      }
+      if (last.exitCode === 0) {
+        // exit 0 = 无 FAIL 门；test-growth 的 SKIP 计在其中（SKIP 不计 FAIL 但也不是 PASS）——
+        // PASS / 无记录（旧版脚本）直接收；SKIP 定向复跑一次（--only test-growth），仍 SKIP =
+        // 门未执行独立披露，复跑转 FAIL 转下方修复分支
+        const rec = growthGateRecord(lastJson);
+        if (rec === null) {
+          disclosures.push({ item: "test-growth", reason: "quality-gates 输出无 test-growth 门记录（旧版脚本未含门接线），增长快照门未执行——不当 PASS 处理并披露" });
+          log("[gates] test-growth 门记录缺失（旧版脚本），门未执行——独立披露");
+          gatesStatus = "pass";
+          break;
+        }
+        if (rec.status === "PASS") {
+          gatesStatus = "pass";
+          break;
+        }
+        if (rec.status === "SKIP") {
+          // SKIP = 门未执行（快照缺失 / 未校准 / 机器型号不符等静态前置不满足），不是 PASS、不是瞬时态：
+          // v3 CPU 口径已退役负载型 SKIP，自动复跑一次没有任何语义收益（ADR-0122 ⑦ 内核不建自动重试）。
+          // 独立披露、其余门全绿照常放行——修复运行条件（补快照 / 校准轮）或经校准轮登记基线由人裁决。
+          disclosures.push({
+            item: "test-growth",
+            reason: `增长快照门未执行（SKIP：${tailLines(nonEmptyStr(rec.detail) || "（无 detail）", 2)}）——不当 PASS 处理，按披露原因修复运行条件（补快照 / 校准轮）或经校准轮登记基线（见 dev-merge SKILL「增长快照门禁」节）`,
+          });
+          log("[gates] test-growth SKIP → 门未执行，独立披露（其余门全绿照常放行；不自动复跑）");
+          gatesStatus = "pass";
+          break;
+        } else {
+          // 契约外形态（exit 0 与 FAIL 记录并存——脚本语义违约）：fail-safe 按失败处置
+          lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
+          roundFailGateNames.push(`第 ${round} 轮 FAIL 门：test-growth（exit 0 与 FAIL 记录并存，脚本语义违约）`);
+        }
+      } else if (last.exitCode === 2) {
+        const err = lastJson?.error ?? null;
+        // 锁冲突判定 = 结构化字段（quality-gates exit 2 的 error.lockConflict），不对文本做证据搜索。
+        // 同 worktree 存在多个合法 quality-gates 入口（主循环 / fixer 验证 / 主会话手动），锁语义 =
+        // 撞活锁立即冲突退出（时间机制删除裁决，无等待窗）。
+        // 锁冲突一次上报即止（ADR-0122 ⑦ 内核不建自动重试）：旧形态无间隔重试 5 次（每次 = gates 启动 +
+        // 撞锁退出的秒级耗时），既拿不到锁也遮蔽持锁方信息，还诱发手写 sleep 抢锁。持锁方详情由
+        // quality-gates 的 error.lockOwner 自报（pid/started/command），调用方据此排期或确认孤儿后精准终止。
+        if (err?.lockConflict === true) {
+          const owner = err.lockOwner as { pid?: unknown; started?: unknown; command?: unknown } | undefined;
+          const ownerText = owner ? `pid=${String(owner.pid ?? "?")} started=${String(owner.started ?? "?")} command=${String(owner.command ?? "（未记录）")}` : "（门脚本未报持锁方详情）";
+          throw new Error(
+            `[gates] quality-gates 锁冲突：另一会话正持本 worktree 的门禁锁（${ownerText}）。恢复：等该会话的门禁完成通知后重新发起；确认属孤儿后按 pid 精准终止再发起——不自动重试、不盲等`,
+          );
+        }
+        throw new Error(
+          [
+            `quality-gates exit 2（用法/环境错误，不自动重试）：`,
+            err && nonEmptyStr(err.message) !== "" ? String(err.message) : `（无 error.message，回退原始输出末 15 行）\n${tailLines(`${last.stderr}\n${last.stdout}`, 15)}`,
+            err && strArr(err.missing).length > 0 ? `缺失：\n${strArr(err.missing).map((m) => `  ${m}`).join("\n")}` : "",
+            err && nonEmptyStr(err.recover) !== "" ? `恢复：${String(err.recover)}` : "",
+            err && nonEmptyStr(err.detail) !== "" ? `detail：\n${tailLines(String(err.detail), 30)}` : "",
+            `按上述指明的缺失路径/恢复动作处置（py 实体缺失恢复通道 = refs/skills-snapshot 备份 ref），处理后重新发起本 workflow`,
+          ]
+            .filter((l) => l !== "")
+            .join("\n"),
+        );
+      } else {
+        lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
+        roundFailGateNames.push(`第 ${round} 轮 FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
+      }
+      // runner 环境态失败短路（先于 fixer 派发，含最后一轮）：test 门 detail 含 run-unit-tests
+      // 环境态特征行 = 失败主体在 runner 层，fixer 修代码无意义或被禁止——同 test-growth
+      // needs-human 同款整轮短路交人工，不烧 fixer 轮。
+      const envGate = runnerEnvFailGate(lastJson);
+      if (envGate !== null) {
+        throw runnerEnvNeedsHumanError(envGate, nonEmptyStr(failGateRecords(lastJson).find((g) => String(g.name ?? "?") === envGate)?.detail));
+      }
+      if (round === MAX_GATE_ROUNDS) break;
+      // 机械防放宽基线：fixer 发起前锁 HEAD（残留统一提交入库后核查区间内快照提交）
+      const beforeSha = await headShaNow();
+      const fixer = agent(
+        `dmg-gate-fix-r${round}`,
+        "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。",
+      );
+      const reply = await fixer.ask<string>(
+        [
+          `workflow dev-merge-gates 第 ${round} 轮质量门失败（quality-gates --side dev-merge，base=${base}），失败门与详情（每门 detail 已截断）：`,
+          lastSummary,
+          "",
+          `禁止运行 scripts/quality-gates.mjs（含 --only 形态）：主循环统一跑它，你并发跑会互撞 worktree 互斥锁令整轮 workflow 失败（2026-12-09 三杀实证）。验证用与失败直接相关的具体检查命令（单测文件级 / 单包 tsc / 具体门脚本）。`,
+          "",
+          "要求：",
+          "1. 修复上述失败门的全部问题，只改与失败直接相关的文件。",
+          `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge gates round ${round}"。`,
+          "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
+          "4. 修不完的部分在回复中明确说明，不要静默跳过。",
+          `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+          "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
+        ].join("\n"),
+      );
+      log(`[gates] 第 ${round} 轮 gate fixer 回复（末 20 行）：\n${tailLines(typeof reply === "string" ? reply : "", 20)}`);
+      const dirt = await dirtyFiles();
+      if (dirt.length > 0) {
+        // 脏区降级（改造点 3）：交统一提交 agent 三分类处置一笔 residual commit；三分类全部
+        // 失败才按现行语义终止（有界罕见路径）
+        const uc = await runUnifiedCommit([{ group: "gates-residual", files: dirt, message: "fix: dev-merge gates residual" }], round, { tag: "gates" });
+        if (uc.blocked.length > 0) {
+          throw new Error(
+            `gate fixer 返回后的残留改动统一提交处置后仍失败：\n${uc.blocked.map((b) => `${b.group}: ${tailLines(b.error, 3)}`).join("\n")}\n残留文件：\n${dirt.join("\n")}\n人工检查后显式路径 commit 或还原，再重新发起本 workflow`,
+          );
+        }
+        log(`[gates] 第 ${round} 轮 gate fixer 残留 ${dirt.length} 文件经统一提交 agent 三分类处置入库`);
+      }
+      // 机械防放宽（F5'.1）：fixer 残留已统一提交入库，核查本区间提交是否触及快照
+      //（触及即本 workflow 失败；本 workflow 发起前预检保证干净区，无「残留不提交」通道，
+      // 提交区间核查全覆盖；工作区通道由发起前预检承担）
+      await guardGrowthSnapshotCommits(beforeSha);
+    }
+    if (gatesStatus === null) {
+      throw new Error(
+        [
+          `quality-gates 经 ${MAX_GATE_ROUNDS} 轮修复子循环仍未通过。历轮摘要：${roundFailGateNames.join("；")}。`,
+          `末轮失败明细（按门分组）：`,
+          lastSummary,
+          `人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`,
+        ].join("\n"),
+      );
+    }
+    log(`[gates] quality-gates 全绿（base=${base}）`);
   });
 
   // ════════════ step 2：branch-review（分支横切审查 3+3 维） ════════════

@@ -35,7 +35,7 @@ test("B-1 观测层 hash 不一致 → setup-failure 终止 + 恢复动作披露
   const { runProduct } = await import("./helpers/run-product.mjs");
   await assert.rejects(
     () => runProduct(PRL_ZCODE, "zcode", {
-      args: {},
+      args: { base: "main" },
       agent: async () => ({ error: "selftest-mock" }),
       world: { run: makeMockWorldRun([], { obsLayerHash: DRIFT_HASH }) },
       files: { read: async () => { throw new Error("x"); } },
@@ -82,7 +82,7 @@ test("D-1 dev-merge-gates worktree 探针 missing → 同款拒启（zcode mock 
   const { runProduct } = await import("./helpers/run-product.mjs");
   await assert.rejects(
     () => runProduct(DMG_ZCODE, "zcode", {
-      args: { worktree: "/tmp/wf-guards-dmg-no-such" },
+      args: { worktree: "/tmp/wf-guards-dmg-no-such", base: "main" },
       agent: async () => ({ error: "selftest-mock" }),
       world: { run: makeMockWorldRun([], { obsLayerHash: DMG_HASH, wtShape: "missing" }) },
       files: { read: async () => { throw new Error("x"); } },
@@ -97,7 +97,7 @@ test("git 根解析失败 + 未传 worktree → 新归因文案（宿主目录�
   const { runProduct } = await import("./helpers/run-product.mjs");
   await assert.rejects(
     () => runProduct(PRL_ZCODE, "zcode", {
-      args: {},
+      args: { base: "main" },
       agent: async () => ({ error: "selftest-mock" }),
       world: { run: makeMockWorldRun([], { obsLayerHash: PRL_HASH, gitTopLevelStderr: NOT_A_REPO_STDERR }) },
       files: { read: async () => { throw new Error("x"); } },
@@ -110,7 +110,7 @@ test("git 根解析失败 + 已传 worktree → 现行通用文案（拆分条�
   const { runProduct } = await import("./helpers/run-product.mjs");
   await assert.rejects(
     () => runProduct(PRL_ZCODE, "zcode", {
-      args: { worktree: "/tmp/wf-guards-wt" },
+      args: { worktree: "/tmp/wf-guards-wt", base: "main" },
       agent: async () => ({ error: "selftest-mock" }),
       world: { run: makeMockWorldRun([], { obsLayerHash: PRL_HASH, wtShape: "dir", gitTopLevelStderr: NOT_A_REPO_STDERR }) },
       files: { read: async () => { throw new Error("x"); } },

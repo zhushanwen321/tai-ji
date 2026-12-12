@@ -77,7 +77,9 @@ test("结构接线：三特征正则 + 短路调用点先于 fixer 派发且含�
   assert.ok(shortCircuit > 0, "单源缺短路调用点");
   assert.ok(fixerDispatch > shortCircuit, "短路必须先于 gate fixer 派发（不烧 fixer 轮）");
   // 最后一轮覆盖：短路检查必须位于每轮 break 之前（循环内、break 语句之前）
-  const loopSlice = src.slice(src.indexOf("for (let round = 1; round <= MAX_GATE_ROUNDS; round++)"), src.indexOf("// 机械防放宽基线：fixer 发起前锁 HEAD"));
+  // gates step 内有三个 MAX_GATE_ROUNDS 循环（smoke / changeset / quality-gates，Cheap-First 序），
+  // 定位 quality-gates 那一个：以 GATES_SCRIPT 全量调用为锚，而不是第一个 for
+  const loopSlice = src.slice(src.lastIndexOf("for (let round = 1; round <= MAX_GATE_ROUNDS; round++)", src.indexOf('[GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"]')), src.indexOf("// 机械防放宽基线：fixer 发起前锁 HEAD"));
   const breakAt = loopSlice.indexOf("if (round === MAX_GATE_ROUNDS) break;");
   const envAt = loopSlice.indexOf("const envGate = runnerEnvFailGate(lastJson)");
   assert.ok(breakAt > envAt && envAt > 0, "短路检查必须在 MAX_GATE_ROUNDS break 之前（最后一轮 FAIL 也短路）");
