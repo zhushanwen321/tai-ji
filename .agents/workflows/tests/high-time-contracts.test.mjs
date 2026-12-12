@@ -60,7 +60,9 @@ test("Cheap-First（gates step 内）：存在性检查 → pi-extension-smoke �
     exists: g.indexOf("existsViaNode(GATES_SCRIPT)"),
     smoke: g.indexOf('[SMOKE_SCRIPT, "--json"]'),
     changeset: g.indexOf('[CHANGESET_SCRIPT, "--base", base, "--json"]'),
-    quality: g.indexOf('[GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"], { timeoutMs: 1_800_000 }'),
+    // 定向复跑（P1-1 ②）接入后 quality-gates 调用为三元双分支形态：锚取全量分支的
+    // 显式 --base --json 形态（timeoutMs 语义由 high-time-only-rerun.test 锁定）
+    quality: g.indexOf('[GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"]'),
   };
   for (const [k, v] of Object.entries(at)) assert.ok(v > 0, `gates step 缺 ${k} 调用`);
   assert.ok(at.exists < at.smoke, "存在性检查先于 smoke");

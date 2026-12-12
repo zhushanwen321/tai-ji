@@ -587,7 +587,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-8784b52b"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-f4fb0c02"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -995,29 +995,96 @@ async function step(id, fn) {
         return null;
     }
 }
+// ── 定向复跑（P1-1 ②）：修复子循环复跑轮经 gate-scope-map 计算 --only 门集 ──
+// 与 dev-merge-gates 同款决策两源各自实现（src/ 下无共享模块承载，改任一侧须同步对侧）。
+// prl 侧消费面 = final-gates 重门闭包，可裁门 = metrics / test-growth 两个：
+// - coverage 恒跑：pr-pre-merge.sh --test-result 开头校验 coverage.json 的 base+headCommit
+//   双锚（HEAD 前移后产物必须 fresh），裁 coverage 必致 premerge exit 2 被误判工具错误；
+// - typecheck/lint 面在 pr-pre-merge.sh（无 --only 定向形态），static-gate 与 final-gates
+//   静态门不接入本机制（恒全量）；
+// - gate-suite 不接入：其绿锚（GATE_SUITE_RESULT.headCommit）会把裁剪轮收敛写成全量绿，
+//   final-gates 复用锚后读陈旧 coverage.json 触发同一双锚误判。
+const GATE_SCOPE_MAP_SCRIPT = "scripts/gate-scope-map.mjs";
+// gate-scope-map 输出的全量集（GATES 升序 join）——「定向集 = 全量集」只做串比较，
+// 不在调用方重复维护值域表（值域单源在 gate-scope-map.mjs）
+const ALL_GROUPS_TEXT = "coverage,metrics,test,test-growth,typecheck";
+/** 复跑轮 --only 决策：only = null 表示全量。fromSha = 上一轮 fixer 提交前 HEAD。
+ *  调用失败（非零退出）/ 映射外 / 解析失败 / 空集 / 等于全量集一律保守回退全量并记一行
+ *  披露，不中断流程（空集不传 --only：与 dev-merge-gates 同语义，门禁面必须有一轮判定）。 */
+async function resolveGateOnlyScope(failedGroups, fromSha, base) {
+    if (fromSha === null || fromSha === "")
+        return { only: null, text: "全量" };
+    const r = await runNode([GATE_SCOPE_MAP_SCRIPT, "--failed", failedGroups.join(","), "--from-sha", fromSha, "--base", base, "--json"]);
+    const fallback = (why) => {
+        log(`[gate-fix] gate-scope-map 定向复跑决策回退全量：${why}——保守全量重跑（宁多跑不漏判）`);
+        return { only: null, text: `全量（gate-scope-map 回退：${why}）` };
+    };
+    if (r.exitCode !== 0)
+        return fallback(`exit ${r.exitCode}：${tailLines(`${r.stderr}\n${r.stdout}`, 3)}`);
+    let parsed;
+    try {
+        parsed = JSON.parse(r.stdout);
+    }
+    catch {
+        parsed = null;
+    }
+    const onlyRaw = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.only : null;
+    if (!Array.isArray(onlyRaw))
+        return fallback("输出 JSON 不可解析或缺 only 字段");
+    const only = onlyRaw.filter((g) => typeof g === "string");
+    const joined = [...new Set(only)].sort().join(",");
+    if (joined.length === 0)
+        return { only: null, text: "全量（fixer 改动零门命中，无门可定向）" };
+    if (joined === ALL_GROUPS_TEXT)
+        return { only: null, text: "全量（定向集 = 全部门组）" };
+    return { only: joined.split(","), text: `定向复跑 --only ${joined}` };
+}
 // ── gate 修复子循环（同 zsw 版 gateFixLoop：3 轮上限；exit 2 工具错误不重试；
 //    失败轮派 fix agent 修完自行 commit；agent 返回后若有未提交改动只记 log——
 //    轻量裁决不停机，残留随终态清扫统一提交） ──
-async function gateFixLoop(stepId, gateName, runGate, onPass, extraFixContext) {
+// 定向复跑（P1-1 ②）：runGate 接收 { round, only }（only = null 恒全量）；调用点经
+// onlyScope 参数声明 base 才启用——round>1 时经 resolveGateOnlyScope 决策本轮口径。
+// runGate 返回扩展可选 failedGates（本轮 FAIL 的门组名，供下一轮 --failed 入参）。
+async function gateFixLoop(stepId, gateName, runGate, onPass, extraFixContext, onlyScope) {
     let last = null;
+    // 定向复跑状态：failGroups = 上一轮 FAIL 门组名；fixFromSha = 上一轮 fixer 提交前
+    // HEAD（gate-scope-map 的 --from-sha，其 fromSha..HEAD diff 即 fixer 实际落盘改动）；
+    // lastScopeText 供轮次耗尽终态文案标注末轮口径。onlyScope 未传 = 调用点门命令无定向
+    // 形态，恒全量且不调 gate-scope-map（不白算不消费的决策）
+    let failGroups = [];
+    let fixFromSha = null;
+    let lastScopeText = "全量";
     for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
-        last = await runGate();
+        let only = null;
+        let scopeText = "全量";
+        if (onlyScope !== undefined && round > 1) {
+            const scope = await resolveGateOnlyScope(failGroups, fixFromSha, onlyScope.base);
+            only = scope.only;
+            scopeText = scope.text;
+        }
+        lastScopeText = scopeText;
+        log(`[gate-fix:${stepId}] 第 ${round} 轮复跑口径：${scopeText}`);
+        last = await runGate({ round, only });
         if (last.exitCode === 0)
             return onPass(last);
         if (last.exitCode === 2) {
             throw new Error(`gate ${gateName} exit 2（工具错误，不自动重试）：\n${tailLines(`${last.stderr}\n${last.stdout}`, 15)}\n按脚本输出指引处理（多为配置漂移/记账未完成，需人看）`);
         }
+        // 下一轮定向复跑输入：runGate 自报的本轮 FAIL 门组名（未报 = 空集，gate-scope-map
+        // 按 fixer 改动路径单独判定）
+        failGroups = Array.isArray(last.failedGates) ? last.failedGates.filter((g) => typeof g === "string") : [];
         if (round === MAX_GATE_ROUNDS)
             break;
         // 机械防放宽基线：修复 agent 发起前锁 HEAD（同 gate-suite 双通道核查，函数声明在
         // gate-suite 辅助块——运行时引用经提升，模块序无关）
         const beforeSha = await headShaNow();
+        fixFromSha = beforeSha;
         // 链式调用（非 const 初始化器形态）：编译器静态分析只对链式 agent() 提取模板名做
         // GUI 显示，const 赋值形态会把显示名顶成变量名；此处每轮新建单次 ask，无引用复用，
         // 链式语义等价
         const ctxTxt = extraFixContext ? `\n\n${await extraFixContext()}` : "";
         await agent(`gate-fix-${stepId}-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。").ask([
-            `workflow step "${stepId}" 第 ${round} 轮验证失败（gate：${gateName}），输出摘要（末 60 行）：`,
+            `workflow step "${stepId}" 第 ${round} 轮验证失败（gate：${gateName}，复跑口径：${scopeText}），输出摘要（末 60 行）：`,
             tailLines(`${last.stderr}\n${last.stdout}`, 60),
             "",
             "要求：",
@@ -1035,7 +1102,7 @@ async function gateFixLoop(stepId, gateName, runGate, onPass, extraFixContext) {
         // 机械防放宽（F5'.1）：快照被触及（工作区脏改动或本区间提交）即本 workflow 失败
         await guardGrowthSnapshot(beforeSha);
     }
-    throw new Error(`${gateName} 经 ${MAX_GATE_ROUNDS} 轮修复子循环仍未通过。最后一轮输出摘要：\n${tailLines(`${last?.stderr ?? ""}\n${last?.stdout ?? ""}`, 15)}\n人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`);
+    throw new Error(`${gateName} 经 ${MAX_GATE_ROUNDS} 轮修复子循环仍未通过（末轮复跑口径：${lastScopeText}）。最后一轮输出摘要：\n${tailLines(`${last?.stderr ?? ""}\n${last?.stdout ?? ""}`, 15)}\n人工修复并 commit 后重新发起本 workflow（gate 面对已 commit 的改动正常判定）`);
 }
 function dimensionName(mdPath) {
     const file = mdPath.split("/").pop() ?? mdPath;
@@ -2107,6 +2174,8 @@ let changesetWarn = false;
 let changesetWarnDetail = "";
 let staticGateSkipped = false;
 await step("static-gate", async () => {
+    // 不接入定向复跑（P1-1 ②）：本门命令 pr-pre-merge.sh 无 --only 形态，且门面含 lint
+    //（组名域外）——gate-scope-map 的组名域对 lint 无覆盖，裁剪会漏判，恒全量
     const out = await gateFixLoop("static-gate", "pr-pre-merge.sh --skip-tests", () => runSh("bash", ["scripts/pr-pre-merge.sh", "--skip-tests", "--quiet"], { timeoutMs: 7_200_000 }), (res) => res);
     // changeset 复核信号（2026-11-04 切结构化载体）：从 pre-merge 落盘的
     // premerge-result.json changeset 字段读（status + missing 包清单），旧「stdout
@@ -2638,6 +2707,9 @@ await step("gate-suite", async () => {
         log("[gate-suite] test-growth 门脚本不存在（旧分支），跳过并披露");
     }
     for (let round = 1; round <= GATE_SUITE_ROUNDS; round++) {
+        // 不接入定向复跑（P1-1 ②）：coverage 在本循环不可裁——收敛出口写 gate-suite 绿锚
+        //（GATE_SUITE_RESULT.headCommit），裁剪轮收敛会把锚写成全量绿，final-gates 复用锚后
+        // 读陈旧 coverage.json 触发 pr-pre-merge 双锚误判；metrics 消费同产物连带恒跑
         // 两道都跑完才进修复判定（聚合面完整：coverage 失败不阻塞 metrics 的诊断信息；
         // coverage exit 2 工具错误时跳过 metrics，直接走工具错误分支）
         const cov = await runGateCapped("coverage", ["python3", ".agents/skills/pr-cr-fix/scripts/coverage-gate.py", "--base", base, ...extra]);
@@ -2896,9 +2968,20 @@ await step("final-gates", async () => {
     // 修一个类型错后再付一遍。独立小循环：红即进 fixer，绿才进重门循环；清扫/sweep 不在此处
     //（sweep 归终态，位置不变——本门前置的是门本身，不是清扫）。
     if ((await existsViaNode("scripts/pr-pre-merge.sh"))) {
+        // 不接入定向复跑（P1-1 ②）：同 static-gate——pr-pre-merge.sh 无 --only 形态且门面含
+        // lint（组名域外），恒全量
         await gateFixLoop("final-gates", "final-gates 静态门（pr-pre-merge.sh --skip-tests：typecheck + lint）", async () => runGateCapped("premerge-static-final", ["bash", "scripts/pr-pre-merge.sh", "--skip-tests", "--base", base, "--quiet"]), () => null, async () => "静态门 = 10 处 typecheck + 全仓 lint；修类型/lint 红即可，不要动测试与覆盖率。");
     }
-    const out = await gateFixLoop("final-gates", "final-gates（coverage → metrics → test-growth → pr-pre-merge --test-result，失败从 ① 头部重跑；typecheck/lint 已由前置静态门兜住）", async () => {
+    // 定向复跑（P1-1 ②）：门沿用标注（onPass 终态日志用），runGate 闭包内按本轮 only 更新
+    let onlyNote = "";
+    const out = await gateFixLoop("final-gates", "final-gates（coverage → metrics → test-growth → pr-pre-merge --test-result，失败从 ① 头部重跑；typecheck/lint 已由前置静态门兜住）", async (ctx) => {
+        const only = ctx.only;
+        // 定向复跑裁剪面 = metrics / test-growth 两门（集外沿用上一轮判定）；coverage 与
+        // pre-merge 恒跑（premerge 注入校验依赖 fresh coverage.json，见
+        // resolveGateOnlyScope 块注释）。only = null（首轮 / 回退）走下方原全序
+        onlyNote = only === null ? "" : `（定向复跑 --only ${only.join(",")}：metrics/test-growth 集外门沿用上一轮判定）`;
+        if (only !== null)
+            log(`[final-gates] ${onlyNote}`);
         // 同 HEAD 读数复用（2026-12-04 用户裁决 C）：gate-suite 绿锚命中（HEAD 未变）时
         // coverage/metrics 读数直接复用，不重跑插桩全量。锚缺失 / HEAD 已前移（cr-fix、
         // simplify、清扫落了提交）/ 读回判定非 pass → 原路径重跑。test-growth 与
@@ -2916,7 +2999,7 @@ await step("final-gates", async () => {
                         throw growthNeedsHumanError(growth);
                     lastGrowth = growth;
                     if (growth.state === "fail") {
-                        return { exitCode: 1, stdout: `[test-growth] ${growth.detail}`, stderr: "" };
+                        return { exitCode: 1, stdout: `[test-growth] ${growth.detail}`, stderr: "", failedGates: ["test-growth"] };
                     }
                 }
                 // 注入值恒 PASS：复用前提 = coverage/metrics 判定 pass（上方短路），HEAD 未变
@@ -2926,25 +3009,33 @@ await step("final-gates", async () => {
                     exitCode: pre.exitCode,
                     stdout: `[final-gates] coverage/metrics 复用 gate-suite 绿锚（未重跑）\n${pre.stdout}`,
                     stderr: pre.stderr,
+                    failedGates: pre.exitCode === 1 ? [] : undefined,
                 };
             }
             log("[final-gates] gate-suite 绿锚在但读回判定非 pass——按原路径重跑插桩全量");
         }
         const cov = await runGateCapped("coverage-final", ["python3", ".agents/skills/pr-cr-fix/scripts/coverage-gate.py", "--base", base, ...extra]);
         if (cov.exitCode !== 0)
-            return cov;
-        const met = await runGateCapped("metrics-final", ["python3", ".agents/skills/pr-cr-fix/scripts/metrics-gate.py", "--base", base]);
-        if (met.exitCode !== 0) {
-            return { exitCode: met.exitCode, stdout: `${cov.stdout}\n${met.stdout}`, stderr: met.stderr };
+            return { ...cov, failedGates: ["coverage"] };
+        // metrics 裁剪：不在本轮 --only 集（集外门）时沿用上一轮 metrics.json 判定——
+        // 上一轮 metrics FAIL 必入 failedGates，下一轮 only 必含 metrics，不会带病沿用
+        const met = only === null || only.includes("metrics")
+            ? await runGateCapped("metrics-final", ["python3", ".agents/skills/pr-cr-fix/scripts/metrics-gate.py", "--base", base])
+            : null;
+        if (met !== null && met.exitCode !== 0) {
+            return { exitCode: met.exitCode, stdout: `${cov.stdout}\n${met.stdout}`, stderr: met.stderr, failedGates: ["metrics"] };
         }
-        if (growthScriptPresent) {
+        if (growthScriptPresent && (only === null || only.includes("test-growth"))) {
             const growth = await judgeGrowthGate(base);
             if (growth.state === "needs-human")
                 throw growthNeedsHumanError(growth);
             lastGrowth = growth;
             if (growth.state === "fail") {
-                return { exitCode: 1, stdout: `${cov.stdout}\n${met.stdout}\n[test-growth] ${growth.detail}`, stderr: "" };
+                return { exitCode: 1, stdout: `${cov.stdout}\n${met === null ? "" : `${met.stdout}\n`}[test-growth] ${growth.detail}`, stderr: "", failedGates: ["test-growth"] };
             }
+        }
+        else if (only !== null) {
+            log(`[final-gates] test-growth 不在定向复跑集（${only.join(",")}），沿用上一轮判定`);
         }
         lastCovJson = await readCoverageJson();
         // 注入值恒 PASS：coverage 失败在上方短路返回，能走到 pre-merge 时测试必然全绿
@@ -2954,8 +3045,11 @@ await step("final-gates", async () => {
         const pre = await runGateCapped("premerge-final", ["bash", "scripts/pr-pre-merge.sh", "--test-result", "PASS", "--base", base, "--quiet"]);
         return {
             exitCode: pre.exitCode,
-            stdout: `${cov.stdout}\n${met.stdout}\n${pre.stdout}`,
-            stderr: `${cov.stderr}\n${met.stderr}\n${pre.stderr}`,
+            stdout: `${cov.stdout}\n${met === null ? "" : `${met.stdout}\n`}${pre.stdout}`,
+            stderr: `${cov.stderr}\n${met === null ? "" : `${met.stderr}\n`}${pre.stderr}`,
+            // premerge 面含 typecheck/lint/test:runtime 等组名域外检查：FAIL 时不猜组名，
+            // 报空集 = 下一轮 gate-scope-map 按 fixer 改动路径单独判定（保守不漏判）
+            failedGates: pre.exitCode === 1 ? [] : undefined,
         };
     }, async () => {
         const cov = (lastCovJson ??= await readCoverageJson());
@@ -2974,8 +3068,10 @@ await step("final-gates", async () => {
             throw new Error(`final-gates：pre-merge result=${pr.result}（非 PASS，premerge-result.json）`);
         }
         const pct = coveragePctOf(cov);
-        log(`[final-gates] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} premerge=${gates.premerge} test-growth=${gates.testGrowth}`);
-    }, async () => `${await coverageFixContext(false)}${lastGrowth !== null && lastGrowth.state === "fail" ? `\n${growthGateFixContext(lastGrowth)}` : ""}\n注：本 step 四动作（coverage → metrics → test-growth → pre-merge --test-result）每轮从 ① 头部重跑。`);
+        log(`[final-gates] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} premerge=${gates.premerge} test-growth=${gates.testGrowth}${onlyNote}`);
+    }, async () => `${await coverageFixContext(false)}${lastGrowth !== null && lastGrowth.state === "fail" ? `\n${growthGateFixContext(lastGrowth)}` : ""}\n注：本 step 四动作（coverage → metrics → test-growth → pre-merge --test-result）每轮从 ① 头部重跑；定向复跑轮（第 2+ 轮）metrics/test-growth 可能按 --only 集裁剪（沿用上一轮判定），coverage 与 pre-merge 恒跑。`, 
+    // onlyScope 启用定向复跑（P1-1 ②）：base = 本 workflow 强制必填的 base，禁用分支名推断
+    { base });
     void out;
     // 终态清扫前防放宽收尾检查：cr-fix / simplify 等未经 fixer 轮守卫的 agent 残留若触及快照，
     // 在被清扫提交推出前拦截（工作区通道；提交通道由各 fixer 轮的 guardGrowthSnapshot 覆盖）

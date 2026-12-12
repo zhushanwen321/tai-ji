@@ -292,7 +292,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-42823c01"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-b881747d"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -737,6 +737,63 @@ function gatesFailSummary(json: GatesJsonResult | null, raw: string): string {
       return `- ${String(g.name ?? "?")}: FAIL\n${body}`;
     })
     .join("\n");
+}
+
+// ── 定向复跑（P1-1 ②）：修复子循环复跑轮经 gate-scope-map 计算 --only 门集 ──
+// 决策输入 = 上一轮 FAIL 门组名（failGroups）+ fixer 提交前 HEAD（fixFromSha）+ base；
+// 输出 only = null 表示全量（首轮 / 映射外回退 / 调用或解析失败 / 空集 / 等于全量集）。
+// 与 pr-lifecycle 同款机制两源各自实现（src/ 下无共享模块承载，改任一侧须同步对侧）。
+// quality-gates --json 的 gates[].name 是子门形态（typecheck:* / test-suite:* /
+// coverage-gate / coverage-blindspot / metrics-gate / test-growth），而 --failed 只收
+// 组名（gate-scope-map GATES 值域）——归一映射如下；未知门名整体弃用为空集（部分映射
+// 会以偏概全），--failed 空集时 gate-scope-map 只按 fixer 改动路径判定。
+function gateGroupOfFailName(name: string): string | null {
+  if (name.startsWith("typecheck:")) return "typecheck";
+  if (name.startsWith("test-suite:")) return "test";
+  if (name === "coverage-gate" || name === "coverage-blindspot") return "coverage";
+  if (name === "metrics-gate") return "metrics";
+  if (name === "test-growth") return "test-growth";
+  return null;
+}
+/** FAIL 门记录 → --failed 组名集合（升序去重）。 */
+function failGroupsOfJson(json: GatesJsonResult | null): string[] {
+  const groups = new Set<string>();
+  for (const g of failGateRecords(json)) {
+    const grp = gateGroupOfFailName(String(g.name ?? ""));
+    if (grp === null) return [];
+    groups.add(grp);
+  }
+  return [...groups].sort();
+}
+// gate-scope-map 输出的全量集（GATES 升序 join）——「定向集 = 全量集」只做串比较，
+// 不在调用方重复维护值域表（值域单源在 gate-scope-map.mjs）
+const ALL_GROUPS_TEXT = "coverage,metrics,test,test-growth,typecheck";
+/** 复跑轮 --only 决策。调用失败（非零退出）不中断流程：保守回退全量 + 一行披露。 */
+async function resolveOnlyScope(failedGroups: string[], fromSha: string | null, base: string): Promise<{ only: string[] | null; text: string }> {
+  if (fromSha === null || fromSha === "") return { only: null, text: "全量" };
+  const r = await runSh("node", ["scripts/gate-scope-map.mjs", "--failed", failedGroups.join(","), "--from-sha", fromSha, "--base", base, "--json"], { timeoutMs: 120_000 });
+  const fallback = (why: string): { only: string[] | null; text: string } => {
+    disclosures.push({ item: "gates", reason: `gate-scope-map 定向复跑决策回退全量：${why}——保守全量重跑（宁多跑不漏判）` });
+    return { only: null, text: `全量（gate-scope-map 回退：${why}）` };
+  };
+  if (r.exitCode !== 0) return fallback(`exit ${r.exitCode}：${tailLines(`${r.stderr}\n${r.stdout}`, 3)}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(r.stdout);
+  } catch {
+    parsed = null;
+  }
+  const onlyRaw: unknown = isRecord(parsed) ? parsed.only : null;
+  if (!Array.isArray(onlyRaw)) return fallback("输出 JSON 不可解析或缺 only 字段");
+  const only = onlyRaw.filter((g): g is string => typeof g === "string");
+  const joined = [...new Set(only)].sort().join(",");
+  if (joined.length === 0) {
+    // 空集不能传 --only（quality-gates 对空集 exit 2 拒绝，且「无门需跑」不是合法收敛
+    // 形态——门禁面必须有一轮判定），恒回全量
+    return { only: null, text: "全量（fixer 改动零门命中，无门可定向）" };
+  }
+  if (joined === ALL_GROUPS_TEXT) return { only: null, text: "全量（定向集 = 全部门组）" };
+  return { only: joined.split(","), text: `定向复跑 --only ${joined}` };
 }
 
 // ── test-growth 门记录消费（P1-7/P1-8 修补：SKIP 独立披露、needs-human 短路）──
@@ -1545,10 +1602,35 @@ async function main(): Promise<Record<string, unknown>> {
     // （fixer 自行显式路径 commit，修完 porcelain 验证止损）
     let lastSummary = "";
     const roundFailGateNames: string[] = [];
+    // 定向复跑状态（P1-1 ②）：rerunOnly = null 恒表示全量。首轮恒全量；复跑轮经
+    // resolveOnlyScope（gate-scope-map）按上一轮 FAIL 组名 + fixer 提交前 HEAD 决策
+    let rerunOnly: string[] | null = null;
+    let rerunScopeText = "全量";
+    let failGroups: string[] = [];
+    let fixFromSha: string | null = null;
     for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
       // timeoutMs 必设：quality-gates 全量（typecheck 三处 + 增量 coverage + metrics）
-      // 真机耗时在分钟级，300s 默认上限会把正常执行误判为超时拒绝（连续两跑实证）
-      const last = await runSh("node", [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"], { timeoutMs: 1_800_000 });
+      // 真机耗时在分钟级，300s 默认上限会把正常执行误判为超时拒绝（连续两跑实证）。
+      // 复跑口径：round=1 恒全量；round>1 经 gate-scope-map 决策 --only 集。三元两分支
+      // 都显式含 --side/--base/--json（定向只追加 --only，既有参数一个不丢）
+      if (round === 1) {
+        rerunOnly = null;
+        rerunScopeText = "全量";
+      } else {
+        const scope = await resolveOnlyScope(failGroups, fixFromSha, base);
+        rerunOnly = scope.only;
+        rerunScopeText = scope.text;
+        log(`[gates] 第 ${round} 轮复跑口径：${rerunScopeText}`);
+      }
+      // 三元收敛在 runSh 调用行的参数窗口内（workflow-cli-base-contract 锁按调用行 +
+      // 后 3 行识别 quality-gates 调用点并校验 --base 在场）
+      const last = await runSh(
+        "node",
+        rerunOnly === null
+          ? [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--json"]
+          : [GATES_SCRIPT, "--side", "dev-merge", "--base", base, "--only", rerunOnly.join(","), "--json"],
+        { timeoutMs: 1_800_000 },
+      );
       const lastJson = parseGatesJson(last.stdout);
       // test-growth 独立消费（P1-7/P1-8 修补）：needs-human 短路先于一切 exit 码分支——
       // 混合失败轮里只要 test-growth 标需人工裁决，整轮即短路交人工（不烧 fixer 轮）
@@ -1562,6 +1644,15 @@ async function main(): Promise<Record<string, unknown>> {
         // 门未执行独立披露，复跑转 FAIL 转下方修复分支
         const rec = growthGateRecord(lastJson);
         if (rec === null) {
+          if (rerunOnly !== null && !rerunOnly.includes("test-growth")) {
+            // 定向复跑未选 test-growth：门记录缺失是定向口径的预期形态（上一轮已判、
+            // fixer 改动经 gate-scope-map 判定不影响该门），非旧版脚本——不伪造门读数，
+            // 披露沿用上轮判定后照常收敛
+            disclosures.push({ item: "test-growth", reason: `定向复跑（${rerunScopeText}）未选 test-growth，门未在本轮执行——沿用上一轮判定` });
+            log("[gates] test-growth 不在本轮定向复跑集，沿用上一轮判定");
+            gatesStatus = "pass";
+            break;
+          }
           disclosures.push({ item: "test-growth", reason: "quality-gates 输出无 test-growth 门记录（旧版脚本未含门接线），增长快照门未执行——不当 PASS 处理并披露" });
           log("[gates] test-growth 门记录缺失（旧版脚本），门未执行——独立披露");
           gatesStatus = "pass";
@@ -1585,7 +1676,7 @@ async function main(): Promise<Record<string, unknown>> {
         } else {
           // 契约外形态（exit 0 与 FAIL 记录并存——脚本语义违约）：fail-safe 按失败处置
           lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
-          roundFailGateNames.push(`第 ${round} 轮 FAIL 门：test-growth（exit 0 与 FAIL 记录并存，脚本语义违约）`);
+          roundFailGateNames.push(`第 ${round} 轮（复跑口径：${rerunScopeText}）FAIL 门：test-growth（exit 0 与 FAIL 记录并存，脚本语义违约）`);
         }
       } else if (last.exitCode === 2) {
         const err = lastJson?.error ?? null;
@@ -1616,7 +1707,7 @@ async function main(): Promise<Record<string, unknown>> {
         );
       } else {
         lastSummary = gatesFailSummary(lastJson, `${last.stderr}\n${last.stdout}`);
-        roundFailGateNames.push(`第 ${round} 轮 FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
+        roundFailGateNames.push(`第 ${round} 轮（复跑口径：${rerunScopeText}）FAIL 门：${failGateRecords(lastJson).map((g) => String(g.name ?? "?")).join("、") || "（解析失败）"}`);
       }
       // runner 环境态失败短路（先于 fixer 派发，含最后一轮）：test 门 detail 含 run-unit-tests
       // 环境态特征行 = 失败主体在 runner 层，fixer 修代码无意义或被禁止——同 test-growth
@@ -1626,8 +1717,14 @@ async function main(): Promise<Record<string, unknown>> {
         throw runnerEnvNeedsHumanError(envGate, nonEmptyStr(failGateRecords(lastJson).find((g) => String(g.name ?? "?") === envGate)?.detail));
       }
       if (round === MAX_GATE_ROUNDS) break;
+      // 下一轮定向复跑输入采集：本轮 FAIL 门记录 → 组名归一（契约外 / 解析失败形态同样
+      // 走到此处，按实际 FAIL 记录归一；未知门名归空集 = 下一轮按 fixer 改动路径单独判定）
+      failGroups = failGroupsOfJson(lastJson);
       // 机械防放宽基线：fixer 发起前锁 HEAD（残留统一提交入库后核查区间内快照提交）
       const beforeSha = await headShaNow();
+      // 同一锚兼作定向复跑区间起点：下一轮 gate-scope-map 的 --from-sha（其
+      // fromSha..HEAD diff 即 fixer 本轮实际落盘的改动路径）
+      fixFromSha = beforeSha;
       const fixer = agent(
         `dmg-gate-fix-r${round}`,
         "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。",
