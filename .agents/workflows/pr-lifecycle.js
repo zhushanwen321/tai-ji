@@ -587,7 +587,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-f4fb0c02"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-f8c8e17a"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -1002,8 +1002,8 @@ async function step(id, fn) {
 //   双锚（HEAD 前移后产物必须 fresh），裁 coverage 必致 premerge exit 2 被误判工具错误；
 // - typecheck/lint 面在 pr-pre-merge.sh（无 --only 定向形态），static-gate 与 final-gates
 //   静态门不接入本机制（恒全量）；
-// - gate-suite 不接入：其绿锚（GATE_SUITE_RESULT.headCommit）会把裁剪轮收敛写成全量绿，
-//   final-gates 复用锚后读陈旧 coverage.json 触发同一双锚误判。
+// - gate-suite 不接入：本循环绿判定 = coverage+metrics+budget+growth 同轮读数齐全
+//   （coverage 是绿判定的必要输入，metrics/budget 消费同轮产物），裁剪凑不齐判定面——恒全量。
 const GATE_SCOPE_MAP_SCRIPT = "scripts/gate-scope-map.mjs";
 // gate-scope-map 输出的全量集（GATES 升序 join）——「定向集 = 全量集」只做串比较，
 // 不在调用方重复维护值域表（值域单源在 gate-scope-map.mjs）
@@ -2607,28 +2607,6 @@ async function headShaNow() {
     }
     return r.stdout.trim();
 }
-/** 同 HEAD 读数复用（2026-12-04 用户裁决 C）：gate-suite 绿锚产物路径与读回判定。
- *  锚只承载判定与头锚（读数本体仍从 coverage.json / metrics.json 按既有 headCommit
- *  失效语义读回），final-gates 据此在 HEAD 未变时跳过插桩全量重跑——一条交付链的
- *  池级插桩从最多 3 遍（dev-merge gates + gate-suite + final-gates）降 1-2 遍。 */
-const GATE_SUITE_RESULT_REL = "gate-suite-result.json";
-async function gateSuiteAnchorUsable() {
-    const raw = (await runNode(["-e", READ_FILE_QUIET, `${prReviewDir}/${GATE_SUITE_RESULT_REL}`])).stdout;
-    if (raw.trim() === "")
-        return null;
-    let j;
-    try {
-        j = JSON.parse(raw);
-    }
-    catch {
-        return null;
-    }
-    if (j?.schemaVersion !== 1 || j?.verdict !== "pass" || typeof j?.headCommit !== "string" || j.headCommit === "") {
-        return null;
-    }
-    const head = await headShaNow();
-    return j.headCommit === head ? { headCommit: head } : null;
-}
 /** 工作区通道：快照当前脏 = 未提交的放宽已生效（门按工作树文件读基线），且该残留会被
  *  终态清扫原样提交推出——触及即抛（本 workflow 失败）。 */
 async function guardGrowthSnapshotDirty() {
@@ -2692,6 +2670,14 @@ const runGateCapped = (label, argv) => {
     const inner = `mkdir -p .tmp || exit 2; ${argv.map((a) => shq(a)).join(" ")} > ${shq(logPath)} 2>&1; ec=$?; echo "gate-exit=$ec（完整日志 ${logPath}）"; tail -c ${GATE_STDOUT_TAIL_BYTES} ${shq(logPath)}; exit $ec`;
     return runSh("bash", ["-c", inner], { timeoutMs: 7_200_000 });
 };
+// ── 收据行透传（G2-2）：门输出里的收据提示行（receipt reused / receipt miss / 收据未写）
+//    原样进披露文案——只透传不判定（门判定权威 = exit code 与产物 JSON），无命中返回
+//    空串（披露零变化）。字面行过滤是披露组装非判定路径，登记 text-assertion 基线。
+const RECEIPT_LINE_RE = /receipt reused|receipt miss|收据未写/;
+const receiptNoteLines = (...outs) => outs
+    .flatMap((o) => String(o || "").split("\n"))
+    .filter((l) => RECEIPT_LINE_RE.test(l))
+    .join("\n");
 const GATE_SUITE_ROUNDS = 3;
 await step("gate-suite", async () => {
     const extra = await sharedSrcArgs();
@@ -2707,9 +2693,9 @@ await step("gate-suite", async () => {
         log("[gate-suite] test-growth 门脚本不存在（旧分支），跳过并披露");
     }
     for (let round = 1; round <= GATE_SUITE_ROUNDS; round++) {
-        // 不接入定向复跑（P1-1 ②）：coverage 在本循环不可裁——收敛出口写 gate-suite 绿锚
-        //（GATE_SUITE_RESULT.headCommit），裁剪轮收敛会把锚写成全量绿，final-gates 复用锚后
-        // 读陈旧 coverage.json 触发 pr-pre-merge 双锚误判；metrics 消费同产物连带恒跑
+        // 不接入定向复跑（P1-1 ②）：coverage 在本循环不可裁——绿判定必须读本轮 fresh
+        // coverage 产物（pr-pre-merge 对 coverage.json 的 base+headCommit 双锚校验同样要求
+        // fresh），metrics/budget 消费同产物连带恒跑
         // 两道都跑完才进修复判定（聚合面完整：coverage 失败不阻塞 metrics 的诊断信息；
         // coverage exit 2 工具错误时跳过 metrics，直接走工具错误分支）
         const cov = await runGateCapped("coverage", ["python3", ".agents/skills/pr-cr-fix/scripts/coverage-gate.py", "--base", base, ...extra]);
@@ -2744,25 +2730,11 @@ await step("gate-suite", async () => {
             if (growth !== null && growth.state === "skip") {
                 skippedSteps.push({ step: "gate-suite/test-growth", reason: "增长快照门 SKIP（快照缺失/未校准或运行条件不满足）——门未执行，不当 PASS 处理（SKIP 为静态前置，不自动复跑）；按披露原因修复运行条件（补快照 / 校准轮，CPU 口径无负载型 SKIP）后重跑或经校准轮登记基线后重新发起" });
             }
-            log(`[gate-suite] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} test-budget=${budget.verdict} test-growth=${gates.testGrowth}${round > 1 ? `（第 ${round} 轮收敛）` : "（首轮全绿）"}${budget.detail === "" ? "" : `\n[gate-suite] 耗时预算对账（插桩口径）：\n${budget.detail}`}`);
+            const receiptNote = receiptNoteLines(cov.stdout, cov.stderr, met !== null ? met.stdout : "", met !== null ? met.stderr : "");
+            log(`[gate-suite] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} test-budget=${budget.verdict} test-growth=${gates.testGrowth}${round > 1 ? `（第 ${round} 轮收敛）` : "（首轮全绿）"}${budget.detail === "" ? "" : `\n[gate-suite] 耗时预算对账（插桩口径）：\n${budget.detail}`}${receiptNote === "" ? "" : `\n[gate-suite] 收据行（门输出原样透传）：\n${receiptNote}`}`);
             // PR 规模披露（非门禁）：dev 线累积 diff 的体量让用户知情，供 push 授权决策参考
             const stat = await runGateCapped("diffstat", ["git", "diff", "--stat", `${baseHash}...HEAD`]);
             log(`[gate-suite] PR 规模披露（${crFixBranch || "当前分支"} 相对 ${base}）：\n${tailLines(stat.stdout, 12)}`);
-            // 同 HEAD 复用绿锚（2026-12-04 用户裁决 C）：绿读数落 headCommit 锚产物，final-gates
-            // 读锚命中即复用 coverage/metrics 读数不重跑；HEAD 前移即失效（失效判定与
-            // coverage.json 的 headCommit 锚同语义）
-            await runNode(["-e", WRITE_FILE, `${prReviewDir}/${GATE_SUITE_RESULT_REL}`, JSON.stringify({
-                    schemaVersion: 1,
-                    headCommit: await headShaNow(),
-                    base,
-                    verdict: "pass",
-                    gates: {
-                        coverage: gates.coverage,
-                        metrics: gates.metrics,
-                        testBudget: budget.verdict,
-                        testGrowth: gates.testGrowth,
-                    },
-                })]);
             return;
         }
         if (round === GATE_SUITE_ROUNDS)
@@ -2982,38 +2954,11 @@ await step("final-gates", async () => {
         onlyNote = only === null ? "" : `（定向复跑 --only ${only.join(",")}：metrics/test-growth 集外门沿用上一轮判定）`;
         if (only !== null)
             log(`[final-gates] ${onlyNote}`);
-        // 同 HEAD 读数复用（2026-12-04 用户裁决 C）：gate-suite 绿锚命中（HEAD 未变）时
-        // coverage/metrics 读数直接复用，不重跑插桩全量。锚缺失 / HEAD 已前移（cr-fix、
-        // simplify、清扫落了提交）/ 读回判定非 pass → 原路径重跑。test-growth 与
-        // pr-pre-merge 照常执行：前者是增量耗时防劣化门（非插桩读数），后者是独立门。
-        const reuse = await gateSuiteAnchorUsable();
-        if (reuse !== null) {
-            const covJson = await readCoverageJson();
-            const metJson = await readJsonViaNode(`${prReviewDir}/metrics.json`, READ_METRICS_SLIM);
-            if (covJson?.verdict === "pass" && metJson?.verdict === "pass") {
-                lastCovJson = covJson;
-                log(`[final-gates] coverage/metrics 读数复用 gate-suite 绿锚（HEAD 未变 ${reuse.headCommit.slice(0, 8)}）——插桩全量不重跑`);
-                if (growthScriptPresent) {
-                    const growth = await judgeGrowthGate(base);
-                    if (growth.state === "needs-human")
-                        throw growthNeedsHumanError(growth);
-                    lastGrowth = growth;
-                    if (growth.state === "fail") {
-                        return { exitCode: 1, stdout: `[test-growth] ${growth.detail}`, stderr: "", failedGates: ["test-growth"] };
-                    }
-                }
-                // 注入值恒 PASS：复用前提 = coverage/metrics 判定 pass（上方短路），HEAD 未变
-                // 也满足 pr-pre-merge 对 coverage.json headCommit 的双锚校验
-                const pre = await runGateCapped("premerge-final", ["bash", "scripts/pr-pre-merge.sh", "--test-result", "PASS", "--base", base, "--quiet"]);
-                return {
-                    exitCode: pre.exitCode,
-                    stdout: `[final-gates] coverage/metrics 复用 gate-suite 绿锚（未重跑）\n${pre.stdout}`,
-                    stderr: pre.stderr,
-                    failedGates: pre.exitCode === 1 ? [] : undefined,
-                };
-            }
-            log("[final-gates] gate-suite 绿锚在但读回判定非 pass——按原路径重跑插桩全量");
-        }
+        // 收据复用职责归 G2-2 协议读侧（当前接了读侧的只有 quality-gates.mjs 与 pr-pre-merge.sh；
+        // coverage / metrics / test-growth 与 pre-merge 复合收据只写不读，读侧接入归后续波次），
+        // workflow 层不自建第二锚产物——本层按「不复用、照跑」保守处理；门输出中的
+        // receipt reused / receipt miss / 收据未写 行经 receiptNoteLines 原样透传进
+        // onPass 披露，不据其改变判定序。
         const cov = await runGateCapped("coverage-final", ["python3", ".agents/skills/pr-cr-fix/scripts/coverage-gate.py", "--base", base, ...extra]);
         if (cov.exitCode !== 0)
             return { ...cov, failedGates: ["coverage"] };
@@ -3051,7 +2996,7 @@ await step("final-gates", async () => {
             // 报空集 = 下一轮 gate-scope-map 按 fixer 改动路径单独判定（保守不漏判）
             failedGates: pre.exitCode === 1 ? [] : undefined,
         };
-    }, async () => {
+    }, async (res) => {
         const cov = (lastCovJson ??= await readCoverageJson());
         const met = await readJsonViaNode(`${prReviewDir}/metrics.json`, READ_METRICS_SLIM);
         const pr = await readPremergeResult();
@@ -3068,7 +3013,8 @@ await step("final-gates", async () => {
             throw new Error(`final-gates：pre-merge result=${pr.result}（非 PASS，premerge-result.json）`);
         }
         const pct = coveragePctOf(cov);
-        log(`[final-gates] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} premerge=${gates.premerge} test-growth=${gates.testGrowth}${onlyNote}`);
+        const receiptNote = receiptNoteLines(res.stdout, res.stderr);
+        log(`[final-gates] coverage=${gates.coverage}${pct !== null ? `(${pct}%)` : ""} metrics=${gates.metrics} premerge=${gates.premerge} test-growth=${gates.testGrowth}${onlyNote}${receiptNote === "" ? "" : `\n[final-gates] 收据行（门输出原样透传）：\n${receiptNote}`}`);
     }, async () => `${await coverageFixContext(false)}${lastGrowth !== null && lastGrowth.state === "fail" ? `\n${growthGateFixContext(lastGrowth)}` : ""}\n注：本 step 四动作（coverage → metrics → test-growth → pre-merge --test-result）每轮从 ① 头部重跑；定向复跑轮（第 2+ 轮）metrics/test-growth 可能按 --only 集裁剪（沿用上一轮判定），coverage 与 pre-merge 恒跑。`, 
     // onlyScope 启用定向复跑（P1-1 ②）：base = 本 workflow 强制必填的 base，禁用分支名推断
     { base });

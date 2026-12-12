@@ -444,6 +444,19 @@ function gatesFailSummary(json: GatesJsonResult | null, raw: string): string {
     .join("\n");
 }
 
+// ── 收据复用末态（G2-2）：quality-gates --json 的 gates[].reused === true = 该门本轮经
+//    收据命中未实跑（读侧单源在 quality-gates.mjs）。定向复跑轮的集外门不在 --json 内，
+//    故逐轮按门名记末态（复用后被实跑即翻 false，不误报）；收敛时聚合成一行披露，
+//    无 reused 命中零变化。只披露不判定——复用与否是读侧既判事实，这里不重算不拦截。 ──
+function noteGateReuse(json: GatesJsonResult | null, into: Map<string, boolean>): void {
+  if (!Array.isArray(json?.gates)) return;
+  for (const g of json.gates as unknown[]) {
+    if (!isRecord(g)) continue;
+    const name = nonEmptyStr(g.name);
+    if (name !== "") into.set(name, g.reused === true);
+  }
+}
+
 // ── 定向复跑（P1-1 ②）：修复子循环复跑轮经 gate-scope-map 计算 --only 门集 ──
 // 决策输入 = 上一轮 FAIL 门组名（failGroups）+ fixer 提交前 HEAD（fixFromSha）+ base；
 // 输出 only = null 表示全量（首轮 / 映射外回退 / 调用或解析失败 / 空集 / 等于全量集）。
@@ -1307,6 +1320,8 @@ async function main(): Promise<Record<string, unknown>> {
     // （fixer 自行显式路径 commit，修完 porcelain 验证止损）
     let lastSummary = "";
     const roundFailGateNames: string[] = [];
+    // 收据复用末态（G2-2）：门名 → 末轮是否收据命中（noteGateReuse 注），收敛时聚合成一行披露
+    const gatesReused = new Map<string, boolean>();
     // 定向复跑状态（P1-1 ②）：rerunOnly = null 恒表示全量。首轮恒全量；复跑轮经
     // resolveOnlyScope（gate-scope-map）按上一轮 FAIL 组名 + fixer 提交前 HEAD 决策
     let rerunOnly: string[] | null = null;
@@ -1337,6 +1352,7 @@ async function main(): Promise<Record<string, unknown>> {
         { timeoutMs: 1_800_000 },
       );
       const lastJson = parseGatesJson(last.stdout);
+      noteGateReuse(lastJson, gatesReused);
       // test-growth 独立消费（P1-7/P1-8 修补）：needs-human 短路先于一切 exit 码分支——
       // 混合失败轮里只要 test-growth 标需人工裁决，整轮即短路交人工（不烧 fixer 轮）
       const growth0 = growthGateRecord(lastJson);
@@ -1478,7 +1494,14 @@ async function main(): Promise<Record<string, unknown>> {
         ].join("\n"),
       );
     }
-    log(`[gates] quality-gates 全绿（base=${base}）`);
+    // 收据复用披露（G2-2）：聚合成一行并入 gates 收敛文案；无 reused 命中零变化
+    const reusedNames = [...gatesReused.entries()].filter(([, reused]) => reused).map(([name]) => name);
+    const reuseLine =
+      reusedNames.length > 0
+        ? `复用 ${reusedNames.length} 门（${reusedNames.join("、")}）——收据命中，本轮链内未重跑（G2-2 门禁收据）`
+        : "";
+    if (reuseLine !== "") disclosures.push({ item: "gates", reason: reuseLine });
+    log(`[gates] quality-gates 全绿（base=${base}）${reuseLine === "" ? "" : `；${reuseLine}`}`);
   });
 
   // ════════════ step 2：branch-review（分支横切审查 3+3 维） ════════════

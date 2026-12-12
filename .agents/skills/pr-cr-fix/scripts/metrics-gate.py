@@ -95,6 +95,37 @@ def resolve_review_dir(repo_root: Path) -> Path:
     return repo_root / ".review"
 
 
+def write_gate_receipt(repo_root: Path, gate: str, base: str, artifact: Path | None,
+                       wall_seconds: float | None = None,
+                       arg_pairs: list[str] | None = None) -> None:
+    """门 exit 0 后写 G2-2 收据（Head-Receipt Protocol 写侧，经 gate-receipts.mjs CLI）。
+
+    与 coverage-gate.py 的同名函数同一形态但不互相 import（两脚本独立部署）。
+    失败（node 缺失 / 脏树 D-dirty 不落盘 / 用法错误）只 stderr 一行 WARN，不改门退出码
+    与 verdict 行——收据缺失只损失读侧复用机会，判定权威在本脚本。新产物目录解析失败
+    降级时 artifact 传 None，write 侧按 artifact-required 拒写（同走本 WARN，不静默）。
+    不加 timeout（ADR-0190：不新增墙钟判死；node + git 本地调用，挂死由用户手动停止）。
+    """
+    cmd = ["node", "scripts/gate-receipts.mjs", "write", "--gate", gate, "--mode", "full"]
+    for pair in (arg_pairs or []):
+        cmd += ["--arg", pair]
+    cmd += ["--base-ref", base]
+    if artifact is not None:
+        cmd += ["--artifact", str(artifact)]
+    if wall_seconds is not None:
+        cmd += ["--wall", str(wall_seconds)]
+    cmd += ["--json"]
+    try:
+        proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+    except OSError as e:
+        print(f"WARN: {gate} 收据写入未执行（node 调用异常：{e}）——门判定不受影响", file=sys.stderr)
+        return
+    if proc.returncode != 0:
+        out = " ".join((proc.stdout or proc.stderr).split())
+        print(f"WARN: {gate} 收据未写（gate-receipts exit={proc.returncode}）"
+              f"{('：' + out[:200]) if out else ''}——门判定不受影响", file=sys.stderr)
+
+
 def load_real_coverage(repo_root: Path, base: str) -> dict[str, dict] | None:
     """读 Gate-1.6 产出的 coverage.json files 节（新目录优先，缺则回退旧 `.review/`）。
 
@@ -411,6 +442,12 @@ def main_inner() -> None:
         print(f"  WARN [{item['type']}] {loc}:{item.get('line', '')} — {item.get('reason')}")
     print(f"报告: {out_dir / 'metrics.json'}"
           + (f"（双写: {legacy_dir / 'metrics.json'}，过渡期）" if new_dir is not None else ""))
+    # G2-2 写侧：exit 0（verdict pass / warn，warn 同属放行）写收据；fail 不写
+    # （verdict 只认 pass 可复用）。warn 复用 = warn 结论一并复用，与门放行语义一致
+    if result["verdict"] != "fail":
+        write_gate_receipt(repo_root, "metrics", base,
+                           artifact=(new_dir / "metrics.json") if new_dir is not None else None,
+                           wall_seconds=result["timing"]["total_wall_seconds"])
     sys.exit(1 if result["verdict"] == "fail" else 0)
 
 

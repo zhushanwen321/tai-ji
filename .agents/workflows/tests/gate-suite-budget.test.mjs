@@ -151,8 +151,8 @@ function makeDeps({
         calls.growth.push(args);
         return growth ? growth(calls.growth.length) : GROWTH_PASS;
       }
-      // 只把 check-slow-tests.mjs 记为 checker 调用：gate-suite 还会用 node -e 写绿锚产物
-      //（gate-suite-result.json，2026-12-04 同 HEAD 复用），那不是耗时对账
+      // 只把 check-slow-tests.mjs 记为 checker 调用：quality-gates（上方路由）与其它
+      // node 调用都不是耗时对账通道
       if (!target.endsWith("check-slow-tests.mjs")) return { exitCode: 0, stdout: "", stderr: "" };
       calls.checker.push(args);
       return checker ? checker(args, calls.checker.length) : { exitCode: 0, stdout: JSON.stringify({ verdict: "pass", lines: [] }), stderr: "" };

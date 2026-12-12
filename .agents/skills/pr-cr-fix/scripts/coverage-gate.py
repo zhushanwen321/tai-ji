@@ -275,6 +275,48 @@ def write_coverage_json(review_dirs: tuple[Path, Path | None], payload: dict) ->
         (new_dir / "coverage.json").write_text(text)
 
 
+def normalize_extra_packages(extra_arg: str | None) -> str:
+    """--extra-packages 的规范清单（G2-2 argsSignature 约定）：排序去重逗号串，无则 empty。
+
+    锚定调用参数而非最终包集合：downstream 自动传播 / changed_packages 是门行为，
+    同参数必同行为，收据 argsSignature 只需锚定「影响范围参数」本身。
+    """
+    if not extra_arg:
+        return "empty"
+    items = sorted({x.strip() for x in extra_arg.split(",") if x.strip()})
+    return ",".join(items) if items else "empty"
+
+
+def write_gate_receipt(repo_root: Path, gate: str, base: str, artifact: Path | None,
+                       wall_seconds: float | None = None,
+                       arg_pairs: list[str] | None = None) -> None:
+    """门 exit 0 后写 G2-2 收据（Head-Receipt Protocol 写侧，经 gate-receipts.mjs CLI）。
+
+    失败（node 缺失 / 脏树 D-dirty 不落盘 / 用法错误）只 stderr 一行 WARN，不改门退出码
+    与 verdict 行——收据缺失只损失读侧复用机会，判定权威在本脚本。新产物目录解析失败
+    降级时 artifact 传 None，write 侧按 artifact-required 拒写（同走本 WARN，不静默）。
+    不加 timeout（ADR-0190：不新增墙钟判死；node + git 本地调用，挂死由用户手动停止）。
+    """
+    cmd = ["node", "scripts/gate-receipts.mjs", "write", "--gate", gate, "--mode", "full"]
+    for pair in (arg_pairs or []):
+        cmd += ["--arg", pair]
+    cmd += ["--base-ref", base]
+    if artifact is not None:
+        cmd += ["--artifact", str(artifact)]
+    if wall_seconds is not None:
+        cmd += ["--wall", str(wall_seconds)]
+    cmd += ["--json"]
+    try:
+        proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+    except OSError as e:
+        print(f"WARN: {gate} 收据写入未执行（node 调用异常：{e}）——门判定不受影响", file=sys.stderr)
+        return
+    if proc.returncode != 0:
+        out = " ".join((proc.stdout or proc.stderr).split())
+        print(f"WARN: {gate} 收据未写（gate-receipts exit={proc.returncode}）"
+              f"{('：' + out[:200]) if out else ''}——门判定不受影响", file=sys.stderr)
+
+
 def git_diff_names(repo_root: Path, base: str) -> list[str]:
     """git diff --name-only，带瞬态空输出防护。
 
@@ -739,6 +781,8 @@ def main() -> None:
         sys.exit(2)
     repo_root = Path(root_probe.stdout.strip())
     review_dirs = resolve_review_dirs(repo_root)
+    # 提前解构：收据写侧（两处 exit 0 点）与末尾报告行共用同一 new_dir（新产物目录锚）
+    legacy_dir, new_dir = review_dirs
     # head 锚（design.md §7 风险 3）：写进 coverage.json 供 pr-pre-merge.sh 双比对——
     # worktree 删除重建可复用同一 project-slug，base 相同 ≠ 产物新鲜；解析失败写空串，
     # 读方按缺失处理（视为不匹配并拦截）
@@ -798,6 +842,13 @@ def main() -> None:
             "verdict": "pass", "base": base, "headCommit": head_commit,
             "packages": {}, "unmeasured": unmeasured, "note": "no changed vitest packages",
         })
+        # G2-2 写侧：全量模式 exit 0 写收据。--packages 窄跑是探针，不写：窄跑的收据与全量
+        # run 六要素全等（argsSignature 只锚 extra-packages），读侧一旦接入就会被窄结论顶替全量门
+        if not only:
+            write_gate_receipt(repo_root, "coverage", base,
+                               artifact=(new_dir / "coverage.json") if new_dir is not None else None,
+                               wall_seconds=round(time.monotonic() - _T0, 1),
+                               arg_pairs=[f"extra-packages={normalize_extra_packages(extra_arg)}"])
         sys.exit(0)
 
     report: dict[str, dict] = {}
@@ -966,11 +1017,17 @@ def main() -> None:
                   f"({e['covered_executable_added_lines']}/{e['executable_added_lines']} 可执行新增行) {e.get('overall','')}")
         else:
             print(f"  {e['status']:<4} {pkg}: {e.get('reason') or e.get('note')}")
-    legacy_dir, new_dir = review_dirs
     if new_dir is not None:
         print(f"报告: {new_dir / 'coverage.json'}（双写: {legacy_dir / 'coverage.json'}，过渡期）")
     else:
         print(f"报告: {legacy_dir / 'coverage.json'}")
+    # G2-2 写侧：全量模式 verdict=pass（exit 0）写收据；fail 不写（verdict 只认 pass 可复用）；
+    # --packages 窄跑是探针不写（同上：窄结论不得顶替全量门）
+    if verdict == "pass" and not only:
+        write_gate_receipt(repo_root, "coverage", base,
+                           artifact=(new_dir / "coverage.json") if new_dir is not None else None,
+                           wall_seconds=round(time.monotonic() - _T0, 1),
+                           arg_pairs=[f"extra-packages={normalize_extra_packages(extra_arg)}"])
     sys.exit(1 if verdict == "fail" else 0)
 
 

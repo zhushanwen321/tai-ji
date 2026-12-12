@@ -134,12 +134,34 @@ section "步骤 2/4: Lint 检查"
 LINT_RAN=false
 
 # 1. 根 package.json 的 lint
+# G2-2 收据读侧：实跑前先验收据（六要素全等即可复用，协议见 scripts/gate-receipts.mjs）。
+# check exit 码：0 = 可复用 → 跳过实跑记 PASS；1 = 无收据/不可复用 → 照跑，通过后补写
+# 收据（写失败只 stderr 一行，不影响门判定）；2 = 用法/工具错误 → 照跑并 stderr 一行
+# （收据通道故障不阻塞门本身）。gate-receipts.mjs 缺失同款照跑（fail-open 到实跑）。
 if [[ -f "package.json" ]]; then
     lint_script=$(get_script "./package.json" "lint")
     if [[ -n "$lint_script" ]]; then
-        echo "  运行 pnpm run lint ..."
-        run_check "Lint 检查" pnpm run lint
-        LINT_RAN=true
+        lint_receipt_state=1
+        if [[ -f "scripts/gate-receipts.mjs" ]]; then
+            node scripts/gate-receipts.mjs check --gate lint --mode full --json >/dev/null 2>&1 && lint_receipt_state=0 || lint_receipt_state=$?
+        fi
+        if [[ "$lint_receipt_state" -eq 0 ]]; then
+            echo "  ↷ lint reused (receipt)"
+            pass "Lint 检查（收据复用，未重跑）"
+            LINT_RAN=true
+        else
+            if [[ "$lint_receipt_state" -eq 2 ]]; then
+                echo "gate-receipts check 工具错误（exit 2），收据读侧跳过，照跑 lint" >&2
+            fi
+            echo "  运行 pnpm run lint ..."
+            if run_check "Lint 检查" pnpm run lint; then
+                LINT_RAN=true
+                if [[ -f "scripts/gate-receipts.mjs" ]]; then
+                    node scripts/gate-receipts.mjs write --gate lint --mode full --json >/dev/null 2>&1 \
+                        || echo "gate-receipts write 未落盘（脏树或工具错误），lint 收据缺位——下次仍照跑" >&2
+                fi
+            fi
+        fi
     fi
 fi
 
