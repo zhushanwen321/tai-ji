@@ -162,7 +162,7 @@ python3 .agents/skills/pr-cr-fix/scripts/coverage-gate.py --base "$PR_BASE" --ex
 
 **Gate-1.6 判定**：fail → 派测试专项 subagent 补测试 → 重跑（上限 3 轮）。补测试优先级看 coverage.json 的 uncovered_files 清单（按可执行新增行缺口排序）。集成门控用例红（`TAIJI_TEST_INTEGRATION=1` 已随测量运行开启）与单测红**同轨同责**：修复任务书禁以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。
 
-**同 HEAD 读数复用（2026-12-04 用户裁决 C）**：gate-suite 与 final-gates 是同一条交付链的两道 coverage/metrics 门，HEAD 未变时终局门复用 gate-suite 的绿读数不重跑（zcode 路径 2 的编排契约，见 workflows 源 gate-suite-result.json 锚）；HEAD 前移即失效重跑，失效判定与 coverage.json 的 headCommit 锚同语义。
+**同 HEAD 读数复用（2026-12-04 用户裁决 C；G2-2 收据协议承接）**：同 HEAD 的 coverage/metrics 复用判定唯一归口 G2-2 门禁收据协议（`scripts/gate-receipts.mjs`）——quality-gates 与 pr-pre-merge 门内读侧跑前验收据，六要素全等即跳过重跑并在输出披露 `reused`；pr-lifecycle 的绿锚（`gate-suite-result.json` 与 `gateSuiteAnchorUsable()`）已删除，final-gates 对 coverage/metrics 直调 py 门保守照跑（复用发生在门内部读侧），workflow 层不自建第二判定轨（见设计文档 G2-2 实现登记 ⑦）。HEAD 前移即 head-mismatch 重跑，失效判定与 coverage.json 的 headCommit 锚同语义。
 
 **并行度与耗时记录**：gate 逐包跑 `vitest run --coverage`，默认 `--maxWorkers=3`（全局规则「case 并发度 ≤3」；`TAIJI_VITEST_MAX_WORKERS` 可覆写）。每次运行把墙钟写进 coverage.json 的 `timing` 节（`total_wall_seconds` + 逐包 `wall_seconds` / `retried`），供下方「耗时预算门禁」对账；预算以 3 worker 为前提，改并行度须重标。
 
