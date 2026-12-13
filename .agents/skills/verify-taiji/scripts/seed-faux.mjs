@@ -89,6 +89,10 @@ fs.writeFileSync(
           name: 'faux',
           api: 'faux',
           apiKey: 'not-needed',
+          // pi 1.8.0 provider-composer `modelFromJson` 对一切 custom model 强制 baseUrl（无 api 分流，
+          // 缺失即 "baseUrl is required when defining custom models" 整表拒载）；faux api 不走网络，
+          // 值只需在场。
+          baseUrl: 'http://faux.invalid',
           models: ACTORS.map((a) => ({
             id: a.id,
             name: a.name,
