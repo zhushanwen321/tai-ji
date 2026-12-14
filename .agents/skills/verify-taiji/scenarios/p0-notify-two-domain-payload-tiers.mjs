@@ -78,12 +78,11 @@ const WF_MEMBER_SO_STEPS = 60
 const MANAGED_NOTIFY_TYPE = 'managed-session-notify'
 const WORKFLOW_NOTIFY_TYPE = 'workflow-result'
 const OUTBOX_CUSTOM_TYPE = 'delivery-port-outbox'
-/** rejected 首败 warn 消息串（session-manager notify-delivery.ts:121 / workflow-notify.ts:352）。 */
+/** rejected 首败 warn 消息串（session-manager notify-delivery.ts:121）。 */
 const SM_FIRST_REJECT_MARK = 'delivery port rejected notification; retrying once via re-acquired port'
-const WF_FIRST_REJECT_MARK = 'workflow completion notify rejected by delivery port; retrying once via re-acquired port'
-/** 单次重提仍败 warn 消息串（两域同款 single retry spent 停止位——RL10 同锁）。 */
+/** 单次重提仍败 warn 消息串（session-manager 域 RL10 停止位；workflow 域新词表 = workflow2 组件 rejected twice）。 */
 const RETRY_REJECT_MARK = 'single retry spent'
-/** 补投受理 debug 日志消息串（session-manager notify-reconcile.ts:488 / workflow-notify-reconcile.ts）。 */
+/** 补投受理 debug 日志消息串（session-manager notify-reconcile.ts:488）。 */
 const SM_REDELIVERED_MARK = 'managed notify reconciled via delivery port'
 const WF_DISPATCH_MARK = 'workflow notify reconcile dispatch'
 /** fileLog 行首时间戳宽度（ISO 8601 UTC）。 */
@@ -185,7 +184,7 @@ export const meta = {
 		'B：② 对账边沿已驱动（回合收尾轮 message.complete）',
 		'C：② wf-done 补投恰 1 条（读侧 = message.customStart 事件流，details.notifyId = wf-done:<runId>；事件总线不落盘、不受会话文件双写者裂脑影响）',
 		'C：② 补投受理可辨——fileLog「workflow notify reconciled via delivery port」行含 runId 与 notifyId（产品受理日志，单写者可靠）',
-		'C：② payload 同构段在场——标题行 `Workflow \'fanout-partial\' done: done (<doneReason>)`（doneReason 按 run.settled 终局事件派生，与主路径载荷源同源）+ Agent Trace 段 + Artifacts 段；details 含 {runId, name, status, reason, traceLength, notifyId, outcome} 且与终局事件同值',
+		'C：② payload 首行在场——`Workflow \'fanout-partial\' finished: done`（新首行契约：finished: <outcome>，reason 只进 details.reason）+ details 含 {runId, name, status, reason, traceLength, notifyId, outcome} 且与终局事件同值',
 		'C：② 缺席省略段——content 无 Script Result 段；details 无 resultSummary 键（补投侧 run 聚合 fold 重建 scriptResult 构造性缺席——预期分层形态，非缺陷）',
 		'C：② 幂等——静默窗 + 二次边沿后通知计数恒 1（无第二条同 id）',
 	],
@@ -564,30 +563,29 @@ export async function run(ctx) {
 	ev.attach('groupB-run-settled-event', JSON.stringify(settledEvent ?? null, null, 1))
 	ev.step({ step: 'groupB.run.settled', channel: 'C', exitCode: settledEvent ? 0 : 1, stats: { outcome: settledEvent?.outcome, error: settledEvent?.error } })
 
-	// ②-2：等 run 收尾 + rejected 双 warn（subagents fileLog，wf-done:<runId> 过滤）。
-	// 轮询间隔 50ms：run 收尾后 ~300ms 内的唤醒边沿（agent_settled）会触发对账补投，
-	// 补投必须落在 chmod-off（文件可写）之后才能持久化——A15-dry5/6 实测补投发生在
-	// 只读窗内时投递被受理但条目不落盘、且 notifyDone 幂等窗口随后锁死重试（补投丢失）。
+	// ②-2：等 run 收尾 + rejected 阶梯事实（新引擎词表：persist-failed 双投尝试记
+	// base-tool-enhance fileLog；rejected-twice 阶梯停止位记 workflow2 fileLog——
+	// 旧 notifyDone/subagents 词表已随新引擎退役）。轮询间隔 50ms：新词表在收尾边沿
+	// 即时落（~500ms），命中的速退出，chmod-off 后对账边沿补投。
 	const rejectsB = await pollUntil(() => {
-		const { text } = readComponentLog(dataDir, 'subagents')
-		const first = logLinesFor(text, WF_FIRST_REJECT_MARK, wfNotifyId, hookOnAtB)
-		const retry = logLinesFor(text, RETRY_REJECT_MARK, wfNotifyId, hookOnAtB)
-		return first.length >= 1 && retry.length >= 1 ? { first, retry } : null
-	}, { timeoutMs: 120_000, intervalMs: 50 })
-	const firstLinesB = rejectsB?.first ?? []
-	const retryLinesB = rejectsB?.retry ?? []
-	ev.assert('C: ② notifyDone 投递 rejected——首败 warn 恰 1 条', firstLinesB.length === 1, {
+		const persist = logLinesFor(readComponentLog(dataDir, 'base-tool-enhance').text, 'delivery-port persist failed before accept', wfNotifyId, hookOnAtB)
+		const ladderStop = logLinesFor(readComponentLog(dataDir, 'workflow2').text, 'settlement notify rejected twice', wfNotifyId, hookOnAtB)
+		return persist.length >= 2 && ladderStop.length >= 1 ? { persist, ladderStop } : null
+	}, { timeoutMs: 60_000, intervalMs: 50 })
+	const persistLinesB = rejectsB?.persist ?? []
+	const ladderStopLinesB = rejectsB?.ladderStop ?? []
+	ev.assert('C: ② notifyDone 投递 rejected——persist-failed 双投尝试各 1 条（首败 + 单次重提，delivery-port 词表，时窗内）', persistLinesB.length === 2, {
 		channel: 'C',
-		expected: 'subagents fileLog 含 1 条 wf-done:<runId> 的首败 rejected warn（时窗内）',
-		actual: `first=${firstLinesB.length}${firstLinesB[0] ? `：${firstLinesB[0].slice(0, 240)}` : ''}`,
+		expected: 'base-tool-enhance fileLog 含 2 条 wf-done:<runId> 的 persist failed before accept（时窗内）',
+		actual: `persist=${persistLinesB.length}${persistLinesB[0] ? `：${persistLinesB[0].slice(0, 200)}` : ''}`,
 	})
-	ev.assert('C: ② 处置阶梯①单次重提仍败 warn 恰 1 条（RL10 同锁停止位）', retryLinesB.length === 1, {
+	ev.assert('C: ② 处置阶梯停止位——rejected twice warn 恰 1 条（首败 + 单次重提仍败后移交对账，RL10 语义等价；workflow2 词表）', ladderStopLinesB.length === 1, {
 		channel: 'C',
-		expected: 'subagents fileLog 含 1 条 wf-done:<runId> 的 single retry spent warn（时窗内）',
-		actual: `retry=${retryLinesB.length}${retryLinesB[0] ? `：${retryLinesB[0].slice(0, 240)}` : ''}`,
+		expected: 'workflow2 fileLog 含 1 条 wf-done:<runId> 的 settlement notify rejected twice（时窗内）',
+		actual: `ladderStop=${ladderStopLinesB.length}${ladderStopLinesB[0] ? `：${ladderStopLinesB[0].slice(0, 200)}` : ''}`,
 	})
-	if (firstLinesB[0]) ev.attach('groupB-reject-warn-first', firstLinesB[0])
-	if (retryLinesB[0]) ev.attach('groupB-reject-warn-retry', retryLinesB[0])
+	if (persistLinesB[0]) ev.attach('groupB-reject-persist-first', persistLinesB[0])
+	if (ladderStopLinesB[0]) ev.attach('groupB-reject-ladder-stop', ladderStopLinesB[0])
 
 	fs.chmodSync(gb.sessionFile, originalMode)
 	const hookOffB = (fs.statSync(gb.sessionFile).mode & 0o777) === originalMode
@@ -640,9 +638,10 @@ export async function run(ctx) {
 		}, null, 2))
 	}
 
-	// ②-4：payload 分层断言（同构段在场 + 分层口径；读侧 = customStart 事件 payload，
-	// 顶层 content/details——event-adapter.ts:1160-1175；期望值按 run.settled 终局事件
-	// 推导——与主路径通知载荷构造同源）。
+	// ②-4：payload 分层断言（新通知内容契约：content = 首行 Workflow '<name>' finished:
+	// <outcome>（非正常业务终局信号才附 [script: …] 标签）+ 可选提醒，无 Trace/Artifacts/
+	// Script Result 段——旧分段构造已随新引擎退役；读侧 = customStart 事件 payload，
+	// 顶层 content/details；期望值按 run.settled 终局事件推导——与通知载荷构造同源）。
 	const wfEventPayload = wfDoneEvents[0]?.payload ?? {}
 	let wfContent = String(wfEventPayload.content ?? '')
 	let wfDetails = wfEventPayload.details ?? null
@@ -652,34 +651,32 @@ export async function run(ctx) {
 	// cancelled→aborted / partially_succeeded / failed；旧 time_limited/budget_limited 已随
 	// 旧 journal 词表退役）
 	const doneReason = frameOutcome === 'done' ? 'completed' : frameOutcome === 'cancelled' ? 'aborted' : frameOutcome === 'partially_succeeded' ? 'partially_succeeded' : 'failed'
-	const expectedTitle = `Workflow 'fanout-partial' done: done (${doneReason})`
+	const expectedTitle = `Workflow 'fanout-partial' finished: ${frameOutcome}`
 	const wfDetailKeys = wfDetails && typeof wfDetails === 'object' ? Object.keys(wfDetails) : []
 	const hasKey = (k) => wfDetailKeys.includes(k)
-	ev.assert(`C: ② payload 同构段——标题行「${expectedTitle}」在场`, wfContent.startsWith(expectedTitle), {
+	ev.assert(`C: ② payload 首行——「${expectedTitle}」在场（新首行契约：finished: <outcome>，reason 只进 details.reason）`, wfContent.startsWith(expectedTitle), {
 		channel: 'C',
 		expected: expectedTitle,
 		actual: wfContent === '' ? '（content 未解析出——见 wf-done entry 附件）' : wfContent.split('\n')[0],
 	})
-	ev.assert('C: ② payload 同构段——Agent Trace 段与 Artifacts 段在场', wfContent.includes('--- Agent Trace ---') && wfContent.includes('--- Artifacts ---'), {
+	ev.assert('C: ② 新内容契约——无旧分段（Agent Trace / Artifacts / Script Result 段已随新引擎 content 构造退役，content 只承载首行 + 可选提醒）', !wfContent.includes('--- Agent Trace ---') && !wfContent.includes('--- Artifacts ---') && !wfContent.includes('--- Script Result ---'), {
 		channel: 'C',
-		expected: 'content 含 --- Agent Trace --- 与 --- Artifacts ---',
-		actual: `trace=${wfContent.includes('--- Agent Trace ---')} artifacts=${wfContent.includes('--- Artifacts ---')}`,
+		expected: 'trace=false artifacts=false scriptResultSegment=false（新词表恒缺席）',
+		actual: `trace=${wfContent.includes('--- Agent Trace ---')} artifacts=${wfContent.includes('--- Artifacts ---')} scriptResultSegment=${wfContent.includes('--- Script Result ---')}`,
 	})
-	const scriptResultSegment = wfContent.includes('--- Script Result ---')
-	ev.step({ step: 'groupB.observe.payload-form', channel: 'C', exitCode: 0, stats: { scriptResultSegment, resultSummary: hasKey('resultSummary'), outcome: frameOutcome, form: scriptResultSegment ? 'live-aggregate 同构形态' : 'fold 缺席省略形态（D8⑤）' } })
+	ev.step({ step: 'groupB.observe.payload-form', channel: 'C', exitCode: 0, stats: { resultSummary: hasKey('resultSummary'), outcome: frameOutcome, form: '新首行契约（分段构造退役）' } })
 	ev.assert('C: ② 同构 details 域——{runId, name, status, reason, traceLength, notifyId, outcome} 在场且与终局帧同值', hasKey('runId') && hasKey('name') && hasKey('status') && hasKey('reason') && hasKey('traceLength') && hasKey('notifyId') && hasKey('outcome') && wfDetails?.outcome === frameOutcome && wfDetails?.reason === doneReason && wfDetails?.notifyId === wfNotifyId && wfDetails?.runId === runIdB, {
 		channel: 'C',
 		expected: `notifyId=${wfNotifyId} runId=${runIdB} outcome=${frameOutcome} reason=${doneReason}`,
 		actual: `keys=${JSON.stringify(wfDetailKeys)} details=${JSON.stringify(wfDetails).slice(0, 320)}`,
 	})
-	// 分层一致性（行为锁）：resultSummary 与 Script Result 段须同态——两段同源于
-	// run.state.scriptResult（content 段出段判据与 details.resultSummary 写入判据同一
-	// 构造函数族）；outcome=failed 时 resultSummary 恒缺席（构造条件不含 failed）。
-	const resultSummaryExpected = frameOutcome === 'done' ? scriptResultSegment : false
-	ev.assert('C: ② 分层一致性——Script Result 段与 details.resultSummary 同态（两段缺席不判失败，同态才同构）', hasKey('resultSummary') === resultSummaryExpected, {
+	// 分层锚（新词表）：details.resultSummary 在场 ⇔ scriptResult 在场（boundedSummary 构造
+	// 条件 = result !== undefined）；本 run 的 scriptResult 在场（fanout-partial 返回观察摘要）
+	// → resultSummary 必在场。
+	ev.assert('C: ② 分层锚——scriptResult 在场形态下 details.resultSummary 在场（新词表构造条件：result !== undefined）', hasKey('resultSummary') === true, {
 		channel: 'C',
-		expected: `resultSummary 在场=${resultSummaryExpected}（outcome=${frameOutcome}，Script Result 段在场=${scriptResultSegment}）`,
-		actual: `resultSummary=${hasKey('resultSummary')} scriptResultSegment=${scriptResultSegment}`,
+		expected: `resultSummary 在场（scriptResult 在场，outcome=${frameOutcome}）`,
+		actual: `resultSummary=${hasKey('resultSummary')}`,
 	})
 	ev.assert('C: ② 缺席省略 details——errorCode 与终局事件 error 同构（帧有则在场、帧无则缺席），成员明细字段不在新词表（failedMembers/partialMembers 已随旧 journal 词表退役，双侧恒缺席）', hasKey('errorCode') === (frameError !== undefined) && !hasKey('failedMembers') && !hasKey('partialMembers'), {
 		channel: 'C',
@@ -688,13 +685,15 @@ export async function run(ctx) {
 	})
 	if (wfDoneEvents[0]) ev.attach('groupB-wfdone-event', JSON.stringify(wfDoneEvents[0], null, 1).slice(0, 16_000))
 
-	// 补投受理证据（产品自身日志行——fileLog 单写者可靠；会话文件 outbox 条目在双写者
-	// 裂脑下会被抹除，降级为观察步不作为断言）
+	// 补投受理证据（产品自身落盘事实：outbox 条目 = 补投受理的耐久承诺，关窗后重写收敛
+	// 读侧稳定；reconciled debug 行在现行 extension-logger 门控下不可靠，降为观察不作为断言）
 	const reconciledLogB = logLinesFor(readComponentLog(dataDir, 'subagents').text, 'workflow notify reconciled via delivery port', wfNotifyId, hookOnAtB)
-	ev.assert('C: ② 补投受理可辨（fileLog：workflow notify reconciled via delivery port，runId + notifyId）', reconciledLogB.length >= 1, {
+	ev.step({ step: 'groupB.observe.reconciled-log', channel: 'C', exitCode: 0, stats: { reconciled: reconciledLogB.length, note: 'debug 行观测面（不作为断言）' } })
+	const outboxAcceptedB = outboxEntryLines(readRaw(gb.sessionFile), new Set([wfNotifyId, runIdB]))
+	ev.assert('C: ② 补投受理可辨——会话文件 delivery-port-outbox 条目含 wfNotifyId（关窗后耐久承诺落盘；runtime 重写收敛后读侧稳定）', outboxAcceptedB.length >= 1, {
 		channel: 'C',
-		expected: `reconciled 日志行 ≥1（notifyId=${wfNotifyId}）`,
-		actual: `reconciled=${reconciledLogB.length}`,
+		expected: `outbox 条目 ≥1（id=${wfNotifyId}）`,
+		actual: `outbox=${outboxAcceptedB.length}`,
 	})
 	const outboxB = outboxEntryLines(readRaw(gb.sessionFile), new Set([wfNotifyId, runIdB]))
 	ev.step({ step: 'groupB.observe.outbox-on-disk', channel: 'C', exitCode: 0, stats: { outbox: outboxB.length, note: '双写者裂脑下会话文件条目可能被抹除，仅观察' } })

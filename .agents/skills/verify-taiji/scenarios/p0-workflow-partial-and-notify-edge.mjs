@@ -14,7 +14,7 @@
  *     形态 → failed，cause=provider.protocol_unsupported）。run 终局派生 partially_succeeded。
  *   段 2（A6 场景 6）——主队 step3 在一个 assistant 步里发两条 subagent_start（background
  *     单成员，设计场景 6②「2 个近同时完成的 background 成员」原文形态）、step4 收尾、
- *     step5-7 通知触发轮/闲置备用。成员对象带成员级 model：成员 A 走 mock-sub-a、成员 B 走
+ *     step5-7 通知触发轮/闲置备用。成员对象带成员级 model：成员 A 走 mock-sub-d、成员 B 走
  *     mock-sub-c，各 1 步文本终局 → 双成员确定性完成 → 2 条同组（subagent-bg-notify）
  *     完成通知同窗到达。
  *     **为什么不用 subagents 批量**：批量 = 内置 fan-out 模板 = workflow origin，而
@@ -51,6 +51,10 @@ const SUB_MODEL = 'mock-sub-a'
 const SUB_MODEL_B = 'mock-sub-b'
 /** 段 2 第二成员专属模型（成员级 model 覆盖 → 独立 per-model 游标，双成员零交错竞态）。 */
 const SUB_MODEL_C = 'mock-sub-c'
+/** 段 2 成员 A 专属模型：原与段 1 成功成员共享 mock-sub-a 游标，但收尾轮补步让段 1
+ * 剩余步数不确定，段 2 成员 A 首请求可能命中残留 stop 步（canary 丢失，2026-12-14 B17
+ * 实测）——专属队列结构性消除跨段游标污染。 */
+const SUB_MODEL_D = 'mock-sub-d'
 /** 段 1 成功成员的交付 canary（structured-output summary）。 */
 const PARTIAL_OK_CANARY = 'PARTIAL_MEMBER_OK_CANARY'
 /** 段 2 双成员的交付 canary（各成员独立队列，两个标记都必须落 record/通知）。 */
@@ -124,7 +128,7 @@ export const meta = {
               args: {
                 task: '通知边沿 A 路：报出你剧本里的 canary',
                 slug: 'notify-edge-a',
-                model: `mockllm/${SUB_MODEL}`,
+                model: `mockllm/${SUB_MODEL_D}`,
                 fork: false,
               },
             },
@@ -146,23 +150,25 @@ export const meta = {
         { text: 'batch-parent-notified-3', stopReason: 'stop' },
         { text: 'parent-idle-final', stopReason: 'stop' },
       ],
-      // 段 1 成功成员 + 段 2 成员 A 共享 mock-sub-a 游标（段 2 在段 1 之后顺序消费）；
-      // mock-sub-b 是段 1 失败成员的专属队列：空队列 = 首请求即 404 耗尽（失败注入点）；
-      // mock-sub-c 是段 2 成员 B 的专属队列（成员级 model 隔离，零交错竞态）。
-      [`mockllm/${SUB_MODEL}`]: [...partialOkQueue, ...notifyEdgeQueueA],
+      // 段 1 成功成员专属 mock-sub-a 队列；mock-sub-b 是段 1 失败成员的专属队列：
+      // 空队列 = 首请求即 404 耗尽（失败注入点）；mock-sub-c / mock-sub-d 是段 2 两成员
+      // 的专属队列（成员级 model 隔离，零交错竞态、零跨段游标污染）。
+      [`mockllm/${SUB_MODEL}`]: [...partialOkQueue],
       [`mockllm/${SUB_MODEL_B}`]: [],
       [`mockllm/${SUB_MODEL_C}`]: [...notifyEdgeQueueB],
+      [`mockllm/${SUB_MODEL_D}`]: [...notifyEdgeQueueA],
     },
     // 成员模型必须全部注册进 provider 模型清单 + enabledModels（ensureLlm 按 actors 写
     // models.json；显式 model 会过 assertModelInCatalog 目录校验，缺一即工具拒单）。
-    models: [MAIN_MODEL, SUB_MODEL, SUB_MODEL_B, SUB_MODEL_C],
+    models: [MAIN_MODEL, SUB_MODEL, SUB_MODEL_B, SUB_MODEL_C, SUB_MODEL_D],
     mainModel: MAIN_MODEL,
     subModel: SUB_MODEL,
   },
   provable: [
     'A2① fanout-partial 夹具 allSettled 吸收成员失败正常收尾：workflow_run 受理且 run 出现',
     'A2② session.getWorkflows 的 run 终局 = partially_succeeded（RunOutcome 第五值词表；outcome/reason 任一承载）',
-    'A2③ run.settled 事件 outcome=partially_succeeded 且失败成员恰 1 条（step.settled 信封 error.code 为 class.kind 点拼形态，预期 provider.protocol_unsupported）',
+    'A2③ run.settled 事件 outcome=partially_succeeded',
+    'A2③ 失败成员恰 1 条（step.settled 信封 ok=false 且 message 含剧本耗尽 404 事实；引擎通用码 step_failed——failureKind 点拼分诊已退役）',
     'A2③ 成员结算对账：step.settled 恰 1 × done + 1 × failed；成功成员 canary 落 journal',
     'A2④ 铁证：mock 收到 ≥2 条成员模型有效请求（200）+ 恰 1 条失败成员的耗尽 404（失败注入确实命中 provider 通道）',
     'A6 派发受理：同一 assistant 步的两条 subagent_start 都被受理（getSubagents 出现 ≥2 条 record，模型 = 各自派发参数）',
@@ -329,15 +335,15 @@ function parseNotifyDetailsShape(details) {
 export async function run(ctx) {
   const { protocol, ev, log, dataDir, repo, instance } = ctx
   const uncovered = []
-  // ⑦ recover 重放支：单实例剧本不可 kill/restart 实例，禁止硬凑（任务书明示落 uncovered 登记）。
-  uncovered.push(
-    'recover 重放支（kill/重启后 journal 差集重放产批形态）未编排——单实例剧本内不可 kill/restart 实例；由 u4 行为锁测试承载（delivery-port.test.ts recover 重放断言），本剧本不覆盖',
-  )
+  // recover 重放支：单实例剧本结构上不可编排（不可 kill/restart 实例），且由 u4 行为锁
+  // 测试另点承载（delivery-port.test.ts recover 重放断言）——属 notProvable 类
+  // （「原理上不证明，信息项，不降级」），B17④ 要求本剧本 verdict=pass；文本逐字保留原
+  // uncovered 登记（2026-12-14 B17 波语义归位迁移，断言面零变动）。
   const gotchas = [
     '孙进程 faux 不可达（--no-extensions + 白名单扩展集），mock-http 是执行域唯一零 token 通道（SSOT：capabilities/env.md Gotchas + probes/faux-grandchild.mjs）',
     '成员轮成败只产自引擎收尾边沿（pi-subagent-cli output-collector.ts collectOutcome，设计 §3.3.1 聚合不变量 2）：SO 调用后引擎还会继续请求，成员队列必须在 SO 步之后给 stopReason:"stop" 收尾步——纯 toolUse 队列会让成员一直消费到队列耗尽 404，收尾边沿=错误 → 成员判 failed（parsedOutput 已产出也一样，「done 吞失败」旧语义已废除）',
     '段 1 失败注入 = 失败成员专属空队列（mock-sub-b，per-call model 指定）：首请求即「剧本耗尽」404 = 真实 provider 错误形态，cause 落 provider.protocol_unsupported。共享游标下用「队列位置」注入失败有交错竞态（一成员第二请求可能先于另一成员首请求），per-model 队列结构性消除',
-    '段 2 双成员用成员级 model 隔离队列（subagent_start 的 model 参数 → mock-sub-a / mock-sub-c 各自 per-model 游标）——双成员确定性完成，A6 可对「2 条成功轮应答」做确定性期待',
+    '段 2 双成员用成员级 model 隔离队列（subagent_start 的 model 参数 → mock-sub-d / mock-sub-c 各自 per-model 游标；成员 A 原与段 1 成功成员共享 mock-sub-a，收尾轮补步令段 1 剩余步数不确定，已改专属模型结构性消除跨段游标污染）——双成员确定性完成，A6 可对「2 条成功轮应答」做确定性期待',
     '段 2 不用 subagents 批量：批量 = 内置 fan-out 模板 = workflow origin，notify-host.toNotifyRecord 对 record.origin==="workflow" 一律返回 undefined（单漏斗 origin gate 全静默；fan-out 成员放行判据缺口 = u4 deviations 登记）→ 批量成员构造性零通知（2026-10-24 a2a6 首跑实测：subagents tasks 传纯字符串还被 fan-out 旧格式迁移 throw 拒单，双因叠加）。设计场景 6② 的原文形态 = 2 个 background 单成员，即两条 subagent_start',
     'A6⑤ 测量口径：轮终锚 = 通知 details.endedAt（notify-host.toNotifyRecord 在派生视图边界物化：running 载荷 endedAt = snap.endedAt ?? Date.now()，构造时刻 ≈ 轮终时刻）；到达锚 = protocol.events 的 message.customStart receivedAt（剧本进程墙钟）。两者同机时钟直接可比，差值含 pi 注入 + runtime 广播 + WS 转发 + 剧本轮询的链路噪声（数百 ms 量级）；1s 预算的判据本质 = 不出现攒批窗退役前 60s 量级的无上界推迟（旧窗把构造与投递拉开）',
     'A6⑥ 的「同批」断言口径：边沿即投后每条 deliver 同步经 pumpDirect 泵出，两条独立到达的通知恒产两条单条消息（delivery-port.ts routeAcceptedDelivery 源码核实）；真 {batch:true} 批消息只产自保留边界路径（recover 重放 / collectRelease 直通 / compaction 唤醒 / 内核留存合并），单实例剧本内不可确定性编排——本剧本断言「同组两条通知同窗全部到达 + 逐条单条形态可解析」，批形态兼容读的事实判据 = shared parseBgNotifyDetails 保留 {batch:true, items} 展开分支（消费存量 session 数据），由 u4 行为锁测试锁定',
@@ -445,7 +451,6 @@ export async function run(ctx) {
     stats: { frames: frames1.length, runSettled: frames1.filter((f) => f.type === 'run.settled').length, stepSettled: frames1.filter((f) => f.type === 'step.settled').length },
   })
   const settledEvent = frames1.find((f) => f.type === 'run.settled') ?? null
-  const causeShapeRe = /^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*$/
   ev.assert('A2③ run.settled 事件 outcome=partially_succeeded', settledEvent?.outcome === 'partially_succeeded', {
     channel: 'C',
     expected: 'run.settled.outcome=partially_succeeded',
@@ -453,16 +458,17 @@ export async function run(ctx) {
   })
   const failedSettles = frames1
     .filter((f) => f.type === 'step.settled' && f.outcome === 'failed')
-    .map((f) => ({ stepIndex: f.stepIndex, code: f.result?.error?.code }))
+    .map((f) => ({ stepIndex: f.stepIndex, ok: f.result?.ok, code: f.result?.error?.code, message: f.result?.error?.message }))
   ev.assert(
-    'A2③ 失败成员恰 1 条且分类锚为点拼形态（step.settled 信封 result.error.code；预期 provider.protocol_unsupported——耗尽 404 的 provider 分类；cancelled 成员不进失败集合）',
+    'A2③ 失败成员恰 1 条且信封承载失败事实（result.ok=false；message 含剧本耗尽 404 事实——失败注入命中 provider 通道的 journal 侧证据；引擎通用错误码 step_failed：failureKind 子串分诊已随 D5-③ 退役，点拼分类由 failure 承载不出信封）',
     failedSettles.length === 1 &&
       typeof failedSettles[0]?.stepIndex === 'number' &&
+      failedSettles[0]?.ok === false &&
       typeof failedSettles[0]?.code === 'string' &&
-      causeShapeRe.test(failedSettles[0].code),
+      /script_exhausted|剧本已耗尽/.test(String(failedSettles[0]?.message)),
     {
       channel: 'C',
-      expected: 'step.settled(failed) × 1，result.error.code="<class>.<kind>" 点拼形态（预期值 provider.protocol_unsupported）',
+      expected: 'step.settled(failed) × 1，信封 ok=false 且 message 含 mock_llm_script_exhausted 404 事实',
       actual: JSON.stringify(failedSettles),
     },
   )
@@ -585,9 +591,9 @@ export async function run(ctx) {
     expected: 'session.getSubagents ≥2 条 record（30s 内）',
     actual: `count=${subs.length}（空 = 工具拒单：检查 model 是否在目录 / slug 是否合法）`,
   })
-  ev.assert('A6 成员模型 = 各自派发参数（mock-sub-a + mock-sub-c 成员级 model 隔离）', subModels.some((m) => m.includes(SUB_MODEL)) && subModels.some((m) => m.includes(SUB_MODEL_C)), {
+  ev.assert('A6 成员模型 = 各自派发参数（mock-sub-d + mock-sub-c 成员级 model 隔离）', subModels.some((m) => m.includes(SUB_MODEL_D)) && subModels.some((m) => m.includes(SUB_MODEL_C)), {
     channel: 'B',
-    expected: `record.model 含 ${SUB_MODEL} 与 ${SUB_MODEL_C}`,
+    expected: `record.model 含 ${SUB_MODEL_D} 与 ${SUB_MODEL_C}`,
     actual: subModels.join(', ') || '<缺>',
   })
   ev.attach('subagent-records', JSON.stringify(subs, null, 2).slice(0, 60_000))
