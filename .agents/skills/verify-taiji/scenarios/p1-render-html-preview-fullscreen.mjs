@@ -72,6 +72,7 @@ async function pollBodyHtml(ui, needle, { timeoutMs = 30_000, intervalMs = 500 }
 export async function run(ctx) {
   const { protocol, ev, log, instance } = ctx
   const ui = ctx.ui
+  const page = await instance.page()
   const gotchas = [
     'html-preview 围栏内容只是路径（不是 HTML 源码）；相对路径按 resourceBaseDir ?? session cwd 解析',
     '读/预检通道白名单 = 会话产物子树 + 会话项目 .tmp/ 子树；cwd 其它路径会 out_of_whitelist 降级',
@@ -93,7 +94,7 @@ export async function run(ctx) {
     // 侧栏默认项目区默认收起（会话行在收起区内不可见）：先展开默认项目区再点会话行。
     // data-expanded 是事实源（不线性猜测开合态）；仅在收起时点 anchor 展开。
     await ui.expectVisible('testid=default-project-head', { timeoutMs: 30_000 })
-    const defaultHead = ui.page.locator('[data-testid="default-project-head"]')
+    const defaultHead = page.locator('[data-testid="default-project-head"]')
     const defaultExpanded = await defaultHead.getAttribute('data-expanded')
     if (defaultExpanded !== 'true') {
       await ui.click('testid=default-project-anchor')
@@ -119,7 +120,7 @@ export async function run(ctx) {
 
     // ── 内联容器正常态（预检通过） ─────────────────────────
     await ui.expectVisible('testid=html-preview-inline', { timeoutMs: 15_000 })
-    const degraded = await ui.page.locator('[data-testid="html-preview-degraded"]').isVisible().catch(() => false)
+    const degraded = await page.locator('[data-testid="html-preview-degraded"]').isVisible().catch(() => false)
     ev.assert('A: 内联预览非降级态', !degraded, {
       channel: 'A',
       expected: 'html-preview-degraded 不出现',
@@ -151,7 +152,7 @@ export async function run(ctx) {
       actual: String(fullSandbox),
     })
     // 单实例不变量：全屏期间内联 iframe 卸载
-    const inlineFrameDuringFullscreen = await ui.page.locator('[data-testid="html-preview-frame"]').count()
+    const inlineFrameDuringFullscreen = await page.locator('[data-testid="html-preview-frame"]').count()
     ev.assert('A: 全屏期间内联 iframe 卸载（单 iframe 实例执行）', inlineFrameDuringFullscreen === 0, {
       channel: 'A',
       expected: 'html-preview-frame count=0',
@@ -173,12 +174,12 @@ export async function run(ctx) {
     await ui.click('testid=html-preview-open-browser')
     // 等待 IPC 回执落 DOM（无错误行 = ok；失败会渲染 html-preview-open-error）
     await new Promise((r) => setTimeout(r, 1_500))
-    const openErrorVisible = await ui.page
+    const openErrorVisible = await page
       .locator('[data-testid="html-preview-open-error"]')
       .isVisible()
       .catch(() => false)
     const openErrorText = openErrorVisible
-      ? await ui.page.locator('[data-testid="html-preview-open-error"]').innerText().catch(() => '')
+      ? await page.locator('[data-testid="html-preview-open-error"]').innerText().catch(() => '')
       : ''
     ev.assert('A: 在浏览器打开 → 主进程 IPC 回执 ok（无错误行）', !openErrorVisible, {
       channel: 'A',
