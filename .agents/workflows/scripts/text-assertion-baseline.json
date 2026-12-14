@@ -96,79 +96,79 @@
    "protocol-parse"
   ],
   [
-   1245,
+   1250,
    "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
-   "path-set"
+   "unclassified"
   ],
   [
-   1318,
+   1323,
    "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
-   "path-set"
+   "unclassified"
   ],
   [
-   1322,
+   1327,
    "if (!csSkipReasons.includes(display)) csSkipReasons.push(display);",
-   "path-set"
+   "unclassified"
   ],
   [
-   1397,
+   1405,
    "if (rerunOnly !== null && !rerunOnly.includes(\"test-growth\")) {",
-   "enum-check"
+   "unclassified"
   ],
   [
-   1547,
+   1556,
    "const isTestPath = (f: string): boolean => /(^|\\/)(__tests__|tests?)\\/|(\\.test\\.|\\.spec\\.)/.test(f);",
-   "path-set"
+   "unclassified"
   ],
   [
-   1548,
+   1557,
    "const sourceFiles = allFiles.filter((f) => !isTestPath(f) && !f.endsWith(\".md\"));",
-   "path-set"
+   "unclassified"
   ],
   [
-   1566,
+   1575,
    "if (allFiles.some((f) => rule.re.test(f))) dims.push(rule.dim);",
-   "path-set"
-  ],
-  [
-   1602,
-   "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
-   "format-validation"
+   "unclassified"
   ],
   [
    1611,
+   "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
+   "unclassified"
+  ],
+  [
+   1620,
    "if (reportHome === \"\" || !/^.+-[0-9a-f]{8}$/.test(reportSlug)) {",
-   "format-validation"
+   "unclassified"
   ],
   [
-   1754,
+   1763,
    "if (!left.includes(f)) left.push(f);",
-   "path-set"
+   "unclassified"
   ],
   [
-   1994,
+   2003,
    "if (prev && prev.files.filter((f) => files.includes(f)).length === 0 && prev.files.length > 0 && files.length > 0) {",
-   "path-set"
+   "unclassified"
   ],
   [
-   2001,
+   2010,
    "if (prev !== undefined && next.includes(prev)) {",
-   "enum-check"
+   "unclassified"
   ],
   [
-   2011,
+   2020,
    "const sd = strArr(i.sourceDims).filter((d) => !prev!.sourceDims.includes(d));",
-   "enum-check"
+   "unclassified"
   ],
   [
-   2179,
+   2188,
    "const groupRecsOf = (g: FixGroup): DmgRecord[] => records.filter((r) => g.issueIds.includes(r.id));",
-   "path-set"
+   "unclassified"
   ],
   [
-   2284,
+   2293,
    "if (p !== \"\" && !tokens.includes(p)) tokens.push(p);",
-   "enum-check"
+   "unclassified"
   ]
  ],
  ".agents/workflows/src/pr-lifecycle.shared.ts": [

@@ -42,7 +42,7 @@ test("① 两源都在修复子循环内调 gate-scope-map.mjs（DMG=gates step 
 });
 
 test("② 首轮恒全量：round===1 置 rerunOnly=null；quality-gates 全量分支调用不含 --only", () => {
-  const first = DMG.indexOf("if (round === 1) {\n        rerunOnly = null;");
+  const first = DMG.indexOf("if (round === 1) {\n          rerunOnly = null;");
   assert.ok(first > 0, "缺首轮 rerunOnly=null 恒全量分支");
   // 三元双分支：全量分支无 --only，--only 只出现在定向分支（两分支都显式含 --side/--base/--json）
   assert.match(
