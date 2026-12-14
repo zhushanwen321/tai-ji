@@ -54,6 +54,13 @@ const args = {}; // 不透传 $ARGS 本体：引擎在其上附带 _runId 内部
 const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
+
+// ── branch 声明直通 shim（双平台对等；api.md §3 裁决 ②）──
+// shared 中的 branch(label, fn) 包裹原文保留；pi 引擎宿主预声明名单（script-syntax.ts
+// WORKER_IIFE_HOST_DECLARED_NAMES）不含 branch——脚本作用域无此注入物，缺失即运行期
+// ReferenceError（2026-12-14 实证）。由本壳提供与 zcode 壳同款直通实现：声明拓扑
+// 零运行时事件，pi 无泳道概念，直通即等价。
+const branch = (label, fn) => fn();
 {
   const raw = $ARGS || {};
   if (raw.base !== undefined) args.base = strArg(raw.base);

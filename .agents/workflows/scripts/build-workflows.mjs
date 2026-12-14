@@ -73,10 +73,16 @@ const NO_AGENT = new Set(["wait-until"]);
 const EXPECTED_NATIVE_DISPATCH = { "dev-merge-gates": 9, "pr-lifecycle": 10, merge: 5, "wait-until": 0 };
 // constructor 写点（两字符串 agent(n, p) 形态）获批总数（23 = dev 9 + pr 9 + merge 5）。
 const EXPECTED_CONSTRUCTOR_SITES = { "dev-merge-gates": 9, "pr-lifecycle": 9, merge: 5, "wait-until": 0 };
-// branch 直通 shim 唯一份登记（裁决 ②：zcode 壳级 (label, fn) => fn()，pi 侧 = 沙箱
-// 第 8 形参产物零本地声明）。获批迁 branch 声明的 shared 对应 zcode 壳在此登记。
+// branch 直通 shim 唯一份登记（裁决 ②：双壳各一份 (label, fn) => fn() 直通实现）。
+// zcode 引擎原生注入 branch，壳级 shim 为声明拓扑占位；pi 引擎宿主名单不含 branch
+// （script-syntax.ts WORKER_IIFE_HOST_DECLARED_NAMES 对账镜像），pi 壳 shim 即
+// 语义本体。[HISTORICAL] 旧注释称「pi 侧 = 沙箱第 8 形参产物零本地声明」——实测
+// pi worker 注入物为 { agent, parallel, pipeline, phase, log, $ARGS, $WORKSPACE,
+// $BUDGET }，无 branch，产物缺声明直接运行期 ReferenceError（2026-12-14 实证）。
+// 获批迁 branch 声明的 shared 对应双壳在此登记。
 const BRANCH_SHELL_SHIM = new Set(["dev-merge-gates"]);
 export const BRANCH_SHIM_LITERAL = "const branch = (label: string, fn: () => Promise<void> | void): Promise<void> | void => fn();";
+export const PI_BRANCH_SHIM_LITERAL = "const branch = (label, fn) => fn();";
 
 // ── 原生翻译原语（api.md §3 构建期翻译契约；库消费 = B15 探针 import）──
 
@@ -715,26 +721,21 @@ for (const name of NAMES) {
   const zcOut = stitch(zcTpl, sharedFull);
   const piOut = stitch(piTpl, piShared);
 
-  // branch 双壳对账（裁决 ②）：zcode 壳恰一份 (label, fn) => fn() 直通 shim（登记面），
-  // pi 产物零本地 branch 声明（branch = 沙箱第 8 形参；本地 const 撞保留名语法闸也红，
-  // 此处显式断言使语义自明）
+  // branch 双壳对账（裁决 ②）：登记面 workflow 的 zcode 壳与 pi 产物各恰一份
+  // (label, fn) => fn() 直通 shim——zcode 引擎原生注入 branch，pi 引擎不注入
+  // （worker-script-builder 注入物 { agent, parallel, pipeline, phase, log, $ARGS,
+  // $WORKSPACE, $BUDGET }），两壳各自补齐使 shared 零平台分支。[HISTORICAL] 本检查
+  // 曾断言「pi 产物顶层零本地 branch 声明（沙箱第 8 形参）」，假设与引擎实装不符，
+  // 2026-12-14 纠正（见 BRANCH_SHELL_SHIM 注释）。
   const shimCount = zcOut.split(BRANCH_SHIM_LITERAL).length - 1;
   const shimWant = BRANCH_SHELL_SHIM.has(name) ? 1 : 0;
   if (shimCount !== shimWant) {
     throw new Error(`${name}: zcode 壳 branch 直通 shim 份数 ${shimCount} ≠ 登记值 ${shimWant}（BRANCH_SHELL_SHIM 登记面；双壳各只有一份直通实现）`);
   }
-  // pi 产物顶层零本地 branch 声明（branch = 沙箱第 8 形参；函数内局部同名变量是合法遮蔽，
-  // 仅顶层重声明会撞保留名——语法闸同判，此处 AST 精确顶层断言使语义自明）
   {
-    const piSf = parseSharedAst(piOut);
-    for (const st of piSf.statements) {
-      if (ts.isVariableStatement(st)) {
-        for (const d of st.declarationList.declarations) {
-          if (ts.isIdentifier(d.name) && d.name.text === "branch") {
-            throw new Error(`${name}: pi 产物出现顶层 const branch 声明——branch 是沙箱第 8 形参（保留名），产物顶层零本地声明`);
-          }
-        }
-      }
+    const piShimCount = piOut.split(PI_BRANCH_SHIM_LITERAL).length - 1;
+    if (piShimCount !== shimWant) {
+      throw new Error(`${name}: pi 产物 branch 直通 shim 份数 ${piShimCount} ≠ 登记值 ${shimWant}（pi 引擎不注入 branch，登记面 workflow 的 pi 壳必须自带直通实现）`);
     }
   }
 
