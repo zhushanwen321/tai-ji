@@ -90,6 +90,14 @@ export async function run(ctx) {
     const sid = created.session?.id
     if (!sid) throw new Error(`session.create 未返回 sessionId：${JSON.stringify(created).slice(0, 200)}`)
     await protocol.subscribe(sid)
+    // 侧栏默认项目区默认收起（会话行在收起区内不可见）：先展开默认项目区再点会话行。
+    // data-expanded 是事实源（不线性猜测开合态）；仅在收起时点 anchor 展开。
+    await ui.expectVisible('testid=default-project-head', { timeoutMs: 30_000 })
+    const defaultHead = ui.page.locator('[data-testid="default-project-head"]')
+    const defaultExpanded = await defaultHead.getAttribute('data-expanded')
+    if (defaultExpanded !== 'true') {
+      await ui.click('testid=default-project-anchor')
+    }
     await ui.click('css=.session-item', { timeoutMs: 30_000 })
     ev.step({ step: 'ui.activate', channel: 'A', exitCode: 0, stats: { sid } })
 
