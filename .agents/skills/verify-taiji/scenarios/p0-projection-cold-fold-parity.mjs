@@ -42,20 +42,21 @@
  *   （RECORD_EVENTS_SUFFIX='.events'），首行头行 `{type:'record-events',id}`；事件帧
  *   信封 {seq,ts}，词表 record-events.ts（record-created 定身份、record-round-idle
  *   轮终收条、record-settled 终局）。
- * - run journal `<dataDir>/ext-sessions/<rootSid>/workflow/runs/<runId>.record.jsonl`
- *   （RUN_EVENTS_SUFFIX='.record.jsonl'，runIdOfFilename 剥后缀）；词表 run-created /
- *   run-settled 等 11 类（run-vocabulary.ts RUN_EVENT_TYPES）。
+ * - run journal 新格式 `<dataDir>/ext-sessions/<rootSid>/workflow/runs/<runId>.jsonl`
+ *   （RUN_EVENTS_SUFFIX='.jsonl'，旧 '.record.jsonl' 裁决 2=A 一刀切拒读；runId 形态白名单
+ *   wf2-<毫秒时戳>-<12hex>）；词表 run.created / run.settled 等 9 类（workflow2 domain types
+ *   事件信封 {v:1, seq, ts, type}）。
  * - fold 末态语义（events-projection.ts resolveSubagentStatus / projectV2Subagent）：
  *   fold 在册 = lastEvent 判（round-idle → idle / round-started → running）；
  *   fold 缺席 = settledEntry 兜底（status:'idle'、stopReason 取条目值）。
  *   workflow 侧（workflow-record-projection.ts resolveWorkflowStatus）：fold 在册且
- *   run-settled 帧 → 'done'；fold 缺席 = 终态条目三态自描述。
+ *   run.settled 事件 → 'done'；fold 缺席 = 终态条目三态自描述。
  */
 import fs from 'node:fs'
 import path from 'node:path'
 
 const RECORD_EVENTS_SUFFIX = '.events'
-const RUN_EVENTS_SUFFIX = '.record.jsonl'
+const RUN_EVENTS_SUFFIX = '.jsonl'
 
 /** shared/session-store-paths.ts encodeCwd 的同式副本（fixture 自含，不 import 仓内 TS）。 */
 function encodeCwd(cwd) {
@@ -138,12 +139,12 @@ function seedSubagentSessionFile(dataDir, sid, saId, ts) {
   return path.join(sessionsDir, `${saId}.jsonl`)
 }
 
-/** run journal（run-created + run-settled 终帧——fold 在册终态形态）。 */
+/** run journal（run.created 首帧 + run.settled 终帧——workflow2 9 类事件词表，fold 在册终态形态）。 */
 function seedRunJournal(dataDir, sid, { runId, workflowName, ts }) {
   const runsDir = path.join(dataDir, 'ext-sessions', sid, 'workflow', 'runs')
   writeJsonl(path.join(runsDir, `${runId}${RUN_EVENTS_SUFFIX}`), [
-    { type: 'run-created', seq: 1, ts, runId, rootSessionId: sid, workflowName, argsSummary: '{"fixture":true}' },
-    { type: 'run-settled', seq: 2, ts: ts + 2_000, outcome: 'done' },
+    { v: 1, seq: 1, ts, type: 'run.created', runId, rootSessionId: sid, workflowName, displayScriptPath: `<fixture>/${workflowName}.workflow.js`, scriptSource: '// cold-fold-parity fixture seed（非执行载体，首帧冻结源码仅折叠消费）\nreturn {}', args: { fixture: true } },
+    { v: 1, seq: 2, ts: ts + 2_000, type: 'run.settled', outcome: 'done' },
   ])
   return { runsDir, file: path.join(runsDir, `${runId}${RUN_EVENTS_SUFFIX}`) }
 }
@@ -178,7 +179,7 @@ function foldRecordEventsFile(file) {
   return { status: 'running', stopReason: undefined }
 }
 
-/** run 域单文件 fold：文件缺席 = null；在册 = {status, outcome}（run-settled 帧 → done）。 */
+/** run 域单文件 fold：文件缺席 = null；在册 = {status, outcome}（run.settled 事件 → done）。 */
 function foldRunJournalFile(file) {
   let lines
   try {
@@ -196,8 +197,8 @@ function foldRunJournalFile(file) {
     } catch {
       continue
     }
-    if (frame.type === 'run-created') created = frame
-    if (frame.type === 'run-settled') settled = frame
+    if (frame.type === 'run.created') created = frame
+    if (frame.type === 'run.settled') settled = frame
   }
   if (settled !== undefined) return { status: 'done', outcome: settled.outcome }
   if (created !== undefined) return { status: 'running', outcome: undefined }
@@ -265,7 +266,9 @@ export async function run(ctx) {
     { id: 'sa-parity-idle-02', task: 'parity deletion-target record' },
     { id: 'sa-parity-gone-03', task: 'parity entry-source-only record' },
   ]
-  const RUN_ID = 'wf-parity-01'
+  // runId 形态 = workflow2 白名单 wf2-<毫秒时戳>-<12hex>（isWorkflowRunId；按 id 触达路径
+  // 与磁盘文件名双防线共用此形态）
+  const RUN_ID = `wf2-${TS}-3f9a1c2d4e6b`
 
   const recordEntries = []
   const eventFiles = new Map()
@@ -384,7 +387,7 @@ export async function run(ctx) {
   const runRow = runRows.get(RUN_ID)
   ev.assert('V9②: workflows 列表与全量 fold 派生一致（runId 集合 + status + outcome）', runParityOk && runRow.status === 'done' && runRow.outcome === 'done', {
     channel: 'B',
-    expected: `${RUN_ID}: status=done outcome=done（run-settled 终帧 fold）`,
+    expected: `${RUN_ID}: status=done outcome=done（run.settled 事件 fold）`,
     actual: runRow !== undefined ? `${RUN_ID}: status=${runRow.status} outcome=${runRow.outcome ?? '∅'}` : 'run 行缺席',
   })
 
