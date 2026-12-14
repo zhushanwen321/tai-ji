@@ -64,15 +64,20 @@ const NOTIFY_EDGE_CANARY_B = 'NOTIFY_EDGE_MEMBER_B_CANARY'
  * （engineStopReason=stop → delivered）；纯 toolUse 队列会消费到耗尽 404 → 收尾错误 → failed。
  */
 const partialOkQueue = [
-  { toolCalls: [{ name: 'structured-output', args: { summary: PARTIAL_OK_CANARY } }], stopReason: 'toolUse' },
+  { toolCalls: [{ name: 'structured_output', args: { summary: PARTIAL_OK_CANARY } }], stopReason: 'toolUse' },
+  // SO 后 stop 干净收尾 + 收尾轮补步（2026-11-03 实测：干净 stop 后成员仍有一轮收尾请求，
+  // 队列不备足 stop 时收尾轮命中耗尽 404 → 按收尾边沿判成败语义成员被判 failed）。
+  // 工具名下划线形态（pi 工具名 snake_case 规范，e1e42d549）：连字符形态触发「Tool not found」。
+  { stopReason: 'stop' },
+  { stopReason: 'stop' },
   { stopReason: 'stop' },
 ]
 /**
  * 段 2 成员队列（每成员独立 model 队列）：background 单成员是 chat 形态（无 schema），
  * 一轮文本回复即干净收尾（stopReason stop）→ 轮终 → 完成通知。
  */
-const notifyEdgeQueueA = [{ text: `${NOTIFY_EDGE_CANARY_A}`, stopReason: 'stop' }]
-const notifyEdgeQueueB = [{ text: `${NOTIFY_EDGE_CANARY_B}`, stopReason: 'stop' }]
+const notifyEdgeQueueA = [{ text: `${NOTIFY_EDGE_CANARY_A}`, stopReason: 'stop' }, { stopReason: 'stop' }, { stopReason: 'stop' }]
+const notifyEdgeQueueB = [{ text: `${NOTIFY_EDGE_CANARY_B}`, stopReason: 'stop' }, { stopReason: 'stop' }, { stopReason: 'stop' }]
 
 export const meta = {
   id: 'p0-workflow-partial-and-notify-edge',
@@ -268,7 +273,7 @@ function readJournalFrames(runsDir) {
   const files = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((f) => f.endsWith('.jsonl') && !f.endsWith('.record.jsonl')) : []
   const frames = []
   for (const f of files) {
-    const text = readTextFile(path.join(recDir, f))
+    const text = readTextFile(path.join(runsDir, f))
     for (const line of text.split('\n')) {
       if (!line.trim()) continue
       try {

@@ -3,9 +3,9 @@
  * 探针：**mock-http 通道**能否让 workflow 成员（`agent()` 派发的孙进程 pi）跑到 LLM？
  *
  * 与 `mock-llm-grandchild.mjs` 同源（同一条 spawn 链路、同一个 PI_CODING_AGENT_DIR），
- * 但覆盖 fan-out 形态：run 级 `model` 覆盖 → 两个成员各自 spawn 一个孙进程 pi →
- * 每个成员都要在终局调 `structured-output`（workflow 模式下它是单参数合成工具，
- * parameters 即权威 schema；不调 = `schema_deterministic` 失败）。
+ * 但覆盖 fan-out 形态：workflow_run args.models 逐成员指定模型 → 两个成员各自 spawn
+ * 一个孙进程 pi → 每个成员都要在终局调 `structured_output`（workflow 模式下它是单参数
+ * 合成工具，parameters 即权威 schema；不调 = `schema_deterministic` 失败）。
  *
  * 四条断言：
  *   ① 主轮完成（message.complete 且非 error）；
@@ -56,22 +56,27 @@ const log = (m) => process.stderr.write(`[probe] ${m}\n`)
 
 const MAIN_MODEL = 'mock-1'
 const SUB_MODEL = 'mock-sub-a'
+/** 段 B 第二成员专属模型（per-member model 隔离，fanout-partial 同款）。 */
+const SUB_MODEL_B = 'mock-sub-b'
+const MEMBER_MODELS = [SUB_MODEL, SUB_MODEL_B]
 const CANARY_PREFIX = 'FANOUT_MEMBER_STEP_'
 
 /**
- * 成员演员队列：**每一步都必须是合法的终局 structured-output 调用**。
+ * 成员演员队列（per-member model 隔离）：每个成员首请求必落 SO 步，后续 stop 收尾。
  *
- * 为什么不能「toolCall 步 + 收尾文本步」交替：model-keyed 队列是**每个 pi 进程各自的游标**，
- * 但两个成员进程共享同一队（同 model）且并发推进——交错消费下某个成员会拿到「收尾文本」那一步，
- * 命中 `schema_deterministic`（Agent finished without producing a structured output）失败。
- * 全部步都是合法终局调用后，成员无论拿到哪一步都能正常收敛（2026-10-21 实测：交替步会
- * 出现 1/2 成员失败，全合法步则全绿）。
+ * [2026-12-14 B17 实测修正] 新引擎下 structured_output 调用后成员轮继续（SO 不再是终轮
+ * 边沿，引擎继续请求直到 stop）；旧「全 SO 步队列」设计下先跑成员连吃多条 SO 步，
+ * 后跑成员首请求命中队尾耗尽或 stop 步 → 无 SO 调用 → schema_deterministic 失败。
+ * 逐成员专属模型队列（workflow_run args.models → fixture AgentStepOpts.model）结构性
+ * 消除交错竞态。工具名下划线形态（pi 工具名 snake_case 规范）：连字符形态触发
+ * 「Tool not found」→ 成员 retry-reminder 循环到队列耗尽 404。
  */
-const memberStep = (i) => ({
-  toolCalls: [{ name: 'structured-output', args: { summary: `${CANARY_PREFIX}${i}_CANARY` } }],
-  stopReason: 'toolUse',
-})
-const memberQueue = Array.from({ length: 8 }, (_, i) => memberStep(i))
+const memberQueue = (i) => [
+  { toolCalls: [{ name: 'structured_output', args: { summary: `${CANARY_PREFIX}${i}_CANARY` } }], stopReason: 'toolUse' },
+  { text: 'done', stopReason: 'stop' },
+  { text: 'done', stopReason: 'stop' },
+  { text: 'done', stopReason: 'stop' },
+]
 
 const llm = {
   responses: {
@@ -84,7 +89,12 @@ const llm = {
             args: {
               name: WORKFLOW_SCRIPT,
               model: `mockllm/${SUB_MODEL}`,
-              args: { tasks: ['第一路：报出你剧本里的 canary', '第二路：报出你剧本里的 canary'] },
+              args: {
+                tasks: ['第一路：报出你剧本里的 canary', '第二路：报出你剧本里的 canary'],
+                // per-member model 隔离：两成员各自专属队列（SUB_MODEL / SUB_MODEL_B），
+                // 结构性消除共享游标交错消费的确定性失败注入竞态
+                models: MEMBER_MODELS.map((m) => `mockllm/${m}`),
+              },
             },
           },
         ],
@@ -94,7 +104,8 @@ const llm = {
       // 完成通知会触发主 agent 继续跑轮；备足脚本防「剧本耗尽 404」噪音（不影响结论）
       ...Array.from({ length: 6 }, (_, i) => ({ text: `parent-idle-${i}`, stopReason: 'stop' })),
     ],
-    [`mockllm/${SUB_MODEL}`]: memberQueue,
+    [`mockllm/${SUB_MODEL}`]: memberQueue(0),
+    [`mockllm/${SUB_MODEL_B}`]: memberQueue(1),
   },
   mainModel: MAIN_MODEL,
   subModel: SUB_MODEL,
@@ -227,7 +238,7 @@ try {
   // ④ 铁证：mock 服务端请求记录
   const mock = instance.mockLlm
   const allRequests = mock?.requests ?? []
-  const childRequests = allRequests.filter((r) => r.model === SUB_MODEL)
+  const childRequests = allRequests.filter((r) => MEMBER_MODELS.includes(r.model))
   facts.childRequests = childRequests.length
   facts.childStepIndexes = childRequests.map((r) => r.stepIndex)
   facts.mainRequests = allRequests.filter((r) => r.model === MAIN_MODEL).length
@@ -245,9 +256,9 @@ try {
     exitCode: 0,
     stats: { total: allRequests.length, main: facts.mainRequests, child: facts.childRequests, models: [...new Set(allRequests.map((r) => r.model))].join(',') },
   })
-  ev.assert('④ mock 收到 ≥2 条成员模型（mock-sub-a）请求', facts.childRequests >= 2, {
+  ev.assert('④ mock 收到 ≥2 条成员模型（mock-sub-a/b）请求', facts.childRequests >= 2, {
     channel: 'C',
-    expected: '≥2 × model=mock-sub-a',
+    expected: `≥2 × model∈{${MEMBER_MODELS.join(',')}}`,
     actual: `${facts.childRequests} 条（steps=${facts.childStepIndexes.join(',')}）`,
   })
 
@@ -299,7 +310,7 @@ try {
     uncovered: conclusion === 'inconclusive' ? ['见 probe-error / mock-requests / workflow-records'] : [],
     gotchas: [
       'workflow 模式下 structured-output 是单参数合成工具（parameters 即权威 schema），成员必须在终局调用它，否则 schema_deterministic 失败',
-      'run 级 model 覆盖（workflow_run.model）才能让成员落到「成员演员」队列；不传则成员继承主 agent 模型，与主队共享游标',
+      '成员模型落「成员演员」队列：workflow_run args.models 逐成员指定（per-member model 隔离）；不传则成员共享 run 级生效模型游标——新引擎下先跑成员连吃 SO 步，后跑成员首请求命中 stop → schema_deterministic（2026-12-14 B17 实测）',
       '成员 spawn 走同一条 pi-subagent-cli 链路，因此 mock-http 通道结论对 subagent / workflow 通用',
     ],
     summary: [

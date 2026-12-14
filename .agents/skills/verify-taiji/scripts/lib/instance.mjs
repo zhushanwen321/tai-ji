@@ -596,6 +596,25 @@ export function createInstance(options = {}) {
     settings.retry = { ...(settings.retry ?? {}), enabled: false }
     fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`)
 
+    // 2.5) config/providers.json 顶层 scopedModels：workflow 成员派发模型白名单
+    //（scoped-models 设计，权威文件 = <agentDir>/config/providers.json）。成员演员模型
+    //（llm.models 全集）必须入白名单，否则 workflow agent 调用按 scoped 校验拒单
+    //（「outside the scoped-models allowlist」）。合并语义：模板种子条目保留，只追加。
+    const providersConfigDir = path.join(agentDir, 'config')
+    const providersConfigPath = path.join(providersConfigDir, 'providers.json')
+    fs.mkdirSync(providersConfigDir, { recursive: true })
+    let providersConfig = {}
+    try {
+      const parsed = JSON.parse(fs.readFileSync(providersConfigPath, 'utf8'))
+      if (parsed && typeof parsed === 'object') providersConfig = parsed
+    } catch {
+      /* 模板种子理论上已写入；缺失时以空对象起 */
+    }
+    const scoped = new Set(Array.isArray(providersConfig.scopedModels) ? providersConfig.scopedModels : [])
+    for (const id of actors) scoped.add(`${providerId}/${id}`)
+    providersConfig.scopedModels = [...scoped]
+    fs.writeFileSync(providersConfigPath, `${JSON.stringify(providersConfig, null, 2)}\n`)
+
     // 3) subagents/config.json：engineDefaults.pi = 孙进程缺省模型（pi 引擎无 config 时
     //    会继承主 agent 模型；显式写死让「子演员」与主 agent 区分开，且不依赖派发参数）
     const subagentsPath = path.join(agentDir, 'subagents', 'config.json')

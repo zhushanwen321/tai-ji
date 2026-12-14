@@ -29,31 +29,32 @@ const WORKFLOW_SCRIPT = path.join(SKILL_ROOT, 'fixtures', 'workflows', 'fanout-c
 
 const MAIN_MODEL = 'mock-1'
 const SUB_MODEL = 'mock-sub-a'
+const SUB_MODEL_W0 = 'mock-sub-w0'
+const SUB_MODEL_W1 = 'mock-sub-w1'
 const SUB_CANARY = 'GRANDCHILD_MOCK_CANARY_9c1d'
 const WF_CANARY_PREFIX = 'FANOUT_MEMBER_STEP_'
 
-/** 成员队 step0：段 A 的 canary 文本步；step1-6：段 B 的 [SO, SO, stop, stop, stop, stop]
- * 奇偶形态（每成员 3 请求：SO 轮 → stop 轮 → 收尾轮——成员引擎在干净 stop 后仍有
- * 一轮收尾请求，2026-11-03 实测：队列只备 4 步时收尾轮命中耗尽 404，按收尾边沿判成败
- * 语义成员被判 failed，canary 产出与 stop 轮全对也无效）。 */
+/** 成员队列（段 A 专属模型）：canary 文本步 + 3 个收尾 stop 步。
+ * 新引擎下成员轮在干净 stop 后仍有收尾请求，队尾备足 stop 防收尾轮命中耗尽 404
+ * （2026-11-03 实测：缺失时收尾轮 404 即成员终局错误）。 */
 const memberQueue = [
   { text: SUB_CANARY, stopReason: 'stop' },
-  // [2026-10-24 终态边沿语义] 成员轮成败判定只产自引擎收尾边沿（设计 §3.3.1 聚合
-  // 不变量 2，output-collector.ts collectOutcome）——成员队列必须以 stop 步收尾：
-  // 纯 toolUse 队列让成员引擎永不停轮、直到队列耗尽 404，收尾边沿=错误 → 成员
-  // failed（parsedOutput 已产出也不豁免，旧「SO 边沿结算、收尾错误是噪音」形态
-  // 已废除）。[SO, SO, stop, stop, stop, stop] 奇偶形态：两成员共享同一 per-model
-  // 游标时任意请求交错序下，每成员第 1 请求落 SO 位、第 2/3 请求落 stop 位
-  //（引擎干净停 → engineStopReason=stop → delivered；第 3 请求 = 收尾轮，2026-11-03
-  // 实测补步——缺失时收尾轮 404 即成员终局错误）。
-  ...Array.from({ length: 2 }, (_, i) => ({
-    // 工具名下划线形态（pi 工具名 snake_case 规范，e1e42d549）：成员 worker 注册表
-    // 里是 structured_output——连字符形态触发「Tool not found」→ 成员引擎 retry-reminder
-    // 循环到队列耗尽 404（2026-11-03 第六次现场实证：pi-subagent-*.jsonl L20）。
-    toolCalls: [{ name: 'structured_output', args: { summary: `${WF_CANARY_PREFIX}${i}_CANARY` } }],
-    stopReason: 'toolUse',
-  })),
+  // [2026-12-14 B17 实测修正] 新引擎下 structured_output 调用后成员轮继续（SO 不再是
+  // 终轮边沿，引擎继续请求直到 stop）；且 workflow 成员 spawn 顺序发起，共享 per-model
+  // 游标下先跑成员会连吃多条 SO 步，后跑成员首请求命中 stop 步 → 无 SO 调用 →
+  // schema_deterministic 失败。确定性修复 = fanout-partial 同款 per-member model 隔离：
+  // 段 B 两成员各自专属模型队列（SUB_MODEL_W0/W1 = [SO, stop, stop, stop]），结构性
+  // 消除交错竞态；本队列只服务段 A 单成员。
   { text: 'done', stopReason: 'stop' },
+  { text: 'done', stopReason: 'stop' },
+  { text: 'done', stopReason: 'stop' },
+]
+
+/** 段 B workflow 成员专属队列（per-member model 隔离；每成员首请求必落 SO 位，
+ * 后续 stop 收尾 + 收尾轮）。工具名下划线形态（pi 工具名 snake_case 规范，e1e42d549）：
+ * 连字符形态触发「Tool not found」→ 成员 retry-reminder 循环到队列耗尽 404。 */
+const wfMemberQueue = (i) => [
+  { toolCalls: [{ name: 'structured_output', args: { summary: `${WF_CANARY_PREFIX}${i}_CANARY` } }], stopReason: 'toolUse' },
   { text: 'done', stopReason: 'stop' },
   { text: 'done', stopReason: 'stop' },
   { text: 'done', stopReason: 'stop' },
@@ -99,8 +100,13 @@ export const meta = {
               name: 'workflow_run',
               args: {
                 name: WORKFLOW_SCRIPT,
-                model: `mockllm/${SUB_MODEL}`,
-                args: { tasks: ['第一路：报出你剧本里的 canary', '第二路：报出你剧本里的 canary'] },
+                model: `mockllm/${SUB_MODEL_W0}`,
+                args: {
+                  tasks: ['第一路：报出你剧本里的 canary', '第二路：报出你剧本里的 canary'],
+                  // per-member model 隔离（fanout-partial 同款）：两成员各自专属队列，
+                  // 结构性消除共享游标下「先跑成员连吃 SO 步、后跑成员首请求命中 stop」的交错竞态
+                  models: [`mockllm/${SUB_MODEL_W0}`, `mockllm/${SUB_MODEL_W1}`],
+                },
               },
             },
           ],
@@ -112,7 +118,12 @@ export const meta = {
         { text: 'parent-idle-2', stopReason: 'stop' },
       ],
       [`mockllm/${SUB_MODEL}`]: memberQueue,
+      [`mockllm/${SUB_MODEL_W0}`]: wfMemberQueue(0),
+      [`mockllm/${SUB_MODEL_W1}`]: wfMemberQueue(1),
     },
+    // 全部成员模型注册进 provider 模型清单（ensureLlm 按 llm.models 写 models.json；
+    // 显式 model 会过 assertModelInCatalog 目录校验，缺一即工具拒单）。
+    models: [MAIN_MODEL, SUB_MODEL, SUB_MODEL_W0, SUB_MODEL_W1],
     mainModel: MAIN_MODEL,
     subModel: SUB_MODEL,
   },
@@ -122,9 +133,9 @@ export const meta = {
     'canary 文本出现在 record / 子会话产物（孙进程真的产出了 mock 回复）',
     'workflow 派发：session.getWorkflows 出现 run 且 status=done',
     'run record 两成员 outcome=done 且 canary 摘要落盘',
-    'mock.requests 出现 ≥3 条 model=mock-sub-a 请求（1 段 A + ≥2 段 B，孙进程打到 mock 的铁证）',
+    'mock.requests 出现 ≥3 条成员模型（mock-sub-a/w0/w1）有效请求（200；段 A 1 + 段 B 每成员 ≥1，孙进程打到 mock 的铁证）',
     '两段主轮都以 message.complete 收尾（主 agent 控制组吃到各自队列步）',
-    '终局 run 的 subagent.setModel 被拒绝：failures 含该 runId 且 reason 含「已终局」（判终局断言执法，2026-10-23 D1-U3 直读改写后的行为锚）',
+    '终局 run 的 subagent.setModel 被拒绝：failures/RPC error 含 already_terminal 终局语义（判终局断言执法；新引擎错误码词表 already_terminal，旧「已终局」中文词已退役）',
   ],
   notProvable: [
     'UI 面：workflow overlay / 托盘面板 / subagent 详情（A 通道，归后续 UI 剧本）',
@@ -407,7 +418,7 @@ export async function run(ctx) {
   // 只计 HTTP 200：成员 done 后的收尾轮会命中「剧本耗尽」404（预期形态），混入计数会稀释
   // 「孙进程真的跑到 LLM」的断言强度；404 单列 stats 供核对。
   const allRequests = instance.mockLlm?.requests ?? []
-  const childRequests = allRequests.filter((r) => r.model === SUB_MODEL)
+  const childRequests = allRequests.filter((r) => [SUB_MODEL, SUB_MODEL_W0, SUB_MODEL_W1].includes(r.model))
   const childOk = childRequests.filter((r) => r.status === 200)
   const child404 = childRequests.filter((r) => r.status !== 200)
   ev.step({
@@ -420,9 +431,9 @@ export async function run(ctx) {
       models: [...new Set(allRequests.map((r) => r.model))].join(','),
     },
   })
-  ev.assert('铁证：mock 收到 ≥3 条成员模型的有效请求（200；段 A 1 + 段 B ≥2）', childOk.length >= 3, {
+  ev.assert('铁证：mock 收到 ≥3 条成员模型的有效请求（200；段 A 1 + 段 B 每成员 ≥1）', childOk.length >= 3, {
     channel: 'C',
-    expected: `≥3 × model=${SUB_MODEL} status=200`,
+    expected: `≥3 × model∈{${SUB_MODEL}, ${SUB_MODEL_W0}, ${SUB_MODEL_W1}} status=200`,
     actual: `${childOk.length} 条 200（steps=${childOk.map((r) => r.stepIndex).join(',')}）+ ${child404.length} 条非 200（耗尽收尾轮，预期）`,
   })
   ev.attach(
@@ -450,13 +461,14 @@ export async function run(ctx) {
     setErr = String(e?.message ?? e)
   }
   const failure = (setReply?.failures ?? []).find((f) => f.runId === run.runId)
-  // 拒绝到达的两种合法形态（capabilities/model.md 三形态判别 + 宿主分型码透传）：
-  // ① 回执 failures 组件含已终局 reason；② RPC error（subagent_model_switch_failed 分型）message 含已终局文案
-  const rejectedViaFailures = Boolean(failure) && /已终局/.test(String(failure?.reason ?? ''))
-  const rejectedViaRpcError = /subagent_model_switch_failed/.test(setErr) && /已终局/.test(setErr)
-  ev.assert('C① 终局 run 的 setModel 被拒绝（failures 组件或 RPC error 含已终局语义）', rejectedViaFailures || rejectedViaRpcError, {
+  // 拒绝到达的两种合法形态（capabilities/model.md 三形态判别 + 宿主分型码透传；
+  // 新引擎错误码词表 = already_terminal，宿主网关透传真实 code/message 不再笼统折算）：
+  // ① 回执 failures 组件含终局拒绝 reason；② RPC error 含 already_terminal 终局语义
+  const rejectedViaFailures = Boolean(failure) && /already[_ ]terminal/i.test(String(failure?.reason ?? ''))
+  const rejectedViaRpcError = /already[_ ]terminal/i.test(setErr)
+  ev.assert('C① 终局 run 的 setModel 被拒绝（failures 组件或 RPC error 含 already_terminal 终局语义）', rejectedViaFailures || rejectedViaRpcError, {
     channel: 'B',
-    expected: `failures 含 runId=${run.runId} 且 reason 含「已终局」，或 RPC error（subagent_model_switch_failed）含「已终局」文案`,
+    expected: `failures 含 runId=${run.runId} 且 reason 含 already terminal 终局语义，或 RPC error 含 already_terminal`,
     actual: setErr
       ? `RPC error: ${setErr.slice(0, 300)}`
       : JSON.stringify({ members: setReply?.members, failures: setReply?.failures, summary: setReply?.summary }).slice(0, 400),

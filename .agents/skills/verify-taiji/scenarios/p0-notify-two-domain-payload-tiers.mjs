@@ -141,13 +141,19 @@ export const meta = {
 				{ text: 'A15-GROUPB-EDGE2-ACK', stopReason: 'stop' },
 				{ text: 'A15-GROUPB-ACK-SPARE', stopReason: 'stop' },
 			],
-			// workflow 组成员：SO 在途步 ×N（双钩子跑道）+ 带文本 stop 收尾步。
+			// workflow 组成员：SO 在途步 ×N（双钩子跑道）+ 带文本 stop 收尾步 + 收尾轮补步。
+			// 工具名下划线形态（pi 工具名 snake_case 规范，e1e42d549）：连字符形态触发
+			// 「Tool not found」→ 成员 retry-reminder 循环耗尽队列，双钩子跑道失真。
 			[`mockllm/${SUB_MODEL}`]: [
 				...Array.from({ length: WF_MEMBER_SO_STEPS }, (_, i) => ({
-					toolCalls: [{ name: 'structured-output', args: { summary: `A15 wf step ${i}` } }],
+					toolCalls: [{ name: 'structured_output', args: { summary: `A15 wf step ${i}` } }],
 					stopReason: 'toolUse',
 				})),
 				{ text: WF_CANARY, stopReason: 'stop' },
+				// 收尾轮补步（2026-11-03 实测：干净 stop 后成员仍有一轮收尾请求，
+				// 队列不备足 stop 时收尾轮命中耗尽 404 → 成员被判 failed）。
+				{ stopReason: 'stop' },
+				{ stopReason: 'stop' },
 			],
 		},
 		mainModel: MAIN_MODEL,
