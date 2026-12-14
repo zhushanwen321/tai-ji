@@ -132,6 +132,14 @@ export async function run(ctx) {
       actual: degraded ? '降级占位出现（读 html-preview-meta 取原因）' : '正常态',
     })
     await ui.expectVisible('testid=html-preview-frame', { timeoutMs: 15_000 })
+    // iframe 元素可见 ≠ 文档已加载：用 frameLocator 跨 frame 断正文（白屏 = 服务/白名单失败）
+    await page.frameLocator('[data-testid="html-preview-frame"]').locator('[data-verify="fullscreen"]')
+      .waitFor({ state: 'visible', timeout: 15_000 })
+    ev.assert('A: iframe 内文档真的加载（正文节点可见）', true, {
+      channel: 'A',
+      expected: 'frame 内 [data-verify=fullscreen] 可见',
+      actual: '可见',
+    })
     const inlineSandbox = await ui.attr('testid=html-preview-frame', 'sandbox')
     const inlineSrc = await ui.attr('testid=html-preview-frame', 'src')
     ev.assert('A: 内联 iframe sandbox = allow-scripts 单权限', inlineSandbox === 'allow-scripts', {
@@ -144,12 +152,20 @@ export async function run(ctx) {
       expected: 'local-file:///…/.tmp/verify-fullscreen.html?r=1',
       actual: String(inlineSrc).slice(0, 200),
     })
+    await page.locator('[data-testid="html-preview-inline"]').scrollIntoViewIfNeeded()
     await ev.shot(await instance.page(), 'html-preview-inline-default')
 
     // ── 全屏 Dialog ────────────────────────────────────────
     await ui.click('testid=html-preview-fullscreen')
     await ui.expectVisible('testid=html-preview-fullscreen-dialog', { timeoutMs: 15_000 })
     await ui.expectVisible('testid=html-preview-fullscreen-frame', { timeoutMs: 15_000 })
+    await page.frameLocator('[data-testid="html-preview-fullscreen-frame"]').locator('[data-verify="fullscreen"]')
+      .waitFor({ state: 'visible', timeout: 15_000 })
+    ev.assert('A: 全屏 iframe 内文档真的加载（正文节点可见）', true, {
+      channel: 'A',
+      expected: 'frame 内 [data-verify=fullscreen] 可见',
+      actual: '可见',
+    })
     const fullSandbox = await ui.attr('testid=html-preview-fullscreen-frame', 'sandbox')
     ev.assert('A: 全屏 iframe sandbox = allow-scripts 单权限', fullSandbox === 'allow-scripts', {
       channel: 'A',
