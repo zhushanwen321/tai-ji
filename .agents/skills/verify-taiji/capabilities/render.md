@@ -282,9 +282,10 @@ testid 权威：`docs/testing/01-chat-panel-composer.md` §3（对话流锚点�
 - iframe 用 `allow-scripts` + **无** `allow-same-origin`：产物里的
   `localStorage`/`parent.document` 访问会抛错，这是 sandbox 语义，不是产物 bug。
 - 高度自适应是**明确放弃**的（设计 §6.3 实施降级）；不要写「高度等于内容高度」的断言。
-- **验收 fixture 的 cwd 不要用 `os.tmpdir()`**：macOS `/var` 是 `/private/var` 符号链接，
-  会话 `.tmp/` 准入的 realpath 复核会按真实路径重算 encodeCwd，与 pi 会话目录名不匹配 →
-  `out_of_whitelist` 降级（实测事故）。fixture cwd 放 `~/.taiji-dev/` 下即可。
+- **验收 fixture 的 cwd 可用 `os.tmpdir()`**：macOS 上它是 `/var/...` 而真实路径是
+  `/private/var/...`（符号链接父目录）。`.tmp` 准入的 realpath 复核按**同一会话 cwd 的
+  真实形态**比对（不是用真实路径重算 encodeCwd），符号链接父目录不会误拒；若出现
+  `out_of_whitelist` 降级，先复核这条比对链。
 - 全屏 Dialog 有入场过渡：元素 `visible` 在过渡起始帧即成立，立即截图会拍到半透明中间态；
   等面板 `getComputedStyle(...).opacity === '1'` 后再截图。
 - HTML 产物写盘位置推荐 `artifacts/`；写到项目 cwd 也能渲染（白名单含 `<dataDir>` 前缀

@@ -6,10 +6,9 @@
  * 自建临时目录，HTML 落在 `<cwd>/.tmp/`（会话项目 `.tmp/` 子树是读/预检通道的白名单域，
  * 与 artifacts 产物子树同族）——避免产物 sessionId 在 faux 脚本里不可知的时序问题。
  *
- * cwd 选 `~/.taiji-dev/` 下（**不要用 os.tmpdir()**）：macOS `/var` 是 `/private/var` 的
- * 符号链接，会话 `.tmp/` 准入的 realpath 复核按真实路径重算 encodeCwd，会与 pi 会话目录
- * 名（按 `/var/...` 编码）不匹配 → out_of_whitelist 降级。这是验收集路径选择坑，不是产品
- * 缺陷（真实项目一般在 /Users 下无符号链接）。
+ * cwd 用 `os.tmpdir()`：macOS 上它是 `/var/...`，而真实路径是 `/private/var/...`（符号
+ * 链接父目录）——本剧本同时充当 `.tmp` 准入 realpath 复核的回归样本：复核必须按同一会话
+ * cwd 的真实形态比对，而不是用真实路径重算 encodeCwd（后者会与 pi 会话目录名不匹配）。
  *
  * 覆盖链路：
  *   A：html-preview-inline 正常态（非降级）→ html-preview-frame 挂载（sandbox=allow-scripts）
@@ -85,7 +84,7 @@ export async function run(ctx) {
     'faux 队列 per-pi 进程一次加载：本剧本单步响应，首轮消费后耗尽',
   ]
 
-  const cwd = fs.mkdtempSync(path.join(os.homedir(), '.taiji-dev', 'verify-html-preview-cwd-'))
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'taiji-verify-html-preview-'))
   const artifactPath = path.join(cwd, '.tmp', 'verify-fullscreen.html')
   fs.mkdirSync(path.dirname(artifactPath), { recursive: true })
   fs.writeFileSync(artifactPath, HTML, 'utf8')
