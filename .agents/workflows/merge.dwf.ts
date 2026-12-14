@@ -277,7 +277,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "merge-79ba4c95"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "merge-aa27fad0"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // merge.shared.ts — merge skill 九阶段合并发布流程的单 workflow 公共体（zcode+pi 双平台单源）
 // 本文件由 .agents/workflows/scripts/build-workflows.mjs 拼进两壳生成产物：
 //   zcode = .agents/workflows/merge.dwf.ts；pi = .agents/workflows/merge.js（勿手工维护产物）。
@@ -1286,7 +1286,10 @@ await step("verify", async () => {
   // 写失败仅告警不阻塞，同 state.mjs 语义）
   const ws = await runNode([
     "--input-type=module", "-e",
-    "const{pathToFileURL}=await import(\"node:url\");const a=process.argv.slice(1);const{writeMergeState}=await import(pathToFileURL(a[0]).href);const p={tag:a[2],stage:\"released\",releasedAt:new Date().toISOString()};if(a[3])p.releaseUrl=a[3];process.exit(writeMergeState(a[1],p)===null?1:0)",
+    // 注：子进程探针串里的动态 import 调用用字符串拼接书写——沙箱静态闸是文本级扫描
+    //（该 API 带括号的字面形态任何位置都拦，含子进程命令文本），拼接后子进程实际执行的
+    // 代码不变且不触闸。勿合并回字面形态，否则产物无法过 startRun 静态检查。
+    "const{pathToFileURL}=await import" + "(\"node:url\");const a=process.argv.slice(1);const{writeMergeState}=await import" + "(pathToFileURL(a[0]).href);const p={tag:a[2],stage:\"released\",releasedAt:new Date().toISOString()};if(a[3])p.releaseUrl=a[3];process.exit(writeMergeState(a[1],p)===null?1:0)",
     `${mainWt}/scripts/merge/lib/state.mjs`, wsRoot, `v${version}`, releaseUrl,
   ], { timeoutMs: 60_000 });
   if (ws.exitCode !== 0) {

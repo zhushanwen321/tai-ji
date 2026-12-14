@@ -47,10 +47,11 @@ usage: |
 // 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
-// 公共体（pr-lifecycle.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)
-// 链式调用 + ask<T> 泛型 + world.run + files.read + report + artifact。pi 引擎原生支持
-// 两字符串 agent 链式签名（阶段 1b），schema 经本壳顶层 registerAskSchemas 注入引擎注册表；
-// 构建管线（scripts/build-workflows.mjs）只做 .ask<T>( 类型参数值化（.ask("T", ）与 TS 剥离，
+// 公共体（pr-lifecycle.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona) 两字符串链式 + ask<T> 泛型
+// 链式调用 + ask<T> 泛型 + world.run + files.read + report + artifact。pi 产物由构建管线
+// （scripts/build-workflows.mjs）做构建期原生 AST 翻译：ask 调用点展开为恒信封
+// agent({ name, prompt, schema, model }) 派发（persona 前置，失败回 { __invalidAsk }），
+// SCHEMA_BY_KEY 仅是翻译取 schema 的普通常量（引擎零注册零兼容面）；翻译后的 shared
 // 在 @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
@@ -264,14 +265,12 @@ const SCHEMA_BY_KEY = {
 },
 };;
 
-// ── schema 注册（引擎原生链式签名的 typeKey 表）──
-// 公共体字面 agent(name, persona).ask<T>(...) 的 T 经构建器值化为 typeKey 字符串；
-// 引擎 ask 按本表命中决定是否带 schema 结构化返回；未命中 = 无 schema 散文返回（gate
-// 修复 agent / 环境恢复 agent 的 ask<string> 与无泛型 ask 都落此路）。注册发生在壳顶层
-//（任何公共体正文执行前生效）；wfAgent 适配层已随引擎原生化退役（阶段 1b）。
-// 注：引擎 ask 失败/结构化无效不抛，返回 { __invalidAsk } 标记对象；公共体自有校验
+// ── schema 常量（构建期原生翻译的取表锚）──
+// 公共体 ask<T> 的 T 由构建器在构建期解析为本表条目（SCHEMA_BY_KEY["T"] 内联进派发点）；
+// 引擎零注册零兼容面（引擎注册面已随原生切轨删除）。基元类型与无泛型 ask
+// 不取表 = 无 schema 散文派发。
+// 注：派发失败/结构化无效不抛，翻译层回 { __invalidAsk } 标记对象；公共体自有校验
 //（normalizeReviewResult 等字段检查）会拒绝标记对象走既有重试分支。
-registerAskSchemas(SCHEMA_BY_KEY);
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
 // gate 脚本会派生 pnpm/vitest 子树，spawnSync 超时只杀直接子进程会留孤儿继续写
@@ -587,7 +586,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-f8c8e17a"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-9d3e8e99"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -1083,18 +1082,23 @@ async function gateFixLoop(stepId, gateName, runGate, onPass, extraFixContext, o
         // GUI 显示，const 赋值形态会把显示名顶成变量名；此处每轮新建单次 ask，无引用复用，
         // 链式语义等价
         const ctxTxt = extraFixContext ? `\n\n${await extraFixContext()}` : "";
-        await agent(`gate-fix-${stepId}-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。").ask([
-            `workflow step "${stepId}" 第 ${round} 轮验证失败（gate：${gateName}，复跑口径：${scopeText}），输出摘要（末 60 行）：`,
-            tailLines(`${last.stderr}\n${last.stdout}`, 60),
-            "",
-            "要求：",
-            "1. 修复上述输出的全部问题，只改与失败直接相关的文件。",
-            `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: gate ${stepId} round ${round}"。`,
-            "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
-            "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-            `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
-            "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
-        ].join("\n") + ctxTxt);
+        await (async () => {
+            const __wfAskPromptArg = ([
+                `workflow step "${stepId}" 第 ${round} 轮验证失败（gate：${gateName}，复跑口径：${scopeText}），输出摘要（末 60 行）：`,
+                tailLines(`${last.stderr}\n${last.stdout}`, 60),
+                "",
+                "要求：",
+                "1. 修复上述输出的全部问题，只改与失败直接相关的文件。",
+                `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: gate ${stepId} round ${round}"。`,
+                "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
+                "4. 修不完的部分在回复中明确说明，不要静默跳过。",
+                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+                "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
+            ].join("\n") + ctxTxt);
+            const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+            const __wfAskRaw = await agent({ name: `gate-fix-${stepId}-r${round}`, prompt: "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。" + "\n\n" + __wfAskPrompt, model: $CTX.model });
+            return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+        })();
         const dirt = await dirtyWorktree();
         if (dirt !== "") {
             log(`[gate-fix:${stepId}] agent 返回后存在未提交改动（轻量模式不停机，随终态清扫提交）：\n${dirt}`);
@@ -1434,7 +1438,6 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                     // 结构化返回失败防御（对齐 review-fix-loop / dev-merge-gates 同源机制 2026-09-30）：
                     // 同一 reviewer 回注失败原因重试一次——报告通常已写盘，重试只需重出有效 JSON；
                     // 两次均败才抛给外层 catch 走 review-failure 终态。
-                    const reviewer = agent(`reviewer-${d.name}-a${attempt}-r${round}`, "你是资深代码评审员：只读审查，绝不修改任何文件；每个发现都要有你亲自读到的代码证据。");
                     const promptLines = [
                         `第 ${round}/${maxRounds} 轮评审（维度：${d.name}；topic=${topic}，round=${round}）。`,
                         "",
@@ -1453,7 +1456,12 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                             const retryNote = retryAttempt > 1
                                 ? ["", `上一次返回被判为无效（原因：${lastErr}）。报告 ${rDir}/review-${d.name}.md 若已写好，以已有报告为准重新输出有效 JSON；未写好则补齐报告与 JSON 后重出。`]
                                 : [];
-                            return await reviewer.ask("ReviewerVerdict", [...promptLines, ...retryNote].filter(Boolean).join("\n"));
+                            return await (async () => {
+                                const __wfAskPromptArg = ([...promptLines, ...retryNote].filter(Boolean).join("\n"));
+                                const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                                const __wfAskRaw = await agent({ name: `reviewer-${d.name}-a${attempt}-r${round}`, prompt: "你是资深代码评审员：只读审查，绝不修改任何文件；每个发现都要有你亲自读到的代码证据。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["ReviewerVerdict"], model: $CTX.model });
+                                return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                            })();
                         }
                         catch (e) {
                             lastErr = e instanceof Error ? e.message : String(e);
@@ -1542,8 +1550,6 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
         // 分步赋值（非 const 初始化器形态）：编译器静态分析只对非「变量声明初始化器」的
         // agent() 提取模板名做 GUI 显示；此 actor 在下方重试循环内续聊（同一引用多次
         // ask），不能链式化
-        let aggAgent;
-        aggAgent = agent(`aggregator-a${attempt}-r${round}`, "你是评审聚合裁决员：跨维度合并去重、证据裁决从严（无实证不进修复队列）、跨轮身份判定准确、修复分组遵循组内相关/组间独立；只读报告与代码，不改代码。");
         const aggPrompt = [
             `第 ${round} 轮评审聚合裁决（topic=${topic}，round=${round}）。`,
             "",
@@ -1573,7 +1579,12 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                 const retryNote = attempt2 > 1
                     ? ["", `上一次返回被判为无效（原因：${aggErr}）。若聚合报告已写好，以已有报告为准重新输出有效 JSON；否则补齐重出。`]
                     : [];
-                const candidate = await aggAgent.ask("Aggregation", [aggPrompt, ...retryNote].join("\n"));
+                const candidate = await (async () => {
+                    const __wfAskPromptArg = ([aggPrompt, ...retryNote].join("\n"));
+                    const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                    const __wfAskRaw = await agent({ name: `aggregator-a${attempt}-r${round}`, prompt: "你是评审聚合裁决员：跨维度合并去重、证据裁决从严（无实证不进修复队列）、跨轮身份判定准确、修复分组遵循组内相关/组间独立；只读报告与代码，不改代码。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["Aggregation"], model: $CTX.model });
+                    return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                })();
                 if (!candidate || !Array.isArray(candidate.issues))
                     throw new Error("返回畸形：issues 非数组");
                 if (candidate.groups !== undefined && candidate.groups !== null && !Array.isArray(candidate.groups)) {
@@ -1805,20 +1816,25 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                 const part = await Promise.all(batch.map((g, bi) => {
                     const k = i + bi + 1;
                     const docPath = `${rDir}/aggregate-4-fixer-${k}.md`;
-                    return agent(`review-fix-a${attempt}-r${round}-${g.id}`, "你是资深修复工程师：先验证再修改（疑误报走 disputed 申诉，不盲改不擅放）、小步修复、每条给可复核的自检证据；做不完的如实说明，不静默跳过。").ask("FixOutcome", [
-                        `第 ${round} 轮修复（组 ${g.id}；topic=${topic}，round=${round}）。`,
-                        "",
-                        `第一步：Read 你的修复任务文档 ${docPath}（绝对路径）——组内问题清单、证据与修复指南（guidance）全部在其中，按它逐条修复。聚合总报告可作补充上下文：${agg.reportFile}`,
-                        "",
-                        "要求：",
-                        "1. 问题清单条目经聚合方独立核实，预设为真。核实后确信某条是误报 → 放 disputed 申诉（evidence 必须含 file:line 反证 + 指明聚合方核实遗漏了什么；空洞申诉是 ES3 违规），不盲改；给不出反证就修复。disputed 不终止流程，由人类在 run 结束后裁决。",
-                        "2. 修复全部等级（critical/major/minor）：小步修改，改完跑与改动直接相关的验证（对应包 typecheck 或相关测试）。",
-                        "3. 每条修复给 selfCheck：一条 grep 命令 + 预期结果，证明修复完整、无残留引用。",
-                        "4. 只有 minor 级可 deferred（reason 必须具体：涉及文件/机制/代价）；critical/major 禁止延迟。",
-                        "5. 同批有其他修复组并行工作：只改本组问题涉及的文件；如修复确需触碰组外文件，先确认它不在其他组清单内（并行冲突），并在 affectedFiles 如实报告。",
-                        "6. 不要自己 commit——改动留在工作区，全部组完成后由工作流统一 git add 显式路径 + commit。commitMessage 返回空串。",
-                        "7. 返回 JSON：fixes / disputed / deferred / commitMessage（issueId 与任务文档中一致，原样引用）。",
-                    ].join("\n"));
+                    return (async () => {
+                        const __wfAskPromptArg = ([
+                            `第 ${round} 轮修复（组 ${g.id}；topic=${topic}，round=${round}）。`,
+                            "",
+                            `第一步：Read 你的修复任务文档 ${docPath}（绝对路径）——组内问题清单、证据与修复指南（guidance）全部在其中，按它逐条修复。聚合总报告可作补充上下文：${agg.reportFile}`,
+                            "",
+                            "要求：",
+                            "1. 问题清单条目经聚合方独立核实，预设为真。核实后确信某条是误报 → 放 disputed 申诉（evidence 必须含 file:line 反证 + 指明聚合方核实遗漏了什么；空洞申诉是 ES3 违规），不盲改；给不出反证就修复。disputed 不终止流程，由人类在 run 结束后裁决。",
+                            "2. 修复全部等级（critical/major/minor）：小步修改，改完跑与改动直接相关的验证（对应包 typecheck 或相关测试）。",
+                            "3. 每条修复给 selfCheck：一条 grep 命令 + 预期结果，证明修复完整、无残留引用。",
+                            "4. 只有 minor 级可 deferred（reason 必须具体：涉及文件/机制/代价）；critical/major 禁止延迟。",
+                            "5. 同批有其他修复组并行工作：只改本组问题涉及的文件；如修复确需触碰组外文件，先确认它不在其他组清单内（并行冲突），并在 affectedFiles 如实报告。",
+                            "6. 不要自己 commit——改动留在工作区，全部组完成后由工作流统一 git add 显式路径 + commit。commitMessage 返回空串。",
+                            "7. 返回 JSON：fixes / disputed / deferred / commitMessage（issueId 与任务文档中一致，原样引用）。",
+                        ].join("\n"));
+                        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                        const __wfAskRaw = await agent({ name: `review-fix-a${attempt}-r${round}-${g.id}`, prompt: "你是资深修复工程师：先验证再修改（疑误报走 disputed 申诉，不盲改不擅放）、小步修复、每条给可复核的自检证据；做不完的如实说明，不静默跳过。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["FixOutcome"], model: $CTX.model });
+                        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                    })();
                 }));
                 outcomes.push(...part);
             }
@@ -1915,15 +1931,25 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                         // 失败照常终止交人工。
                         const firstErr = (commitRes.stderr.trim() || commitRes.stdout.trim()).slice(0, 4000);
                         log(`统一 git commit 失败（exit ${commitRes.exitCode}）——派环境恢复 agent 处置后重试：${firstErr.split("\n")[0] ?? ""}`);
-                        const envFixer = agent(`commit-env-fix-r${round}`, "你是环境恢复执行员：只执行提交前检查报错中写明的环境恢复命令（如包管理器存储路径修复）。绝不修改任何文件内容，绝不执行 git add/commit，绝不跳过检查（禁 --no-verify 与 SKIP_* 变量）。无法靠环境命令解决的失败如实说明，绝不绕过。");
-                        const envReply = await envFixer.ask("string", [
-                            "git commit 被提交前自动检查（pre-commit hook）拦截，报错输出如下。",
-                            "若报错文本写明了恢复动作（环境修复命令），执行它们，然后回复「已执行：<命令与结果>」；",
-                            "若需要修改仓库内任何文件才能恢复，不要动手——回复「需人工处置：<原因>」。",
-                            "",
-                            "报错输出：",
-                            firstErr,
-                        ].join("\n"));
+                        const envReply = await (async () => {
+                            const __wfAskPromptArg = ([
+                                "git commit 被提交前自动检查（pre-commit hook）拦截，报错输出如下。",
+                                "若报错文本写明了恢复动作（环境修复命令），执行它们，然后回复「已执行：<命令与结果>」；",
+                                "若需要修改仓库内任何文件才能恢复，不要动手——回复「需人工处置：<原因>」。",
+                                "",
+                                "报错输出：",
+                                firstErr,
+                            ].join("\n"));
+                            const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                            const __wfAskRaw = await agent({ name: `commit-env-fix-r${round}`, prompt: "你是环境恢复执行员：只执行提交前检查报错中写明的环境恢复命令（如包管理器存储路径修复）。绝不修改任何文件内容，绝不执行 git add/commit，绝不跳过检查（禁 --no-verify 与 SKIP_* 变量）。无法靠环境命令解决的失败如实说明，绝不绕过。" + "\n\n" + __wfAskPrompt, model: $CTX.model });
+                            return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                        })();
+                        // 非文本失败标记在 split 前显式拒绝（获批源缺陷修复）：基元 ask 失败回
+                        // { __invalidAsk } 对象，直接 split 会 TypeError（split is not a function），
+                        // 失败被平台异常噪声淹没。禁止 String(envReply) 把失败伪装成正常文本。
+                        if (typeof envReply !== "string") {
+                            throw new Error(`环境恢复 agent 返回非文本失败标记（无有效环境修复回复）：${JSON.stringify(envReply)}——按失败处置，人工核对该 pre-commit 报错（${firstErr.split("\n")[0] ?? ""}）后重新发起本 workflow`);
+                        }
                         log(`环境恢复 agent 回复（末 15 行）：\n${envReply.split("\n").slice(-15).join("\n")}`);
                         commitRes = await runSh("sh", ["-c", commitShScript(["commit", "-m", commitMsg])], { timeoutMs: 7_200_000 });
                         if (commitRes.exitCode !== 0) {
@@ -1949,7 +1975,6 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                                 // before 快照（每次尝试派发前重取，对齐参照实装；复用既有 dirtyLines + porcelainPath）
                                 const before = new Set((await dirtyLines()).map(porcelainPath));
                                 // 补修 agent（每次尝试重建，序号 = 当前尝试次数 + 1——裸名第二次必撞名，参照实装同款教训）
-                                const repairAgent = agent(`commit-content-fix-r${round}-a${repairTries + 1}`, "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件与检查器本体，不 commit（工作流统一提交），绝不 --no-verify 与 SKIP_* 变量。无法修复时如实返回 repairedFiles 空数组并说明原因。");
                                 const repairPrompt = (retryNote) => [
                                     `workflow pr-lifecycle cr-fix 第 ${round} 轮——修复改动统一 commit 被提交前自动检查（pre-commit）拦截，环境恢复后重试仍失败（content 类：恢复需要修改仓库内文件，报错写明了具体动作）。`,
                                     "你的职责 = 按报错写明的恢复动作完成内容补全（如补登记、补配套改动），使该 commit 重试可以通过。",
@@ -1964,7 +1989,12 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                                     '4. 返回严格 JSON：{ "repairedFiles": ["<补修涉及的全部文件>"], "note": "<一句补修说明>" }——repairedFiles 列全部你实际改动的文件（不只报错点名文件，供对账核对越权）。',
                                     ...retryNote,
                                 ].join("\n");
-                                const firstAsk = await repairAgent.ask("CommitRepairReport", repairPrompt([]));
+                                const firstAsk = await (async () => {
+                                    const __wfAskPromptArg = (repairPrompt([]));
+                                    const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                                    const __wfAskRaw = await agent({ name: `commit-content-fix-r${round}-a${repairTries + 1}`, prompt: "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件与检查器本体，不 commit（工作流统一提交），绝不 --no-verify 与 SKIP_* 变量。无法修复时如实返回 repairedFiles 空数组并说明原因。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["CommitRepairReport"], model: $CTX.model });
+                                    return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                                })();
                                 // 计数立即 +1（先于任何判定——终态「尝试次数」即该值，不可修场景显示 1；回注重试不消耗次数）
                                 repairTries += 1;
                                 // 字段级校验（repairedFiles 数组、note 非空字符串）：失败回注原因重试一次，再败 fix-failure
@@ -1972,7 +2002,12 @@ async function runCrFixOnce(diffBase, batch1Paths, attempt) {
                                 if (report === null) {
                                     const invalidWhy = "返回非对象，或 repairedFiles 非数组，或 note 非非空字符串";
                                     log(`补修 agent 结构化返回无效（${invalidWhy}），回注失败原因重试一次`);
-                                    const retryAsk = await repairAgent.ask("CommitRepairReport", repairPrompt(["", `上一次返回被判为无效（原因：${invalidWhy}）。重新输出有效 JSON。`]));
+                                    const retryAsk = await (async () => {
+                                        const __wfAskPromptArg = (repairPrompt(["", `上一次返回被判为无效（原因：${invalidWhy}）。重新输出有效 JSON。`]));
+                                        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                                        const __wfAskRaw = await agent({ name: `commit-content-fix-r${round}-a${repairTries + 1}`, prompt: "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件与检查器本体，不 commit（工作流统一提交），绝不 --no-verify 与 SKIP_* 变量。无法修复时如实返回 repairedFiles 空数组并说明原因。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["CommitRepairReport"], model: $CTX.model });
+                                        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                                    })();
                                     if (!isValidRepairReport(retryAsk)) {
                                         return finish("fix-failure", round, `补修 agent 结构化返回非法（回注重试后仍无效：${invalidWhy}）；统一 git commit 第 ${repairTries} 次补修后仍被拦截（exit ${commitRes.exitCode}）：${lastContentErr}；补修涉及文件（全部）：${allRepairFiles.join("、") || "（无）"}；改动已 staged 未提交，人工检查 git status 后显式路径处置（环境恢复 agent 回复末段：${String(envReply).slice(-300)}）`);
                                     }
@@ -2279,29 +2314,34 @@ await step("pr-meta", async () => {
             "- 一个文件都没写（全部包均为非发布改动）→ action 必须为 \"no-release\"，且 skipReasons 逐包列出理由；此时禁止返回 action=\"draft\" 或非空 files",
         ]
         : [];
-    const v = await agent("pr-meta", "你是 PR 文案与发布管理工程师：先复核 changeset 完备性（任务一被包含时按分类补起草兜底），再从分支 commit 历史提炼英文 title 与 body；忠实反映改动，不夸大不遗漏，只起草不询问。").ask("PrStageResult", [
-        changesetSection.join("\n"),
-        "",
-        "【任务二：生成 PR title 与 body（英文，无需用户提供）】",
-        "title 规则：conventional commit 风格（fix(scope): short summary；多 scope 取最核心的，或省略 scope）。",
-        "body 规则（三节模板）：",
-        "- ## Summary：改动目的",
-        "- ## Changes：逐条列各 commit 关键改动，合并相关条目；有 changeset 文件一并展示",
-        "- ## Test plan：typecheck/test/lint 结果说明",
-        "- breaking changes 必须标明",
-        "",
-        `commits（git log ${baseHash}..HEAD）：`,
-        tailLines(commits.stdout, 200),
-        "",
-        "diff --stat：",
-        tailLines(diffStat.stdout, 120),
-        "",
-        changesetFiles.length
-            ? `changeset 文件（任务一勿重复声明；任务二在 Changes 节展示）：\n${changesetFiles.join("\n")}`
-            : "changeset 文件：无",
-        "",
-        "返回 JSON：{title, body}（+ 任务一被包含时附 changeset 字段）。",
-    ].join("\n"));
+    const v = await (async () => {
+        const __wfAskPromptArg = ([
+            changesetSection.join("\n"),
+            "",
+            "【任务二：生成 PR title 与 body（英文，无需用户提供）】",
+            "title 规则：conventional commit 风格（fix(scope): short summary；多 scope 取最核心的，或省略 scope）。",
+            "body 规则（三节模板）：",
+            "- ## Summary：改动目的",
+            "- ## Changes：逐条列各 commit 关键改动，合并相关条目；有 changeset 文件一并展示",
+            "- ## Test plan：typecheck/test/lint 结果说明",
+            "- breaking changes 必须标明",
+            "",
+            `commits（git log ${baseHash}..HEAD）：`,
+            tailLines(commits.stdout, 200),
+            "",
+            "diff --stat：",
+            tailLines(diffStat.stdout, 120),
+            "",
+            changesetFiles.length
+                ? `changeset 文件（任务一勿重复声明；任务二在 Changes 节展示）：\n${changesetFiles.join("\n")}`
+                : "changeset 文件：无",
+            "",
+            "返回 JSON：{title, body}（+ 任务一被包含时附 changeset 字段）。",
+        ].join("\n"));
+        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+        const __wfAskRaw = await agent({ name: "pr-meta", prompt: "你是 PR 文案与发布管理工程师：先复核 changeset 完备性（任务一被包含时按分类补起草兜底），再从分支 commit 历史提炼英文 title 与 body；忠实反映改动，不夸大不遗漏，只起草不询问。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["PrStageResult"], model: $CTX.model });
+        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+    })();
     if (!v || !v.title?.trim() || !v.body?.trim()) {
         throw new Error(`pr-meta agent 返回不符合契约：${JSON.stringify(v).slice(0, 200)}`);
     }
@@ -2743,26 +2783,31 @@ await step("gate-suite", async () => {
         // 工作区双通道核查快照是否被触及）
         const beforeSha = await headShaNow();
         // 链式调用：同 gate-fix（每轮新建单次 ask，无引用复用）
-        await agent(`suite-fix-r${round}`, "你是 gate 修复工程师：拿聚合失败清单一次修复（覆盖率缺口与结构度量常同文件同源），只修清单直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。").ask([
-            `gate-suite 第 ${round} 轮验证失败（增量覆盖率 + 结构度量两道 gate${budget.verdict === "fail" ? " + 耗时预算门禁" : ""}${growth?.state === "fail" ? " + 增长快照门" : ""}，输出摘要末 60 行）：`,
-            tailLines(`${cov.stderr}\n${cov.stdout}${met ? `\n${met.stderr}\n${met.stdout}` : ""}${growth?.state === "fail" ? `\n${growth.detail}` : ""}`, 60),
-            "",
-            "失败明细（两道 gate 聚合，按文件聚类阅读）：",
-            "",
-            await coverageFixContext(cov.exitCode === 0),
-            "",
-            await metricsFixContext(met !== null && met.exitCode === 0),
-            ...(budget.verdict === "fail" ? ["", testBudgetFixContext(budget)] : []),
-            ...(growth?.state === "fail" ? ["", growthGateFixContext(growth)] : []),
-            "",
-            "要求：",
-            "1. 修复上述全部问题，只改与失败直接相关的文件；同一文件的多类问题一次修完。",
-            `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: gate-suite round ${round}"。`,
-            "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
-            "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-            `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
-            "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
-        ].join("\n"));
+        await (async () => {
+            const __wfAskPromptArg = ([
+                `gate-suite 第 ${round} 轮验证失败（增量覆盖率 + 结构度量两道 gate${budget.verdict === "fail" ? " + 耗时预算门禁" : ""}${growth?.state === "fail" ? " + 增长快照门" : ""}，输出摘要末 60 行）：`,
+                tailLines(`${cov.stderr}\n${cov.stdout}${met ? `\n${met.stderr}\n${met.stdout}` : ""}${growth?.state === "fail" ? `\n${growth.detail}` : ""}`, 60),
+                "",
+                "失败明细（两道 gate 聚合，按文件聚类阅读）：",
+                "",
+                await coverageFixContext(cov.exitCode === 0),
+                "",
+                await metricsFixContext(met !== null && met.exitCode === 0),
+                ...(budget.verdict === "fail" ? ["", testBudgetFixContext(budget)] : []),
+                ...(growth?.state === "fail" ? ["", growthGateFixContext(growth)] : []),
+                "",
+                "要求：",
+                "1. 修复上述全部问题，只改与失败直接相关的文件；同一文件的多类问题一次修完。",
+                `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: gate-suite round ${round}"。`,
+                "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
+                "4. 修不完的部分在回复中明确说明，不要静默跳过。",
+                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+                "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
+            ].join("\n"));
+            const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+            const __wfAskRaw = await agent({ name: `suite-fix-r${round}`, prompt: "你是 gate 修复工程师：拿聚合失败清单一次修复（覆盖率缺口与结构度量常同文件同源），只修清单直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。" + "\n\n" + __wfAskPrompt, model: $CTX.model });
+            return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+        })();
         const dirt = await dirtyWorktree();
         if (dirt !== "")
             log(`[gate-suite] 修复 agent 返回后存在未提交改动（轻量模式不停机，随终态清扫提交）：\n${dirt}`);
@@ -2868,43 +2913,48 @@ await step("simplify", async () => {
     }
     const contract = contractRead.stdout;
     const reportPath = `${prReviewDir}/pr-workflow/simplify-report.md`;
-    const v = await agent("simplify-apply", "你是代码简化工程师：按固化契约执行，A 档高置信小步落地，B 档与低置信只进报告；一次只做一个简化并验证。").ask("SimplifyResult", [
-        apply
-            ? [
-                "【覆盖声明——本 task 的最高裁决条款】",
-                "本 run 以 simplifyMode=apply 发起，code-simplify skill 的「先报告、用户确认后改」人工确认环节在本上下文视为已获用户授权，授权范围仅 A 档（行为不变）高置信项；B 档（行为敏感）与低置信项只产报告不落地。",
-                "",
-            ]
-            : [
-                "【模式声明】",
-                "本 run 以 simplifyMode=report 发起，code-simplify 的人工确认环节完整保留：只产报告，不改任何代码、不 commit。下方契约中「覆盖声明」与本模式冲突，以本声明为准。",
-                "",
-            ],
-        "【固化契约（simplify-apply.md 原文全文——铁律 / 范围收敛 / A-B 档 / 报告格式 / 审查信号锚点均在此）】",
-        contract,
-        "",
-        "【本次执行上下文】",
-        `baseHash = ${baseHash}`,
-        `范围命令（写死）：git diff ${baseHash}...HEAD（--name-only 取文件清单）`,
-        `报告输出路径 = ${reportPath}`,
-        apply
-            ? [
-                "",
-                "【apply 模式执行要求】",
-                "1. 一次只做一个简化；每项改动后跑相关测试（无对应测试时跑该包 typecheck），失败即回滚这一步。",
-                "2. 仅 A 档高置信项落地；B 档/低置信/无测量手段的性能候选只写报告。",
-                "3. 全部完成后独立 commit：git add <显式路径列表> && git commit -m \"refactor: code-simplify — N 项\"（N = 已应用数）。禁止 git add -A / git add .。",
-                "4. 报告写到「报告输出路径」（已应用 / 仅报告两区，按契约的报告格式）。",
-                "5. 返回 JSON {\"applied\": N, \"proposals\": M}。不设墙钟超时：写操作不被中断，做完为止。",
-            ].join("\n")
-            : [
-                "",
-                "【report 模式执行要求】",
-                "1. 只扫描与写报告，不改代码、不 commit、不写 reportPath 以外的文件。",
-                "2. 报告按契约的报告格式：全部发现为提案，含 A/B 档标注与置信度。",
-                "3. 返回 JSON {\"applied\": 0, \"proposals\": M}。",
-            ].join("\n"),
-    ].join("\n"));
+    const v = await (async () => {
+        const __wfAskPromptArg = ([
+            apply
+                ? [
+                    "【覆盖声明——本 task 的最高裁决条款】",
+                    "本 run 以 simplifyMode=apply 发起，code-simplify skill 的「先报告、用户确认后改」人工确认环节在本上下文视为已获用户授权，授权范围仅 A 档（行为不变）高置信项；B 档（行为敏感）与低置信项只产报告不落地。",
+                    "",
+                ]
+                : [
+                    "【模式声明】",
+                    "本 run 以 simplifyMode=report 发起，code-simplify 的人工确认环节完整保留：只产报告，不改任何代码、不 commit。下方契约中「覆盖声明」与本模式冲突，以本声明为准。",
+                    "",
+                ],
+            "【固化契约（simplify-apply.md 原文全文——铁律 / 范围收敛 / A-B 档 / 报告格式 / 审查信号锚点均在此）】",
+            contract,
+            "",
+            "【本次执行上下文】",
+            `baseHash = ${baseHash}`,
+            `范围命令（写死）：git diff ${baseHash}...HEAD（--name-only 取文件清单）`,
+            `报告输出路径 = ${reportPath}`,
+            apply
+                ? [
+                    "",
+                    "【apply 模式执行要求】",
+                    "1. 一次只做一个简化；每项改动后跑相关测试（无对应测试时跑该包 typecheck），失败即回滚这一步。",
+                    "2. 仅 A 档高置信项落地；B 档/低置信/无测量手段的性能候选只写报告。",
+                    "3. 全部完成后独立 commit：git add <显式路径列表> && git commit -m \"refactor: code-simplify — N 项\"（N = 已应用数）。禁止 git add -A / git add .。",
+                    "4. 报告写到「报告输出路径」（已应用 / 仅报告两区，按契约的报告格式）。",
+                    "5. 返回 JSON {\"applied\": N, \"proposals\": M}。不设墙钟超时：写操作不被中断，做完为止。",
+                ].join("\n")
+                : [
+                    "",
+                    "【report 模式执行要求】",
+                    "1. 只扫描与写报告，不改代码、不 commit、不写 reportPath 以外的文件。",
+                    "2. 报告按契约的报告格式：全部发现为提案，含 A/B 档标注与置信度。",
+                    "3. 返回 JSON {\"applied\": 0, \"proposals\": M}。",
+                ].join("\n"),
+        ].join("\n"));
+        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+        const __wfAskRaw = await agent({ name: "simplify-apply", prompt: "你是代码简化工程师：按固化契约执行，A 档高置信小步落地，B 档与低置信只进报告；一次只做一个简化并验证。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["SimplifyResult"], model: $CTX.model });
+        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+    })();
     if (!v || !Number.isInteger(v.applied) || v.applied < 0 || !Number.isInteger(v.proposals) || v.proposals < 0) {
         throw new Error(`simplify agent 返回 applied/proposals 非法：${JSON.stringify(v).slice(0, 200)}`);
     }

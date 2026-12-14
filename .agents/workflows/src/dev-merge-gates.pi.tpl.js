@@ -37,10 +37,11 @@ usage: |
 // 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
-// 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)
-// 链式调用 + ask<T> 泛型 + world.run + report + artifact。pi 引擎原生支持两字符串 agent
-// 链式签名（阶段 1b），schema 经本壳顶层 registerAskSchemas 注入引擎注册表；构建管线
-// （scripts/build-workflows.mjs）只做 .ask<T>( 类型参数值化（.ask("T", ）与 TS 剥离，
+// 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona) 两字符串链式 + ask<T> 泛型
+// 链式调用 + ask<T> 泛型 + world.run + report + artifact。pi 产物由构建管线
+// （scripts/build-workflows.mjs）做构建期原生 AST 翻译：ask 调用点展开为恒信封
+// agent({ name, prompt, schema, model }) 派发（persona 前置，失败回 { __invalidAsk }），
+// SCHEMA_BY_KEY 仅是翻译取 schema 的普通常量（引擎零注册零兼容面）；翻译后的 shared
 // 在 @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
@@ -243,16 +244,23 @@ const SCHEMA_BY_KEY = {
       },
     },
   },
+  // 无效声明修复路径（漏修点补齐）：action 枚举与 prompt 第 3 条返回契约一致
+  ChangesetRepairReport: {
+    type: "object",
+    required: ["action", "files"],
+    properties: {
+      action: { type: "string", enum: ["drop", "fixed"], description: "drop = 已删除不可发布的 private/ignore 包声明；fixed = 无效包确属可发布，按 Gate-1a.5 补登记修复" },
+      files: { type: "array", items: { type: "string" }, description: "本轮实际改动的 .changeset/*.md 路径（删除或新增均计；空数组 = 无动作，判非法）" },
+    },
+  },
 };
 
-// ── schema 注册（引擎原生链式签名的 typeKey 表）──
-// 公共体字面 agent(name, persona).ask<T>(...) 的 T 经构建器值化为 typeKey 字符串；
-// 引擎 ask 按本表命中决定是否带 schema 结构化返回；ask<string> 的 "string" 不在表内
-// = 无 schema 散文返回（环境恢复 agent 等回复即散文的调用落在此路）。注册发生在壳
-// 顶层（任何公共体正文执行前生效）；wfAgent 适配层已随引擎原生化退役（阶段 1b）。
-// 注：引擎 ask 失败/结构化无效不抛，返回 { __invalidAsk } 标记对象；公共体自有校验
+// ── schema 常量（构建期原生翻译的取表锚）──
+// 公共体 ask<T> 的 T 由构建器在构建期解析为本表条目（SCHEMA_BY_KEY["T"] 内联进派发点）；
+// 引擎零注册零兼容面（引擎注册面已随原生切轨删除）。ask<string> 等基元类型
+// 不取表 = 无 schema 散文派发（环境恢复 agent 等回复即散文的调用落在此路）。
+// 注：派发失败/结构化无效不抛，翻译层回 { __invalidAsk } 标记对象；公共体自有校验
 //（isRecord / 字段检查）会拒绝标记对象走既有重试分支。
-registerAskSchemas(SCHEMA_BY_KEY);
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
 // gate 脚本会派生 pnpm/vitest 子树，超时必须整组 kill；async 化同时让 worker 事件循环

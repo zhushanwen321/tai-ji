@@ -77,6 +77,12 @@ async function obsAppend(filePath: string, line: string): Promise<string | null>
   return w.exitCode === 0 ? null : `exit ${w.exitCode}：${tailLines(w.stderr, 2)}`;
 }
 
+// ── branch 声明直通 shim（双平台对等；api.md §3 裁决 ②）──
+// shared 中的 branch(label, fn) 包裹原文保留；zcode 引擎零改造，缺省名由本壳提供同款
+// 直通语义（严格 (label, fn) => fn()，零包裹零上下文零事件；分支归属由静态骨架回答，
+// 与 pi 侧沙箱第 8 形参同一实现）。构建器 --check 对账双壳各只有一份直通实现。
+const branch = (label: string, fn: () => Promise<void> | void): Promise<void> | void => fn();
+
 // ============================================================================
 // observability.shared.ts — workflow 阶段事件观测层（单一构建输入）
 // 已接入观测的 workflow（正文含 initObservation 调用点）由 scripts/build-workflows.mjs
@@ -292,7 +298,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-48779a2f"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-876be8e8"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -589,6 +595,14 @@ interface ChangesetVerdict {
   /** 逐包跳过申报（action=no-release 时必填）：pkg = 包名字段（引擎按它对账 missing 清单，
    *  结构化零解码）；reason = 跳过原因 + 证据 */
   skipReasons?: { pkg: string; reason: string }[];
+}
+
+interface ChangesetRepairReport {
+  /** drop = 已删除无效声明（不可发布的 private/ignore 包）；fixed = 无效包确属可发布，
+   *  按 Gate-1a.5 流程补登记修复 */
+  action: "drop" | "fixed";
+  /** 本轮实际改动的 .changeset/*.md 路径（删除或新增均计；空数组 = 无动作，判非法） */
+  files: string[];
 }
 
 interface DmgRecord {
@@ -1507,10 +1521,31 @@ async function main(): Promise<Record<string, unknown>> {
           .filter(Boolean);
         csRoundMissing.push(`第 ${round} 轮 无效声明：${badFiles.join("、") || "（见 lines）"}`);
         if (round === MAX_GATE_ROUNDS) break;
-        await agent(
+        // 漏修点补齐（获批源缺陷修复，对齐 drafter 同款形态）：带明确 persona 的结构化
+        // ask + 返回值校验消费，不再裸两字符串 agent（旧引擎下返回普通句柄、修复结果
+        // 被静默丢弃）。不得复用 L1186 drafter——drafter 的 ChangesetVerdict 契约
+        // （draft/no-release + skipReasons）与本处修复语义（drop/fixed）不同。
+        const csInvalidRepairer = agent(
           "dmg-changeset-draft",
+          "你是 changeset 无效声明修复工程师：按 changeset-check 报错处置 .changeset/ 内的 private/ignore 无效声明，逐文件核对可发布集合后删改，分类判断必须有 diff 证据，不弹窗问用户。",
+        );
+        const repairReport = await csInvalidRepairer.ask<ChangesetRepairReport>(
           `workflow dev-merge-gates changeset 无效声明修复第 ${round} 轮：以下 .changeset/*.md 声明了 private/ignore 包（${badFiles.join("、") || "见下方 lines"}），changeset-check 按 Gate-1a.5 判 fail 阻断。\n脚本输出（权威）：\n${wrapUntrusted(strArr(csJson.lines).join("\n"))}\n\n处置：逐文件核对声明包是否在 scripts/changeset-versionable.mjs 的可发布集合内——不可发布则删除该包声明（文件只剩无效声明时整文件删除）；确属可发布但漏登记则按 Gate-1a.5 流程处理。写完自行 commit：git add <显式路径> && git commit -m "chore: drop unversionable changeset declarations"。禁止 git add -A。返回严格 JSON：{ "action": "drop"|"fixed", "files": [改动的 .changeset 路径] }`,
         );
+        // 返回值校验 + 消费（action/files 写入 csDraftedFiles 后才继续；非法结果给可操作错误）
+        const reportRec: Record<string, unknown> = isRecord(repairReport as unknown) ? (repairReport as unknown as Record<string, unknown>) : {};
+        const repairAction = typeof reportRec.action === "string" ? reportRec.action : "";
+        const repairFiles = strArr(reportRec.files as unknown);
+        if (repairAction !== "drop" && repairAction !== "fixed") {
+          throw new Error(`changeset 无效声明修复 agent 返回非法（action 必须为 drop | fixed，实际 ${JSON.stringify(reportRec.action)}）——人工核对 .changeset/ 与 git log 后重新发起本 workflow`);
+        }
+        if (repairFiles.length === 0) {
+          throw new Error(`changeset 无效声明修复 agent 声称 ${repairAction} 但未列任何改动文件——人工核对 .changeset/ 与 git log 后重新发起本 workflow`);
+        }
+        for (const f of repairFiles) {
+          if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);
+        }
+        log(`[gates] changeset 无效声明修复完成（${repairAction}）：${repairFiles.join("、")}`);
         continue;
       }
       if (csStatus !== "warn") {

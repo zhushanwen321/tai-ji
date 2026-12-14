@@ -37,10 +37,11 @@ usage: |
 // 勿手工维护；重建入口 node .agents/workflows/scripts/build-workflows.mjs
 
 // ══ pi 壳（平台适配层）══
-// 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona).ask(...)
-// 链式调用 + ask<T> 泛型 + world.run + report + artifact。pi 引擎原生支持两字符串 agent
-// 链式签名（阶段 1b），schema 经本壳顶层 registerAskSchemas 注入引擎注册表；构建管线
-// （scripts/build-workflows.mjs）只做 .ask<T>( 类型参数值化（.ask("T", ）与 TS 剥离，
+// 公共体（dev-merge-gates.shared.ts）以 zcode 原生形态书写：字面 agent(name, persona) 两字符串链式 + ask<T> 泛型
+// 链式调用 + ask<T> 泛型 + world.run + report + artifact。pi 产物由构建管线
+// （scripts/build-workflows.mjs）做构建期原生 AST 翻译：ask 调用点展开为恒信封
+// agent({ name, prompt, schema, model }) 派发（persona 前置，失败回 { __invalidAsk }），
+// SCHEMA_BY_KEY 仅是翻译取 schema 的普通常量（引擎零注册零兼容面）；翻译后的 shared
 // 在 @@STITCH@@ 处拼入本壳；本段提供全部宿主注入物。生成物勿手工维护。
 
 // ── $ARGS（平铺字符串）→ args 对象（zcode 形态）──
@@ -243,16 +244,23 @@ const SCHEMA_BY_KEY = {
       },
     },
   },
+  // 无效声明修复路径（漏修点补齐）：action 枚举与 prompt 第 3 条返回契约一致
+  ChangesetRepairReport: {
+    type: "object",
+    required: ["action", "files"],
+    properties: {
+      action: { type: "string", enum: ["drop", "fixed"], description: "drop = 已删除不可发布的 private/ignore 包声明；fixed = 无效包确属可发布，按 Gate-1a.5 补登记修复" },
+      files: { type: "array", items: { type: "string" }, description: "本轮实际改动的 .changeset/*.md 路径（删除或新增均计；空数组 = 无动作，判非法）" },
+    },
+  },
 };
 
-// ── schema 注册（引擎原生链式签名的 typeKey 表）──
-// 公共体字面 agent(name, persona).ask<T>(...) 的 T 经构建器值化为 typeKey 字符串；
-// 引擎 ask 按本表命中决定是否带 schema 结构化返回；ask<string> 的 "string" 不在表内
-// = 无 schema 散文返回（环境恢复 agent 等回复即散文的调用落在此路）。注册发生在壳
-// 顶层（任何公共体正文执行前生效）；wfAgent 适配层已随引擎原生化退役（阶段 1b）。
-// 注：引擎 ask 失败/结构化无效不抛，返回 { __invalidAsk } 标记对象；公共体自有校验
+// ── schema 常量（构建期原生翻译的取表锚）──
+// 公共体 ask<T> 的 T 由构建器在构建期解析为本表条目（SCHEMA_BY_KEY["T"] 内联进派发点）；
+// 引擎零注册零兼容面（引擎注册面已随原生切轨删除）。ask<string> 等基元类型
+// 不取表 = 无 schema 散文派发（环境恢复 agent 等回复即散文的调用落在此路）。
+// 注：派发失败/结构化无效不抛，翻译层回 { __invalidAsk } 标记对象；公共体自有校验
 //（isRecord / 字段检查）会拒绝标记对象走既有重试分支。
-registerAskSchemas(SCHEMA_BY_KEY);
 
 // ── 子进程包装（zcode world.run 同构返回）。async spawn + POSIX 进程组（detached）：
 // gate 脚本会派生 pnpm/vitest 子树，超时必须整组 kill；async 化同时让 worker 事件循环
@@ -555,7 +563,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-48779a2f"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-876be8e8"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
 // 结构化 verdict 硬校验 / 分组修复 / R2+ 对账 / 熔断），已登记差异：
@@ -1133,7 +1141,6 @@ async function main() {
         const repairedAll = [];
         // actor 名带调用语境 tag（gates/changeset/sweep/br 各自的轮次计数器都从 1 起，裸 r<轮>
         // 跨语境必撞 DuplicateActorName——2026-10-02 D3 真机验收实证）
-        const committer = agent(`dmg-committer-${opts.tag ?? "br"}-r${round}`, "你是提交执行员：只执行指定的 git add / git commit 与提交前检查报错中写明的环境恢复命令；绝不修改任何文件内容，绝不跳过检查，绝不提交清单外的文件。无法靠环境恢复解决的失败如实申报，绝不绕过。");
         // committer 调用 + 结构化校验（回注失败原因重试一次——CR 门现行语义形态，仍败 fix-failure）
         async function askCommitter(batch, note) {
             let cr = null;
@@ -1143,22 +1150,27 @@ async function main() {
                     ? ["", `上一次返回被判为无效（原因：${lastWhy}）。按实际执行结果重新输出有效 JSON；未成功提交的组如实申报 committed=false。`]
                     : [];
                 try {
-                    const cand = await committer.ask("CommitReport", [
-                        `workflow dev-merge-gates 第 ${round} 轮——修复已完成，由你统一执行提交（修复 agent 不自行 commit，防并行 git 锁竞争）。${note}`,
-                        "",
-                        "提交计划（按序逐组执行，每组一笔独立 commit）：",
-                        JSON.stringify(batch, null, 1),
-                        "",
-                        "执行要求：",
-                        '1. 每组：git add -- <组内全部文件> && git commit -m "<该组 message>"。只 add 清单内文件，禁止 git add -A / git add .。',
-                        "2. commit 失败时读完整报错输出，按三分类申报 errorKind（分类判据）：",
-                        '   - "env"：报错写明的恢复动作是环境命令（如包管理器存储路径修复），不需要改任何文件——执行该恢复动作后重试该组 commit；恢复动作逐条记入 envActions（做了什么、为什么）。',
-                        '   - "content"：恢复需要修改仓库内文件（补登记、补配套改动）且报错写明了具体动作——不执行、不改任何文件，该组申报 committed=false + errorKind="content"（workflow 派补修 fixer 按报错原文补全后重试）。',
-                        '   - "blocked"：其余一切（需改检查器本体 / 报错不可读 / env 或 content 处置后仍失败）——申报 committed=false + errorKind="blocked"。',
-                        "3. 红线（违反即整轮失败）：禁止 git commit --no-verify 与任何 SKIP_* 跳过变量；禁止修改任何文件内容（包括为让检查通过而改代码/测试/检查脚本）；禁止提交计划外的文件；content/blocked 类如实申报，绝不绕过。",
-                        '4. 返回严格 JSON：{ "groups": [ { "group": "G1", "committed": true, "errorKind": "none", "errorDetail": "" } ], "envActions": [ "..." ] }——groups 必须覆盖提交计划全部组；committed=true 时 errorKind="none"、errorDetail 空串；committed=false 时 errorKind 必填 "env"|"content"|"blocked" 之一，errorDetail 必填提交前检查报错原文（≤4000 字符，不要写摘要——content 类补修与 blocked 类呈报都依赖原文）。',
-                        ...retryNote,
-                    ].join("\n"));
+                    const cand = await (async () => {
+                        const __wfAskPromptArg = ([
+                            `workflow dev-merge-gates 第 ${round} 轮——修复已完成，由你统一执行提交（修复 agent 不自行 commit，防并行 git 锁竞争）。${note}`,
+                            "",
+                            "提交计划（按序逐组执行，每组一笔独立 commit）：",
+                            JSON.stringify(batch, null, 1),
+                            "",
+                            "执行要求：",
+                            '1. 每组：git add -- <组内全部文件> && git commit -m "<该组 message>"。只 add 清单内文件，禁止 git add -A / git add .。',
+                            "2. commit 失败时读完整报错输出，按三分类申报 errorKind（分类判据）：",
+                            '   - "env"：报错写明的恢复动作是环境命令（如包管理器存储路径修复），不需要改任何文件——执行该恢复动作后重试该组 commit；恢复动作逐条记入 envActions（做了什么、为什么）。',
+                            '   - "content"：恢复需要修改仓库内文件（补登记、补配套改动）且报错写明了具体动作——不执行、不改任何文件，该组申报 committed=false + errorKind="content"（workflow 派补修 fixer 按报错原文补全后重试）。',
+                            '   - "blocked"：其余一切（需改检查器本体 / 报错不可读 / env 或 content 处置后仍失败）——申报 committed=false + errorKind="blocked"。',
+                            "3. 红线（违反即整轮失败）：禁止 git commit --no-verify 与任何 SKIP_* 跳过变量；禁止修改任何文件内容（包括为让检查通过而改代码/测试/检查脚本）；禁止提交计划外的文件；content/blocked 类如实申报，绝不绕过。",
+                            '4. 返回严格 JSON：{ "groups": [ { "group": "G1", "committed": true, "errorKind": "none", "errorDetail": "" } ], "envActions": [ "..." ] }——groups 必须覆盖提交计划全部组；committed=true 时 errorKind="none"、errorDetail 空串；committed=false 时 errorKind 必填 "env"|"content"|"blocked" 之一，errorDetail 必填提交前检查报错原文（≤4000 字符，不要写摘要——content 类补修与 blocked 类呈报都依赖原文）。',
+                            ...retryNote,
+                        ].join("\n"));
+                        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                        const __wfAskRaw = await agent({ name: `dmg-committer-${opts.tag ?? "br"}-r${round}`, prompt: "你是提交执行员：只执行指定的 git add / git commit 与提交前检查报错中写明的环境恢复命令；绝不修改任何文件内容，绝不跳过检查，绝不提交清单外的文件。无法靠环境恢复解决的失败如实申报，绝不绕过。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["CommitReport"], model: $CTX.model });
+                        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                    })();
                     if (!isRecord(cand) || !Array.isArray(cand.groups))
                         throw new Error("返回非对象或 groups 非数组");
                     for (const b of batch) {
@@ -1238,29 +1250,33 @@ async function main() {
         async function askRepairFixer(gid, detail) {
             // actor 名带尝试序号：同组多次补修每次重建 actor，裸 r<轮>-<组> 第二次尝试必撞名
             const repairActorSeq = (repairTries.get(gid) ?? 0) + 1;
-            const fixer = agent(`dmg-commit-fix-r${round}-${gid}-a${repairActorSeq}`, "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件，不 commit（工作流统一提交）。");
             let v = null;
             let lastWhy = "";
             for (let attempt = 1; attempt <= 2 && v === null; attempt++) {
                 const retryNote = attempt > 1 ? ["", `上一次返回被判为无效（原因：${lastWhy}）。重新输出有效 JSON。`] : [];
                 try {
-                    const cand = await fixer.ask("CommitRepairReport", [
-                        `workflow dev-merge-gates 第 ${round} 轮——修复组 ${gid} 的 commit 被提交前自动检查（pre-commit）拦截，三分类为 content 类（恢复需要修改仓库内文件，报错写明了具体动作）。`,
-                        "你的职责 = 按报错写明的恢复动作完成内容补全（如补登记、补配套改动），使该组 commit 重试可以通过。",
-                        "",
-                        "报错原文（权威源，恢复动作以它为准）：",
-                        wrapUntrusted(detail),
-                        "",
-                        "该组提交计划文件（上下文，勿改）：",
-                        planOf.get(gid).files.join("、"),
-                        "",
-                        "要求：",
-                        "1. 只改报错点名的登记/配套文件（如资产登记表新增 rule、补 changeset 声明），恢复动作以报错原文为权威源；不碰其他文件。",
-                        "2. 报错原文没有写明可改文件的恢复动作时不要臆测——返回 repairedFiles 空数组并在 note 说明。",
-                        "3. 不 commit：工作流把补修文件并入组提交计划后统一重试。",
-                        '4. 返回严格 JSON：{ "repairedFiles": ["<补修涉及的全部文件>"], "note": "<一句补修说明>" }——repairedFiles 列全部你实际改动的文件（不只报错点名文件，供披露核对越权）。',
-                        ...retryNote,
-                    ].join("\n"));
+                    const cand = await (async () => {
+                        const __wfAskPromptArg = ([
+                            `workflow dev-merge-gates 第 ${round} 轮——修复组 ${gid} 的 commit 被提交前自动检查（pre-commit）拦截，三分类为 content 类（恢复需要修改仓库内文件，报错写明了具体动作）。`,
+                            "你的职责 = 按报错写明的恢复动作完成内容补全（如补登记、补配套改动），使该组 commit 重试可以通过。",
+                            "",
+                            "报错原文（权威源，恢复动作以它为准）：",
+                            wrapUntrusted(detail),
+                            "",
+                            "该组提交计划文件（上下文，勿改）：",
+                            planOf.get(gid).files.join("、"),
+                            "",
+                            "要求：",
+                            "1. 只改报错点名的登记/配套文件（如资产登记表新增 rule、补 changeset 声明），恢复动作以报错原文为权威源；不碰其他文件。",
+                            "2. 报错原文没有写明可改文件的恢复动作时不要臆测——返回 repairedFiles 空数组并在 note 说明。",
+                            "3. 不 commit：工作流把补修文件并入组提交计划后统一重试。",
+                            '4. 返回严格 JSON：{ "repairedFiles": ["<补修涉及的全部文件>"], "note": "<一句补修说明>" }——repairedFiles 列全部你实际改动的文件（不只报错点名文件，供披露核对越权）。',
+                            ...retryNote,
+                        ].join("\n"));
+                        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                        const __wfAskRaw = await agent({ name: `dmg-commit-fix-r${round}-${gid}-a${repairActorSeq}`, prompt: "你是提交拦截补修工程师：只按报错原文写明的恢复动作修改登记/配套文件，不碰其他文件，不 commit（工作流统一提交）。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["CommitRepairReport"], model: $CTX.model });
+                        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                    })();
                     if (!isRecord(cand) || !Array.isArray(cand.repairedFiles))
                         throw new Error("返回非对象或 repairedFiles 非数组");
                     v = cand;
@@ -1465,19 +1481,23 @@ async function main() {
                     `人工修复对应 extension 包并 commit 后重新发起本 workflow（冒烟面对已 commit 的改动正常判定）`,
                 ].join("\n"));
             }
-            const fixer = agent(`dmg-smoke-fix-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。");
-            const reply = await fixer.ask("string", [
-                `workflow dev-merge-gates 第 ${round} 轮 pi extension 启动冒烟失败（${SMOKE_SCRIPT}），失败明细：`,
-                failDetail,
-                "",
-                `需要全量输出时可自行重跑：node ${SMOKE_SCRIPT} --json。`,
-                "",
-                "要求：",
-                "1. 修复失败涉及的全部问题（package.json main 声明指向缺失文件 → 修声明或补文件；入口加载期报错 → 修对应源码），只改与失败直接相关的文件。",
-                `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge extension smoke round ${round}"。`,
-                "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
-                "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-            ].join("\n"));
+            const reply = await (async () => {
+                const __wfAskPromptArg = ([
+                    `workflow dev-merge-gates 第 ${round} 轮 pi extension 启动冒烟失败（${SMOKE_SCRIPT}），失败明细：`,
+                    failDetail,
+                    "",
+                    `需要全量输出时可自行重跑：node ${SMOKE_SCRIPT} --json。`,
+                    "",
+                    "要求：",
+                    "1. 修复失败涉及的全部问题（package.json main 声明指向缺失文件 → 修声明或补文件；入口加载期报错 → 修对应源码），只改与失败直接相关的文件。",
+                    `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge extension smoke round ${round}"。`,
+                    "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
+                    "4. 修不完的部分在回复中明确说明，不要静默跳过。",
+                ].join("\n"));
+                const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                const __wfAskRaw = await agent({ name: `dmg-smoke-fix-r${round}`, prompt: "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。" + "\n\n" + __wfAskPrompt, model: $CTX.model });
+                return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+            })();
             log(`[gates] 第 ${round} 轮 smoke fixer 回复（末 20 行）：\n${tailLines(typeof reply === "string" ? reply : "", 20)}`);
             const dirt = await dirtyFiles();
             if (dirt.length > 0) {
@@ -1505,7 +1525,6 @@ async function main() {
         const csRoundMissing = [];
         let csSettled = false;
         let csSettledStatus = "";
-        const drafter = agent("dmg-changeset-draft", "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。");
         for (let round = 1; round <= MAX_GATE_ROUNDS; round++) {
             // --base 显式透传（与 SKILL.md「changeset-check 按 base 增量」一致）：漏传时脚本自身回退
             // merge-base(github/main, HEAD)，与 gates 阶段已校验的 base 口径分叉
@@ -1533,7 +1552,31 @@ async function main() {
                 csRoundMissing.push(`第 ${round} 轮 无效声明：${badFiles.join("、") || "（见 lines）"}`);
                 if (round === MAX_GATE_ROUNDS)
                     break;
-                await agent("dmg-changeset-draft", `workflow dev-merge-gates changeset 无效声明修复第 ${round} 轮：以下 .changeset/*.md 声明了 private/ignore 包（${badFiles.join("、") || "见下方 lines"}），changeset-check 按 Gate-1a.5 判 fail 阻断。\n脚本输出（权威）：\n${wrapUntrusted(strArr(csJson.lines).join("\n"))}\n\n处置：逐文件核对声明包是否在 scripts/changeset-versionable.mjs 的可发布集合内——不可发布则删除该包声明（文件只剩无效声明时整文件删除）；确属可发布但漏登记则按 Gate-1a.5 流程处理。写完自行 commit：git add <显式路径> && git commit -m "chore: drop unversionable changeset declarations"。禁止 git add -A。返回严格 JSON：{ "action": "drop"|"fixed", "files": [改动的 .changeset 路径] }`);
+                // 漏修点补齐（获批源缺陷修复，对齐 drafter 同款形态）：带明确 persona 的结构化
+                // ask + 返回值校验消费，不再裸两字符串 agent（旧引擎下返回普通句柄、修复结果
+                // 被静默丢弃）。不得复用 L1186 drafter——drafter 的 ChangesetVerdict 契约
+                // （draft/no-release + skipReasons）与本处修复语义（drop/fixed）不同。
+                const repairReport = await (async () => {
+                    const __wfAskPromptArg = (`workflow dev-merge-gates changeset 无效声明修复第 ${round} 轮：以下 .changeset/*.md 声明了 private/ignore 包（${badFiles.join("、") || "见下方 lines"}），changeset-check 按 Gate-1a.5 判 fail 阻断。\n脚本输出（权威）：\n${wrapUntrusted(strArr(csJson.lines).join("\n"))}\n\n处置：逐文件核对声明包是否在 scripts/changeset-versionable.mjs 的可发布集合内——不可发布则删除该包声明（文件只剩无效声明时整文件删除）；确属可发布但漏登记则按 Gate-1a.5 流程处理。写完自行 commit：git add <显式路径> && git commit -m "chore: drop unversionable changeset declarations"。禁止 git add -A。返回严格 JSON：{ "action": "drop"|"fixed", "files": [改动的 .changeset 路径] }`);
+                    const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                    const __wfAskRaw = await agent({ name: "dmg-changeset-draft", prompt: "你是 changeset 无效声明修复工程师：按 changeset-check 报错处置 .changeset/ 内的 private/ignore 无效声明，逐文件核对可发布集合后删改，分类判断必须有 diff 证据，不弹窗问用户。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["ChangesetRepairReport"], model: $CTX.model });
+                    return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                })();
+                // 返回值校验 + 消费（action/files 写入 csDraftedFiles 后才继续；非法结果给可操作错误）
+                const reportRec = isRecord(repairReport) ? repairReport : {};
+                const repairAction = typeof reportRec.action === "string" ? reportRec.action : "";
+                const repairFiles = strArr(reportRec.files);
+                if (repairAction !== "drop" && repairAction !== "fixed") {
+                    throw new Error(`changeset 无效声明修复 agent 返回非法（action 必须为 drop | fixed，实际 ${JSON.stringify(reportRec.action)}）——人工核对 .changeset/ 与 git log 后重新发起本 workflow`);
+                }
+                if (repairFiles.length === 0) {
+                    throw new Error(`changeset 无效声明修复 agent 声称 ${repairAction} 但未列任何改动文件——人工核对 .changeset/ 与 git log 后重新发起本 workflow`);
+                }
+                for (const f of repairFiles) {
+                    if (!csDraftedFiles.includes(f))
+                        csDraftedFiles.push(f);
+                }
+                log(`[gates] changeset 无效声明修复完成（${repairAction}）：${repairFiles.join("、")}`);
                 continue;
             }
             if (csStatus !== "warn") {
@@ -1571,7 +1614,12 @@ async function main() {
             if (round > 1) {
                 promptLines.push("", `前几轮结论（不要重复处理、不要翻案）：已起草并 commit 的文件：${csDraftedFiles.join("、") || "（无）"}；已判定跳过的包：${[...csSkippedPkgs].join("、") || "（无）"}。本轮只处理上面列出的剩余缺失包。`);
             }
-            const v = await drafter.ask("ChangesetVerdict", promptLines.join("\n"));
+            const v = await (async () => {
+                const __wfAskPromptArg = (promptLines.join("\n"));
+                const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                const __wfAskRaw = await agent({ name: "dmg-changeset-draft", prompt: "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["ChangesetVerdict"], model: $CTX.model });
+                return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+            })();
             if (!isRecord(v) || (v.action !== "draft" && v.action !== "no-release")) {
                 throw new Error(`changeset 起草 agent 结构化返回非法（action 必须为 draft | no-release）——按失败处置，人工检查 .changeset/ 与 git log 后重新发起本 workflow`);
             }
@@ -1760,21 +1808,25 @@ async function main() {
             // 同一锚兼作定向复跑区间起点：下一轮 gate-scope-map 的 --from-sha（其
             // fromSha..HEAD diff 即 fixer 本轮实际落盘的改动路径）
             fixFromSha = beforeSha;
-            const fixer = agent(`dmg-gate-fix-r${round}`, "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。");
-            const reply = await fixer.ask("string", [
-                `workflow dev-merge-gates 第 ${round} 轮质量门失败（quality-gates --side dev-merge，base=${base}），失败门与详情（每门 detail 已截断）：`,
-                lastSummary,
-                "",
-                `禁止运行 scripts/quality-gates.mjs（含 --only 形态）：主循环统一跑它，你并发跑会互撞 worktree 互斥锁令整轮 workflow 失败（2026-12-09 三杀实证）。验证用与失败直接相关的具体检查命令（单测文件级 / 单包 tsc / 具体门脚本）。`,
-                "",
-                "要求：",
-                "1. 修复上述失败门的全部问题，只改与失败直接相关的文件。",
-                `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge gates round ${round}"。`,
-                "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
-                "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
-                "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
-            ].join("\n"));
+            const reply = await (async () => {
+                const __wfAskPromptArg = ([
+                    `workflow dev-merge-gates 第 ${round} 轮质量门失败（quality-gates --side dev-merge，base=${base}），失败门与详情（每门 detail 已截断）：`,
+                    lastSummary,
+                    "",
+                    `禁止运行 scripts/quality-gates.mjs（含 --only 形态）：主循环统一跑它，你并发跑会互撞 worktree 互斥锁令整轮 workflow 失败（2026-12-09 三杀实证）。验证用与失败直接相关的具体检查命令（单测文件级 / 单包 tsc / 具体门脚本）。`,
+                    "",
+                    "要求：",
+                    "1. 修复上述失败门的全部问题，只改与失败直接相关的文件。",
+                    `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: dev-merge gates round ${round}"。`,
+                    "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
+                    "4. 修不完的部分在回复中明确说明，不要静默跳过。",
+                    `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+                    "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
+                ].join("\n"));
+                const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                const __wfAskRaw = await agent({ name: `dmg-gate-fix-r${round}`, prompt: "你是 gate 修复工程师：只修失败输出直接相关的问题，修完自行 commit（显式路径），禁止 git add -A / git add .。" + "\n\n" + __wfAskPrompt, model: $CTX.model });
+                return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+            })();
             log(`[gates] 第 ${round} 轮 gate fixer 回复（末 20 行）：\n${tailLines(typeof reply === "string" ? reply : "", 20)}`);
             const dirt = await dirtyFiles();
             if (dirt.length > 0) {
@@ -2128,7 +2180,6 @@ async function main() {
                     ? wrapUntrusted(disputedPending.map((r) => `- ${r.id} [${r.severity}] ${r.title}\n  finding 原证据: ${r.evidence}\n  fixer 反证: ${r.disputeEvidence ?? "（无）"}\n  涉及文件: ${r.files.join(", ")}`).join("\n"))
                     : "-（无）", `escalate 规则：仅当本轮修复改变了某 deferred 条目的相关上下文才可申报复活——reconciliation 中对该 prevId 置 status="escalate"（结构化申报是 deferred 唯一复活入口）；无上下文变化时保持 deferred，不重报、不升级。`, `申述核实规则：只依据代码事实裁决，双方的声称都不算证据，维持与推翻都必须附你亲自验证的依据；维持 = dispute-upheld，推翻 = dispute-overturned。`, `在返回 JSON 增加字段："reconciliation": [ { "prevId", "status": "fixed"|"not-fixed"|"regressed"|"escalate"|"dispute-upheld"|"dispute-overturned", "evidence" } ]（fixed 与 dispute 两态须附你亲自核实的依据）；本轮新发现并入 issues（severity/files/evidence/guidance 同款）。`);
             }
-            const reviewer = agent(`dmg-reviewer-${dim}-r${round}`, "你是资深代码评审员：只读审查，绝不修改任何文件；每个发现都要有你亲自读到的代码证据。");
             let v = null;
             let lastWhy = "";
             for (let attempt = 1; attempt <= 2 && v === null; attempt++) {
@@ -2136,7 +2187,12 @@ async function main() {
                     ? ["", `上一次返回被判为无效（原因：${lastWhy}）。报告 ${reportPath} 若已写好，以已有报告为准重新输出有效 JSON；未写好则补齐报告与 JSON 后重出。`]
                     : [];
                 try {
-                    const candidate = await reviewer.ask("ReviewerVerdict", [...promptLines, ...retryNote].join("\n"));
+                    const candidate = await (async () => {
+                        const __wfAskPromptArg = ([...promptLines, ...retryNote].join("\n"));
+                        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                        const __wfAskRaw = await agent({ name: `dmg-reviewer-${dim}-r${round}`, prompt: "你是资深代码评审员：只读审查，绝不修改任何文件；每个发现都要有你亲自读到的代码证据。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["ReviewerVerdict"], model: $CTX.model });
+                        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                    })();
                     lastWhy = validateReviewerVerdict(candidate, round, activeAll);
                     if (lastWhy === "")
                         v = candidate;
@@ -2156,7 +2212,6 @@ async function main() {
         // 跨维度合并去重 / 证据裁决三档（只有 evidence 进修复队列）/ 跨轮身份对齐 / 修复分组
         async function runAggregator(round, verdicts, activeBefore) {
             const reportPath = `${runDir}/round-${round}/aggregated.md`;
-            const aggAgent = agent(`dmg-aggregator-r${round}`, "你是评审聚合裁决员：跨维度合并去重、证据裁决从严（无实证不进修复队列）、跨轮身份判定准确、修复分组遵循组内相关/组间独立；只读报告与代码，不改代码。");
             const aggPrompt = [
                 `dev-merge-gates branch-review 第 ${round} 轮评审聚合裁决。`,
                 "",
@@ -2189,7 +2244,12 @@ async function main() {
                     const retryNote = attempt > 1
                         ? ["", `上一次返回被判为无效（原因：${aggErr}）。若聚合报告已写好，以已有报告为准重新输出有效 JSON；否则补齐重出。`]
                         : [];
-                    const candidate = await aggAgent.ask("Aggregation", [aggPrompt, ...retryNote].join("\n"));
+                    const candidate = await (async () => {
+                        const __wfAskPromptArg = ([aggPrompt, ...retryNote].join("\n"));
+                        const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                        const __wfAskRaw = await agent({ name: `dmg-aggregator-r${round}`, prompt: "你是评审聚合裁决员：跨维度合并去重、证据裁决从严（无实证不进修复队列）、跨轮身份判定准确、修复分组遵循组内相关/组间独立；只读报告与代码，不改代码。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["Aggregation"], model: $CTX.model });
+                        return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                    })();
                     if (!isRecord(candidate))
                         throw new Error("返回非对象");
                     if (nonEmptyStr(candidate.reportFile) === "")
@@ -2474,20 +2534,24 @@ async function main() {
             const indexed = groups.map((g, i) => ({ g, k: i + 1 }));
             const reports = await mapBatch(indexed, FIXER_CONCURRENCY, async ({ g, k }) => {
                 const docPath = `${runDir}/round-${round}/aggregate-4-fixer-${k}.md`;
-                const fixer = agent(`dmg-fixer-r${round}-${g.id}`, "你是审查修复工程师：只修指定问题直接相关的文件，不做无关重构，不 commit（工作流统一提交）。");
-                return await fixer.ask("FixReport", [
-                    `workflow dev-merge-gates branch-review 第 ${round} 轮修复——修复组 ${g.id}（${g.issueIds.length} 条）。`,
-                    "",
-                    `第一步：Read 你的修复任务文档 ${docPath}（workspace 相对路径）——组内问题清单、证据、修复指南（guidance）与修复历史全部在其中，按它逐条修复。聚合总报告可作补充上下文：${aggReportFile}`,
-                    "",
-                    "要求：",
-                    "1. 只修任务文档所列问题直接相关的文件；测试断言不得为让问题消失而删除或放宽。",
-                    "2. 尽量一并修复组内 minor 条目；仅当某 minor 改动量非常大（波及文件多/牵连机制广/风险高）时才允许申报 deferred，reason 必须写明改动量与涉及文件；critical/major 禁止 deferred。",
-                    "3. 不要 commit：工作流按你申报的 affectedFiles 统一提交；禁止 git add -A / git add .。",
-                    "4. 怀疑误报走 disputed（evidence 须含 file:line 反证且有实质内容，空洞申述按失败处置）；申述由下一轮 reviewer 亲自读码核实——维持则你必须修复，反证成立则 finding 撤销关闭；同一问题至多两轮申述核实，两轮均维持即定性争议升人工。",
-                    "5. 并行约束：同批其他修复组在并行工作，只改本组问题涉及的文件；如修复确需触碰组外文件，先确认它不在其他组清单内（并行冲突），并在 affectedFiles 如实报告。",
-                    '6. 返回严格 JSON：{ "fixes": [ { "id": <问题清单条目 id>, "description", "affectedFiles": [...] } ], "disputed": [ { "id", "evidence" } ], "deferred": [ { "id", "reason" } ], "commitMessage": "fix(branch-review): <一句话>" }。',
-                ].join("\n"));
+                return await (async () => {
+                    const __wfAskPromptArg = ([
+                        `workflow dev-merge-gates branch-review 第 ${round} 轮修复——修复组 ${g.id}（${g.issueIds.length} 条）。`,
+                        "",
+                        `第一步：Read 你的修复任务文档 ${docPath}（workspace 相对路径）——组内问题清单、证据、修复指南（guidance）与修复历史全部在其中，按它逐条修复。聚合总报告可作补充上下文：${aggReportFile}`,
+                        "",
+                        "要求：",
+                        "1. 只修任务文档所列问题直接相关的文件；测试断言不得为让问题消失而删除或放宽。",
+                        "2. 尽量一并修复组内 minor 条目；仅当某 minor 改动量非常大（波及文件多/牵连机制广/风险高）时才允许申报 deferred，reason 必须写明改动量与涉及文件；critical/major 禁止 deferred。",
+                        "3. 不要 commit：工作流按你申报的 affectedFiles 统一提交；禁止 git add -A / git add .。",
+                        "4. 怀疑误报走 disputed（evidence 须含 file:line 反证且有实质内容，空洞申述按失败处置）；申述由下一轮 reviewer 亲自读码核实——维持则你必须修复，反证成立则 finding 撤销关闭；同一问题至多两轮申述核实，两轮均维持即定性争议升人工。",
+                        "5. 并行约束：同批其他修复组在并行工作，只改本组问题涉及的文件；如修复确需触碰组外文件，先确认它不在其他组清单内（并行冲突），并在 affectedFiles 如实报告。",
+                        '6. 返回严格 JSON：{ "fixes": [ { "id": <问题清单条目 id>, "description", "affectedFiles": [...] } ], "disputed": [ { "id", "evidence" } ], "deferred": [ { "id", "reason" } ], "commitMessage": "fix(branch-review): <一句话>" }。',
+                    ].join("\n"));
+                    const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
+                    const __wfAskRaw = await agent({ name: `dmg-fixer-r${round}-${g.id}`, prompt: "你是审查修复工程师：只修指定问题直接相关的文件，不做无关重构，不 commit（工作流统一提交）。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["FixReport"], model: $CTX.model });
+                    return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
+                })();
             });
             // 结构化校验（fix-failure 定向终态）+ 问题清单更新
             for (let gi = 0; gi < groups.length; gi++) {

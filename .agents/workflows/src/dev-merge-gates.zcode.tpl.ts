@@ -77,4 +77,10 @@ async function obsAppend(filePath: string, line: string): Promise<string | null>
   return w.exitCode === 0 ? null : `exit ${w.exitCode}：${tailLines(w.stderr, 2)}`;
 }
 
+// ── branch 声明直通 shim（双平台对等；api.md §3 裁决 ②）──
+// shared 中的 branch(label, fn) 包裹原文保留；zcode 引擎零改造，缺省名由本壳提供同款
+// 直通语义（严格 (label, fn) => fn()，零包裹零上下文零事件；分支归属由静态骨架回答，
+// 与 pi 侧沙箱第 8 形参同一实现）。构建器 --check 对账双壳各只有一份直通实现。
+const branch = (label: string, fn: () => Promise<void> | void): Promise<void> | void => fn();
+
 @@STITCH@@

@@ -1,167 +1,172 @@
 {
  ".agents/workflows/src/dev-merge-gates.shared.ts": [
   [
-   469,
+   477,
    "if (name.startsWith(\"typecheck:\")) return \"typecheck\";",
    "enum-check"
   ],
   [
-   470,
+   478,
    "if (name.startsWith(\"test-suite:\")) return \"test\";",
    "enum-check"
   ],
   [
-   534,
+   542,
    "return detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
    "protocol-parse"
   ],
   [
-   551,
+   559,
    "if (detail !== \"\" && detail.split(\"\\n\").some((l) => RUNNER_ENV_FAIL_RES.some((re) => re.test(l)))) {",
    "protocol-parse"
   ],
   [
-   585,
+   593,
    "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
    "protocol-parse"
   ],
   [
-   632,
+   640,
    "if (fi.some((f) => fj.includes(f))) {",
    "protocol-parse"
   ],
   [
-   726,
+   734,
    "if (rawWorktree !== \"\" && !rawWorktree.startsWith(\"/\")) {",
    "protocol-parse"
   ],
   [
-   768,
+   776,
    "const arrow = p.indexOf(\" -> \");",
    "protocol-parse"
   ],
   [
-   772,
+   780,
    ".filter((p) => !p.startsWith(\".review/\") && !p.startsWith(\".tmp/\"));",
    "protocol-parse"
   ],
   [
-   975,
+   983,
    "const undeclared = actualNew.filter((f) => !declared.includes(f));",
    "protocol-parse"
   ],
   [
-   983,
+   991,
    "for (const f of allRepaired) if (!repairedAll.includes(f)) repairedAll.push(f);",
    "protocol-parse"
   ],
   [
-   985,
+   993,
    "for (const f of allRepaired) if (!groupAcc.includes(f)) groupAcc.push(f);",
    "protocol-parse"
   ],
   [
-   996,
+   1004,
    "const owner = plan.find((p) => p.group !== gid && planOf.get(p.group)!.files.includes(f));",
    "protocol-parse"
   ],
   [
-   999,
+   1007,
    "if (!ownerFiles.includes(f)) ownerFiles.push(f);",
    "protocol-parse"
   ],
   [
-   1001,
+   1009,
    "if (contentQueue.includes(owner.group) && owner.group !== gid) {",
    "protocol-parse"
   ],
   [
-   1007,
+   1015,
    "if (reserved.includes(f)) {",
    "protocol-parse"
   ],
   [
-   1009,
+   1017,
    "if (cur.files.includes(f)) cur.files.splice(cur.files.indexOf(f), 1);",
    "protocol-parse"
   ],
   [
-   1010,
+   1018,
    "if (!reservedHits.includes(f)) reservedHits.push(f);",
    "protocol-parse"
   ],
   [
-   1014,
+   1022,
    "if (!cur.files.includes(f)) cur.files.push(f);",
    "protocol-parse"
   ],
   [
-   1289,
+   1245,
    "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
    "path-set"
   ],
   [
-   1293,
+   1318,
+   "if (!csDraftedFiles.includes(f)) csDraftedFiles.push(f);",
+   "path-set"
+  ],
+  [
+   1322,
    "if (!csSkipReasons.includes(display)) csSkipReasons.push(display);",
    "path-set"
   ],
   [
-   1368,
+   1397,
    "if (rerunOnly !== null && !rerunOnly.includes(\"test-growth\")) {",
    "enum-check"
   ],
   [
-   1518,
+   1547,
    "const isTestPath = (f: string): boolean => /(^|\\/)(__tests__|tests?)\\/|(\\.test\\.|\\.spec\\.)/.test(f);",
    "path-set"
   ],
   [
-   1519,
+   1548,
    "const sourceFiles = allFiles.filter((f) => !isTestPath(f) && !f.endsWith(\".md\"));",
    "path-set"
   ],
   [
-   1537,
+   1566,
    "if (allFiles.some((f) => rule.re.test(f))) dims.push(rule.dim);",
    "path-set"
   ],
   [
-   1573,
+   1602,
    "if (wt === \"\" && /not a git repository/i.test(reportTopRes.stderr)) {",
    "format-validation"
   ],
   [
-   1582,
+   1611,
    "if (reportHome === \"\" || !/^.+-[0-9a-f]{8}$/.test(reportSlug)) {",
    "format-validation"
   ],
   [
-   1725,
+   1754,
    "if (!left.includes(f)) left.push(f);",
    "path-set"
   ],
   [
-   1965,
+   1994,
    "if (prev && prev.files.filter((f) => files.includes(f)).length === 0 && prev.files.length > 0 && files.length > 0) {",
    "path-set"
   ],
   [
-   1972,
+   2001,
    "if (prev !== undefined && next.includes(prev)) {",
    "enum-check"
   ],
   [
-   1982,
+   2011,
    "const sd = strArr(i.sourceDims).filter((d) => !prev!.sourceDims.includes(d));",
    "enum-check"
   ],
   [
-   2150,
+   2179,
    "const groupRecsOf = (g: FixGroup): DmgRecord[] => records.filter((r) => g.issueIds.includes(r.id));",
    "path-set"
   ],
   [
-   2255,
+   2284,
    "if (p !== \"\" && !tokens.includes(p)) tokens.push(p);",
    "enum-check"
   ]
@@ -233,97 +238,97 @@
    "path-set"
   ],
   [
-   1640,
+   1646,
    "const undeclared = actualNew.filter((f) => !declared.includes(f));",
    "protocol-parse"
   ],
   [
-   1645,
+   1651,
    "for (const f of roundRepairFiles) if (!allRepairFiles.includes(f)) allRepairFiles.push(f);",
    "path-set"
   ],
   [
-   1733,
+   1739,
    "if (p.startsWith(\"/\")) {",
    "path-set"
   ],
   [
-   1757,
+   1763,
    "if (wt === \"\" && /not a git repository/i.test(topRes.stderr)) {",
    "format-validation"
   ],
   [
-   1766,
+   1772,
    "if (home === \"\" || !/^.+-[0-9a-f]{8}$/.test(slug)) {",
    "format-validation"
   ],
   [
-   1854,
+   1860,
    "const legacyHit = pr === null || pr.changeset === null ? /WARN changeset-check/.test(out.stdout) : false;",
    "format-validation"
   ],
   [
-   1866,
+   1872,
    "const skillFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => f.startsWith(\".agents/skills/\"));",
    "path-set"
   ],
   [
-   1885,
+   1891,
    "if (parseErr instanceof Error && parseErr.message.startsWith(\"skill YAML 校验\")) throw parseErr;",
    "format-validation"
   ],
   [
-   1908,
+   1914,
    "const changesetFiles = names.stdout.split(\"\\n\").map((s) => s.trim()).filter((f) => /^\\.changeset\\/.+\\.md$/.test(f));",
    "path-set"
   ],
   [
-   1977,
+   1983,
    "const illegal = declared.filter((f) => !f.trim().startsWith(\".changeset/\"));",
    "path-set"
   ],
   [
-   2080,
+   2086,
    "return /(?:^|\\n)packages\\/shared\\/(?:.+\\/*\\/)?src\\//.test(`\\n${names.stdout}`)",
    "path-set"
   ],
   [
-   2257,
+   2263,
    "const needsHuman = detail.split(\"\\n\").some((l) => NEEDS_HUMAN_RE.test(l));",
    "format-validation"
   ],
   [
-   2325,
+   2331,
    "const offenders = gl.stdout.split(\"\\n\").map((s) => s.trim()).filter((s) => s !== \"\" && !s.startsWith(GROWTH_CALIBRATE_PREFIX));",
    "protocol-parse"
   ],
   [
-   2398,
+   2404,
    ".filter((l) => RECEIPT_LINE_RE.test(l))",
    "disclosure-assembly"
   ],
   [
-   2506,
+   2512,
    "const relReviewers = (await runSh(\"sh\", [\"-c\", shq(nodeAbs) + \" -e \" + shq(\"const fs=require('fs'),d='.agents/skills/dev-merge/agents';try{process.stdout.write(",
    "enum-check"
   ],
   [
-   2510,
+   2516,
    "picked = relReviewers.filter((f) => reviewers.some((kw) => f.includes(kw)));",
    "enum-check"
   ],
   [
-   2561,
+   2567,
    "const reportRef = last.aggregatedFile && last.aggregatedFile.startsWith(last.runDir)",
    "path-set"
   ],
   [
-   2710,
+   2716,
    "const met = only === null || only.includes(\"metrics\")",
    "enum-check"
   ],
   [
-   2716,
+   2722,
    "if (growthScriptPresent && (only === null || only.includes(\"test-growth\"))) {",
    "enum-check"
   ]

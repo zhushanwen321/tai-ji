@@ -74,7 +74,14 @@ test("changeset-check 显式透传 --base；exit 1（无效声明）进起草修
   assert.match(DMG, /\[CHANGESET_SCRIPT, "--base", base, "--json"\]/);
   assert.doesNotMatch(DMG, /\[CHANGESET_SCRIPT, "--json"\]/);
   assert.match(DMG, /cs\.exitCode === 1 && csStatus === "fail"/);
-  assert.match(DMG, /dmg-changeset-draft[\s\S]{0,80}无效声明修复第/);
+  // 漏修点获批修复形态（结构化 ask + 返回值消费，不再裸两字符串 agent）：带明确 persona 的
+  // 独立 repairer（不复用 drafter，契约 drop|fixed ≠ draft|no-release）+ 结果校验写入
+  // csDraftedFiles 后才 continue；非法结果给可操作错误
+  assert.match(DMG, /const csInvalidRepairer = agent\(\s*"dmg-changeset-draft",\s*"[^"]{20,}",\s*\);\s*const repairReport = await csInvalidRepairer\.ask<ChangesetRepairReport>\(/);
+  assert.match(DMG, /无效声明修复第 \$\{round\} 轮/);
+  assert.match(DMG, /repairAction !== "drop" && repairAction !== "fixed"/);
+  assert.match(DMG, /repairFiles\.length === 0/);
+  assert.match(DMG, /if \(!csDraftedFiles\.includes\(f\)\) csDraftedFiles\.push\(f\);/);
   // 仅 exit 2 与其他非 0/1 码才抛工具错
   const block = DMG.slice(DMG.indexOf("const cs = await runSh"), DMG.indexOf("let csJson"));
   assert.match(block, /cs\.exitCode === 2/);

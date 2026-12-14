@@ -140,30 +140,36 @@ test("--check 拦截产物篡改：改产物后 --check 失败，重建后恢复
   runBuild(["--check"], env);
 });
 
-test("pi 产物原生签名完整性：shared 字面 agent( 调用点原样保留（引擎原生链式签名），wfAgent 适配层已退役", () => {
+test("pi 产物原生翻译完整性：ask 全形态已展开为恒信封 agent(opts) 派发（构建期 AST 翻译），零引擎注册面", () => {
   for (const name of Object.keys(PRODUCTS)) {
     const pi = readFileSync(PRODUCTS[name].pi, "utf8");
-    // 阶段 1b：壳 shim 与 shared 正文都不再有 wfAgent（引擎原生两字符串签名 + registerAskSchemas）
+    // 构建期原生 AST 翻译：壳 shim 与 shared 正文都不再有 wfAgent/registerAskSchemas；
+    // ask 调用点全部展开（产物代码区零 .ask），schema 取自壳常量表
     assert.equal((pi.match(/(?<![\w.$])wfAgent\(/g) ?? []).length, 0, `${name} pi 产物不应再有 wfAgent(`);
-    if (name === "wait-until") continue; // NO_AGENT 登记：零 agent workflow
-    const agentCount = (pi.match(/(?<![\w.$])agent\(/g) ?? []).length;
-    assert.ok(agentCount >= 3, `${name} pi 产物应含原生 agent( 调用点（实际 ${agentCount}）`);
-    assert.match(pi, /registerAskSchemas\(SCHEMA_BY_KEY\);/, `${name} 壳顶层应注册 schema 表（引擎注册表注入单点）`);
+    assert.equal((pi.match(/registerAskSchemas/g) ?? []).length, 0, `${name} pi 产物不应再有引擎注册面字面（registerAskSchemas 已随原生切轨删除）`);
+    const codeOnly = pi.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+    assert.equal((codeOnly.match(/\.ask\(/g) ?? []).length, 0, `${name} pi 产物代码区不应残留 .ask(（构建期翻译已全部展开）`);
+    if (name === "wait-until") continue; // NO_AGENT 登记：零 agent workflow，零派发点
+    const dispatchCount = (pi.match(/await agent\(\{/g) ?? []).length;
+    const expected = { "dev-merge-gates": 9, "pr-lifecycle": 10, merge: 5 }[name];
+    assert.equal(dispatchCount, expected, `${name} pi 产物原生派发点数应为 ${expected}（获批对账：24 = dev 9 + pr 10 + merge 5）`);
     // 旧壳适配层的 callSpec 单发派发不应残留
     assert.equal((pi.match(/await agent\(callSpec\)/g) ?? []).length, 0, `${name} pi 产物不应残留壳 callSpec 派发形态`);
   }
 });
 
-test("pi 产物 ask 泛型值化（AST 改写②）：模板字面量代码区（^{commit} 形态）不受干扰，泛型全部值化，notes-draft 原生签名直呼", () => {
+test("pi 产物原生翻译形态：persona 前置 + $CTX.model 透传 + schema 取表；模板字面量代码区（^{commit} 形态）不受干扰", () => {
   const merge = readFileSync(PRODUCTS.merge.pi, "utf8");
-  // V1-5：notes-draft 两字符串构造点原样保留——不再需要改写即正确（旧改写①的词法分段器
-  // 对嵌套模板字面量 ^{commit} 分段错位，曾致本行漏改成裸 agent( 运行时 a.ask TypeError）
-  assert.match(merge, /const a = agent\("notes-draft",/);
-  // 泛型值化：代码区零 .ask< 残留（注释里的说明性文字除外）；NotesDraft/RescueReport 已值化
-  const codeOnly = merge.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
-  assert.equal((codeOnly.match(/\.ask</g) ?? []).length, 0, "merge.js 代码区不应残留未值化的 .ask<");
-  assert.ok(merge.includes('.ask("NotesDraft", '), "NotesDraft 泛型应值化为 typeKey 实参");
-  assert.ok(merge.includes('.ask("RescueReport", '), "RescueReport 泛型应值化为 typeKey 实参");
+  // notes-draft 直呼派发点在产（旧 const a = agent("notes-draft", ... ) 构造点已随翻译消除，
+  // 名字/persona 内联进派发点——旧词法分段器对嵌套模板字面量 ^{commit} 分段错位的事故形态
+  // 由 AST 翻译结构性消除）
+  assert.match(merge, /await agent\(\{ name: "notes-draft", prompt: [^}]*model: \$CTX\.model/);
+  // schema 取表：RescueReport / NotesDraft 内联进派发点（SCHEMA_BY_KEY 仅是普通常量）
+  assert.ok(merge.includes('schema: SCHEMA_BY_KEY["NotesDraft"]'), "NotesDraft schema 应内联进派发点");
+  assert.ok(merge.includes('schema: SCHEMA_BY_KEY["RescueReport"]'), "RescueReport schema 应内联进派发点");
+  // persona 前置 + 失败回喂标记：每个派发点恒信封解包（失败回 __invalidAsk，merge 重试循环消费）
+  assert.ok(merge.includes('prompt: "merge 发布流程阶段 1 的兜底修复 agent'), "persona 前置（prompt = persona + \\n\\n + 业务 prompt）");
+  assert.ok(merge.includes("__invalidAsk"), "失败标记 __invalidAsk 回喂形态在产");
   // ^{commit} 模板字面量代码区完好（git rev-parse 的 tag 解析验证脚本）
   assert.ok(merge.includes("^{commit}"), "git rev-parse ^{commit} 模板字面量应原样保留");
 });

@@ -20,14 +20,15 @@
 //   例外：pr-lifecycle 的 zcode 产物落 .agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts
 //   （既有调用路径，改动会中断 SKILL.md 引用与发起方习惯）
 //
-// pi 管线（zcode 产物 = 壳 + 观测层 + shared 原文，零转换）：
-//   [阶段 1b] pi 引擎原生支持两字符串 agent 链式签名，旧①（代码区 agent( → wfAgent( 词法
-//   改写）整体退役——壳的 wfAgent 适配层同步删除，schema 经壳顶层 registerAskSchemas 注入
-//   引擎注册表
-//   ② .ask<T>( → .ask("T", ：泛型参数值化为 typeKey 字符串，pi 引擎据此查 registerAskSchemas
-//      注册表。用 TypeScript 编译器 API 定位（CallExpression.typeArguments）——旧词法分段器
-//      会被嵌套模板字面量代码区（如 git rev-parse v${v}^{commit}）扰乱分段致调用点漏改
-//      （merge.js L1349 事故）；AST 版从节点坐标出发，字符串/模板/注释里的形似文本天然不可见
+// pi 管线（zcode 产物 = 壳 + 观测层 + shared 原文，零转换；pi 产物 = 壳 + 观测层 +
+// shared 原生翻译）：
+//   [原生翻译] 构建期 AST 切轨（E11）：.ask<T>( 全形态展开为恒信封 agent(opts) 派发点
+//   （persona 前置 + SCHEMA_BY_KEY 取表 + $CTX.model 透传 + 失败回 { __invalidAsk }），
+//   句柄解析按 AST 词法作用域树（互斥分支同名 const 合法；同块内 let 声明-赋值唯一
+//   配对；第二个 constructor 写点/动态句柄/未登记 schemaKey 构建 fail-fast，不退回
+//   运行时 shim）。branch(...) 调用原样透传（pi 沙箱第 8 形参承接）；产物零 .ask()/
+//   zero registerAskSchemas/零 legacy shim（桥已随原生切轨删除，恢复唯一方式 = 修源重建）
+//   ② .ask<T>( → .ask("T", ：泛型参数值化保留作为翻译后残留的防回潮网（正常产物零 .ask）
 //   ③ typescript.transpileModule 剥 TS（interface/as/非空!/类型谓词/泛型函数）
 //
 // 用法：node .agents/workflows/scripts/build-workflows.mjs [--check]
@@ -41,7 +42,7 @@
 //   阶段词表必须三处同步。
 
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +64,27 @@ const OUTS = {
 // GUI 泳道无 subagent 通道可显示，构建器「无 agent 调用点 = 切分错误」断言对其不适用。
 // 新增无 agent workflow 须在此登记并附理由，不静默豁免。
 const NO_AGENT = new Set(["wait-until"]);
+
+// ── 原生翻译对账锚（机器只读；权威清单 = 任务仓 run/agent-writepoint-reconciliation-r3.md）──
+// EXPECTED_NATIVE_DISPATCH = 每个 .ask() 展开一个独立 agent(opts) 派发点的获批总数
+// （24 = dev 9 + pr 10 + merge 5；pr 的 +1 来自 L1590 repairAgent 双 .ask() 展开，
+// dev 的 9 含 L1215 漏修点补齐；wait-until 恒 0 不进翻译）。数量漂移 = 业务派发面变化，
+// 须同步更新对账清单后再改这里。
+const EXPECTED_NATIVE_DISPATCH = { "dev-merge-gates": 9, "pr-lifecycle": 10, merge: 5, "wait-until": 0 };
+// constructor 写点（两字符串 agent(n, p) 形态）获批总数（23 = dev 9 + pr 9 + merge 5）。
+const EXPECTED_CONSTRUCTOR_SITES = { "dev-merge-gates": 9, "pr-lifecycle": 9, merge: 5, "wait-until": 0 };
+// branch 直通 shim 唯一份登记（裁决 ②：zcode 壳级 (label, fn) => fn()，pi 侧 = 沙箱
+// 第 8 形参产物零本地声明）。获批迁 branch 声明的 shared 对应 zcode 壳在此登记。
+const BRANCH_SHELL_SHIM = new Set(["dev-merge-gates"]);
+export const BRANCH_SHIM_LITERAL = "const branch = (label: string, fn: () => Promise<void> | void): Promise<void> | void => fn();";
+
+// ── 原生翻译原语（api.md §3 构建期翻译契约；库消费 = B15 探针 import）──
+
+/** 基元 typeKey（不取 schema，成功返回文本；失败同样回 { __invalidAsk }）。 */
+export const PRIMITIVE_TYPE_KEYS = new Set(["string", "number", "boolean", "unknown", "any", "void"]);
+
+/** 派发点机器对账字面（产物内每个翻译展开点恰好一次）。 */
+export const NATIVE_DISPATCH_MARK = "await agent({";
 
 // ── O 区安装位（经 homedir() 动态推导，产物内无本机路径）──
 const OBS_LAYER_PATH = join(homedir(), ".agents", "scripts", "workflow-observability.shared.ts");
@@ -154,6 +176,299 @@ function countAgentCalls(src) {
   return count;
 }
 
+/** constructor 写点数（两字符串 agent(n, p) 形态；对账锚 EXPECTED_CONSTRUCTOR_SITES）。 */
+export function countConstructorSites(src) {
+  const sf = parseSharedAst(src);
+  let count = 0;
+  const visit = (node) => {
+    if (
+      ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "agent" &&
+      node.arguments.length === 2 &&
+      node.arguments.every((a) => ts.isStringLiteral(a) || ts.isTemplateExpression(a) || ts.isNoSubstitutionTemplateLiteral(a))
+    ) count++;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return count;
+}
+
+/** 从 pi 壳提取 SCHEMA_BY_KEY 登记键集（AST 属性名；壳无表 = 空集，wait-until 形态）。 */
+export function extractSchemaKeys(piTpl) {
+  const sf = parseSharedAst(piTpl);
+  const keys = [];
+  const visit = (node) => {
+    if (ts.isVariableStatement(node)) {
+      for (const d of node.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === "SCHEMA_BY_KEY" && d.initializer !== undefined && ts.isObjectLiteralExpression(d.initializer)) {
+          for (const p of d.initializer.properties) {
+            if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) keys.push(p.name.text);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return keys;
+}
+
+// ── 原生 AST 翻译（E11；api.md §3 语义表的唯一实现）──
+// 展开语义：h.ask<T>(prompt) → 局部 IIFE——
+//   raw = await agent({ name, prompt: persona + "\n\n" + prompt, schema: SCHEMA_BY_KEY["T"], model: $CTX.model })
+//   raw.ok === true → raw.value；否则 { __invalidAsk: "<code>: <message>" }
+// persona 前置、model 透传、每次独立派发（无 reuse）；基元类型/无泛型 ask 不带 schema。
+// 句柄解析：AST 词法作用域树（互斥分支块/兄弟函数同名声明是不同绑定；同块内 let 无
+// 初始化声明与唯一后续赋值配对）。任何静态不可判定形态 fail-fast，不退回运行时 shim。
+
+/** ask 调用点定位（callee 属性名 === "ask"）。 */
+function isAskCall(node) {
+  return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "ask";
+}
+
+/** agent(n, p) 两实参形态（字面名/persona 表达式均可，原样重发到派发点）。 */
+function isAgentConstructorCall(node) {
+  return ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "agent" && node.arguments.length === 2;
+}
+
+/** 词法作用域宿主节点（块级作用域引入点）。 */
+function isScopeOwner(node) {
+  return ts.isSourceFile(node) || ts.isBlock(node) || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) || ts.isCaseClause(node);
+}
+
+function scopeOwnerOf(node) {
+  let cur = node;
+  while (cur !== undefined) {
+    if (isScopeOwner(cur)) return cur;
+    cur = cur.parent;
+  }
+  return undefined;
+}
+
+/**
+ * 词法解析标识符到唯一定变量声明节点（沿作用域宿主链由内向外逐层查；同层多个同名声明
+ * 返回 "ambiguous"）。只认 const/let VariableDeclaration；参数/函数名遮蔽形态解析不到
+ * 变量声明即返回 undefined（调用方 fail-fast，不猜）。
+ */
+function ownerChainOf(node) {
+  const chain = [];
+  let cur = node;
+  while (cur !== undefined) {
+    const owner = scopeOwnerOf(cur);
+    if (owner === undefined) break;
+    chain.push(owner);
+    cur = owner.parent;
+  }
+  return chain;
+}
+
+function resolveVariableDeclaration(sf, idNode) {
+  const wanted = idNode.text;
+  for (const owner of ownerChainOf(idNode)) {
+    const hits = [];
+    const visit = (node) => {
+      if (node !== owner && isScopeOwner(node)) return; // 不跨作用域宿主下钻
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === wanted) {
+        if (scopeOwnerOf(node.parent) === owner) hits.push(node);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(owner);
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) return "ambiguous";
+  }
+  return undefined;
+}
+
+/**
+ * pi 原生翻译：ask 全形态 → 恒信封 agent(opts) 派发 + 句柄 constructor 语句消除。
+ * @returns 翻译后源文（TS 语法兼容，后续 stripTs 剥类型）；形态不在契约内 throw。
+ */
+export function translateNativeAsk(src, schemaKeys, name, opts = {}) {
+  const sf = parseSharedAst(src);
+  const fail = (line, why) => {
+    throw new Error(`${name}: 原生翻译 fail-fast（L${line + 1}）：${why}——修 shared 源后重建；不退回运行时 shim`);
+  };
+  const textOf = (node) => src.slice(node.getStart(sf), node.getEnd());
+
+  const edits = [];
+  const consumedBindings = new Map(); // declNode -> { handleName, ctorCall }
+
+  const resolveSchemaFor = (typeText, line) => {
+    if (typeText === undefined) return "";
+    if (!/^[A-Za-z_$][\w$]*$/.test(typeText)) fail(line, `ask 类型参数复杂形态（${typeText.slice(0, 40)}）——仅支持标识符/关键字 typeKey`);
+    if (PRIMITIVE_TYPE_KEYS.has(typeText)) return "";
+    if (schemaKeys.includes(typeText)) return `, schema: SCHEMA_BY_KEY[${JSON.stringify(typeText)}]`;
+    fail(line, `ask<${typeText}> 未登记 schemaKey（pi 壳 SCHEMA_BY_KEY 缺条目；非基元未注册不静默降级为散文）`);
+  };
+
+  const namePersonaOf = (ctorCall, line) => {
+    if (!isAgentConstructorCall(ctorCall)) fail(line, `句柄 constructor 非 agent(n, p) 两字符串形态，无法静态翻译`);
+    return { nameText: textOf(ctorCall.arguments[0]), personaText: textOf(ctorCall.arguments[1]) };
+  };
+
+  const visit = (node) => {
+    if (isAskCall(node)) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+      const receiver = node.expression.expression;
+      let nameText;
+      let personaText;
+      if (ts.isIdentifier(receiver)) {
+        const decl = resolveVariableDeclaration(sf, receiver);
+        if (decl === undefined) fail(line, `ask 接收方 ${receiver.text} 解析不到词法绑定的 const/let 声明（动态句柄或参数遮蔽）`);
+        if (decl === "ambiguous") fail(line, `ask 接收方 ${receiver.text} 同层作用域存在多个同名声明，绑定不唯一`);
+        let entry = consumedBindings.get(decl);
+        if (entry === undefined) {
+          let ctorCall;
+          if (decl.initializer !== undefined) {
+            if (!isAgentConstructorCall(decl.initializer)) fail(line, `句柄 ${receiver.text} 初始化器非 agent(n, p) constructor 形态`);
+            ctorCall = decl.initializer;
+            // 初始化器已带 constructor：同绑定再出现赋值写点 = 第二 constructor，构建红
+            const secondWrite = findAssignmentToBinding(decl);
+            if (secondWrite !== undefined) fail(line, `句柄 ${receiver.text} 同一词法绑定存在第二个 constructor 写点（初始化器 + 赋值）`);
+          } else {
+            // let h: Agent; + 唯一后续 h = agent(...) 同块配对
+            const assigns = collectAssignmentsToBinding(decl);
+            if (assigns.length === 0) fail(line, `无初始化声明 ${receiver.text} 无同块赋值可配对（声明-赋值不能唯一配对）`);
+            if (assigns.length > 1) fail(line, `无初始化声明 ${receiver.text} 存在 ${assigns.length} 个赋值写点，不能唯一配对`);
+            const assign = assigns[0];
+            if (!ts.isExpressionStatement(assign.parent)) fail(line, `声明-赋值写点宿主非独立语句（${receiver.text}）——形态契约外`);
+            if (scopeOwnerOf(assign) !== scopeOwnerOf(decl.parent)) fail(line, `声明-赋值配对跨块（${receiver.text}）——仅支持同一块内配对`);
+            ctorCall = assign.right;
+            edits.push(removalEditOf(assign.parent)); // 赋值语句（ExpressionStatement）
+          }
+          entry = { handleName: receiver.text, ctorCall };
+          consumedBindings.set(decl, entry);
+          edits.push(removalEditOf(getDeclarationStatement(decl))); // constructor 声明语句
+        }
+        ({ nameText, personaText } = namePersonaOf(entry.ctorCall, line));
+      } else if (isAgentConstructorCall(receiver)) {
+        ({ nameText, personaText } = namePersonaOf(receiver, line)); // 直接链式 agent(n, p).ask(...)
+      } else {
+        fail(line, `ask 接收方既非词法句柄也非直接 agent(n, p) 链式调用，无法静态翻译`);
+      }
+
+      // typeKey 与实参形态：.ask<T>(prompt) / .ask(prompt) /（防回潮网）.ask("Key", prompt)
+      let typeText;
+      let schemaSnippet;
+      let promptText;
+      if (node.typeArguments !== undefined && node.typeArguments.length > 0) {
+        if (node.typeArguments.length !== 1) fail(line, `ask 类型参数 > 1 个`);
+        typeText = src.slice(node.typeArguments[0].getStart(sf), node.typeArguments[0].getEnd());
+        if (node.arguments.length !== 1) fail(line, `带 typeKey 的 ask 实参必须恰为 1 个（prompt）`);
+        promptText = textOf(node.arguments[0]);
+      } else if (node.arguments.length === 2 && ts.isStringLiteral(node.arguments[0])) {
+        typeText = node.arguments[0].text;
+        promptText = textOf(node.arguments[1]);
+      } else if (node.arguments.length === 1) {
+        promptText = textOf(node.arguments[0]);
+      } else {
+        fail(line, `ask 实参形态不在契约内（${node.arguments.length} 参；支持 .ask<T>(prompt) / .ask(prompt) / .ask("Key", prompt)）`);
+      }
+      schemaSnippet = resolveSchemaFor(typeText, line);
+
+      const replacement = `(async () => {\n  const __wfAskPromptArg = (${promptText});\n` +
+        `  const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\\n") : __wfAskPromptArg;\n` +
+        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt${schemaSnippet}, model: $CTX.model });\n` +
+        `  return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };\n})()`;
+      edits.push({ start: node.getStart(sf), end: node.getEnd(), text: replacement });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  // 句柄残余消费检查：除声明名/ask 接收方/赋值左值外的同名标识符中，凡词法解析到同一
+  // 绑定的引用 = ask 之外的用法，消除 constructor 后会悬空——fail-fast，不做静默内联。
+  // （同名标识符必须先解析再计数：短名 a 等在文件其他作用域的同名声明是不同绑定，不属本句柄。）
+  for (const [decl, entry] of consumedBindings) {
+    const declLine = sf.getLineAndCharacterOfPosition(decl.getStart(sf)).line;
+    let leftover = 0;
+    const sweep = (node) => {
+      if (ts.isIdentifier(node) && node.text === entry.handleName) {
+        const p = node.parent;
+        const isDeclName = p !== undefined && ts.isVariableDeclaration(p) && p.name === node;
+        const isAskReceiver = p !== undefined && ts.isPropertyAccessExpression(p) && p.expression === node;
+        const isAssignLhs = p !== undefined && ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.left === node;
+        if (!isDeclName && !isAskReceiver && !isAssignLhs) {
+          const resolved = resolveVariableDeclaration(sf, node);
+          if (resolved === decl) leftover++;
+        }
+      }
+      ts.forEachChild(node, sweep);
+    };
+    sweep(sf);
+    if (leftover > 0) fail(declLine, `句柄 ${entry.handleName} 存在 ask 之外的消费点（${leftover} 处）——消除 constructor 后会悬空`);
+  }
+
+  let out = src;
+  for (const e of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  }
+  // 翻译后自证：零 .ask 残留 + 零两字符串 agent 残留 + 派发点数对账
+  const residualAsk = [];
+  const sfOut = parseSharedAst(out);
+  const sweep2 = (node) => {
+    if (isAskCall(node)) residualAsk.push(sfOut.getLineAndCharacterOfPosition(node.getStart(sfOut)).line + 1);
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "agent" && node.arguments.length === 2) {
+      residualAsk.push(`L${sfOut.getLineAndCharacterOfPosition(node.getStart(sfOut)).line + 1} 两字符串 agent 残留`);
+    }
+    ts.forEachChild(node, sweep2);
+  };
+  sweep2(sfOut);
+  if (residualAsk.length > 0) throw new Error(`${name}: 翻译后仍有 ask/两字符串 agent 残留（${residualAsk.slice(0, 5).join("; ")}）——翻译器覆盖缺口，修翻译器而非产物`);
+  const dispatchCount = out.split(NATIVE_DISPATCH_MARK).length - 1;
+  const expectedDispatch = opts.expectedDispatch ?? EXPECTED_NATIVE_DISPATCH[name];
+  if (dispatchCount !== expectedDispatch) {
+    throw new Error(`${name}: 原生派发点数 ${dispatchCount} ≠ 获批对账值 ${expectedDispatch}（权威清单 run/agent-writepoint-reconciliation-r3.md；业务派发面变化须先同步清单；合成 fixture 经 opts.expectedDispatch 显式给定）`);
+  }
+  return out;
+}
+
+/** 句柄赋值写点收集（左值解析到同一声明节点的 h = ... 赋值）。 */
+function collectAssignmentsToBinding(decl) {
+  const handleName = decl.name.text;
+  const hits = [];
+  const sweep = (node) => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left) && node.left.text === handleName) {
+      if (resolveVariableDeclarationChecked(node.left, decl)) hits.push(node);
+    }
+    ts.forEachChild(node, sweep);
+  };
+  sweep(decl.getSourceFile());
+  return hits;
+}
+
+function findAssignmentToBinding(decl) {
+  return collectAssignmentsToBinding(decl)[0];
+}
+
+/** 赋值左值是否解析到指定声明节点（消歧：同一名字的其他同名声明不算）。 */
+function resolveVariableDeclarationChecked(idNode, decl) {
+  const sf = idNode.getSourceFile();
+  const resolved = resolveVariableDeclaration(sf, idNode);
+  return resolved === decl;
+}
+
+/** 变量声明所在的完整语句节点（VariableStatement）。 */
+function getDeclarationStatement(decl) {
+  let cur = decl;
+  while (cur !== undefined && !ts.isVariableStatement(cur)) cur = cur.parent;
+  if (cur === undefined) throw new Error("句柄声明不在 VariableStatement 内（形态契约破坏）");
+  return cur;
+}
+
+/** 语句级删除编辑（吞分号与其后单个换行，避免删除后堆积空行）。 */
+function removalEditOf(statement) {
+  return { start: statement.getStart(), end: trimStatementEnd(statement), text: "" };
+}
+
+function trimStatementEnd(statement) {
+  const src = statement.getSourceFile().getFullText();
+  let end = statement.getEnd();
+  if (src[end] === ";") end++;
+  if (src[end] === "\n") end++;
+  return end;
+}
+
 const skipWs = (src, i) => {
   while (i < src.length && /\s/.test(src[i])) i++;
   return i;
@@ -210,7 +525,7 @@ function rewriteAskGenerics(src) {
 // 返回 null = 通过或跳过（skip 文案的三个分支：仓根定位失败 / 引擎源缺失 / 锚失配之前两
 // 种——形态上「跳过检查」不得记 dirty，否则 .agents symlink 共享形态（cwd 为 workspace
 // 根实体，非仓内）下构建必然假红；锚失配属真异常仍返回错误串）。
-function checkPiArtifactSyntax(name, piOut) {
+export function checkPiArtifactSyntax(name, piOut) {
   let root;
   try {
     root = execSync("git rev-parse --show-toplevel", { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
@@ -325,7 +640,7 @@ function checkObservationContract(name, shared, obsLayer, zcOut, piOut, obsCli, 
 const check = process.argv.includes("--check");
 let dirty = 0;
 
-// O 区单一构建输入（安装 symlink；缺失 = 构建失败，给安装恢复动作）
+async function runBuild() {
 const obsLayer = (() => {
   try {
     return readFileSync(OBS_LAYER_PATH, "utf8");
@@ -387,9 +702,41 @@ for (const name of NAMES) {
   if (agentCallsFull !== agentCalls) {
     throw new Error(`${name}: 观测层中出现 agent( 调用点（不应发生——观测层不派 agent）`);
   }
-  const piShared = stripTs(sharedFull);
+  // constructor 写点对账（两字符串 agent(n, p) 获批总数；漂移 = 业务派发面变化，
+  // 权威清单 run/agent-writepoint-reconciliation-r3.md，23 = dev 9 + pr 9 + merge 5）
+  const ctorCount = countConstructorSites(shared);
+  if (ctorCount !== EXPECTED_CONSTRUCTOR_SITES[name]) {
+    throw new Error(`${name}: constructor 写点数 ${ctorCount} ≠ 获批对账值 ${EXPECTED_CONSTRUCTOR_SITES[name]}（权威清单 run/agent-writepoint-reconciliation-r3.md）`);
+  }
+  // 构建期原生 AST 翻译（E11）：ask 全形态 → 恒信封 agent(opts) 派发；句柄按 AST 词法
+  // 作用域树解析；静态不可判定 fail-fast；派发点数对账在翻译器内逐名强制
+  const piNative = translateNativeAsk(sharedFull, extractSchemaKeys(piTpl), name);
+  const piShared = stripTs(piNative);
   const zcOut = stitch(zcTpl, sharedFull);
   const piOut = stitch(piTpl, piShared);
+
+  // branch 双壳对账（裁决 ②）：zcode 壳恰一份 (label, fn) => fn() 直通 shim（登记面），
+  // pi 产物零本地 branch 声明（branch = 沙箱第 8 形参；本地 const 撞保留名语法闸也红，
+  // 此处显式断言使语义自明）
+  const shimCount = zcOut.split(BRANCH_SHIM_LITERAL).length - 1;
+  const shimWant = BRANCH_SHELL_SHIM.has(name) ? 1 : 0;
+  if (shimCount !== shimWant) {
+    throw new Error(`${name}: zcode 壳 branch 直通 shim 份数 ${shimCount} ≠ 登记值 ${shimWant}（BRANCH_SHELL_SHIM 登记面；双壳各只有一份直通实现）`);
+  }
+  // pi 产物顶层零本地 branch 声明（branch = 沙箱第 8 形参；函数内局部同名变量是合法遮蔽，
+  // 仅顶层重声明会撞保留名——语法闸同判，此处 AST 精确顶层断言使语义自明）
+  {
+    const piSf = parseSharedAst(piOut);
+    for (const st of piSf.statements) {
+      if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.name.text === "branch") {
+            throw new Error(`${name}: pi 产物出现顶层 const branch 声明——branch 是沙箱第 8 形参（保留名），产物顶层零本地声明`);
+          }
+        }
+      }
+    }
+  }
 
   // 构建期语法闸（pi 产物）：拼「宿主预声明假段 + 产物」过 new Function——产物顶层
   // 声明撞宿主名在写盘前红，不再等运行期（2026-11-30 前移；此前坏产物静默落盘）。
@@ -453,4 +800,22 @@ if (check && dirty > 0) {
     console.error("防回潮门禁未过（处置说明见上方输出）。");
     process.exit(1);
   }
+}
+}
+
+// 库形态（B15 探针 import 翻译原语）不执行构建主流程；CLI 形态才跑。入口判定用
+// realpath 对齐：.agents 是全 worktree 共享 symlink，argv[1] 可能以 symlink 词义路径
+// 传入而 import.meta.url 是 realpath（Node ESM 默认解 symlink）——字面比较会吞掉仓内
+// cwd 的合法 CLI 入口（语法闸因此静默不执行）。
+const isCliEntry = (() => {
+  const argv1 = process.argv[1];
+  if (argv1 === undefined) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isCliEntry) {
+  await runBuild();
 }

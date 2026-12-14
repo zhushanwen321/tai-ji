@@ -1561,6 +1561,12 @@ async function runCrFixOnce(diffBase: string, batch1Paths: string[], attempt: nu
                 firstErr,
               ].join("\n"),
             );
+            // 非文本失败标记在 split 前显式拒绝（获批源缺陷修复）：基元 ask 失败回
+            // { __invalidAsk } 对象，直接 split 会 TypeError（split is not a function），
+            // 失败被平台异常噪声淹没。禁止 String(envReply) 把失败伪装成正常文本。
+            if (typeof envReply !== "string") {
+              throw new Error(`环境恢复 agent 返回非文本失败标记（无有效环境修复回复）：${JSON.stringify(envReply)}——按失败处置，人工核对该 pre-commit 报错（${firstErr.split("\n")[0] ?? ""}）后重新发起本 workflow`);
+            }
             log(`环境恢复 agent 回复（末 15 行）：\n${envReply.split("\n").slice(-15).join("\n")}`);
             commitRes = await runSh("sh", ["-c", commitShScript(["commit", "-m", commitMsg])], { timeoutMs: 7_200_000 });
             if (commitRes.exitCode !== 0) {
