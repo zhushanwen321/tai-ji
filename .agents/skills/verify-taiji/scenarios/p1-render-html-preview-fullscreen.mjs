@@ -172,6 +172,16 @@ export async function run(ctx) {
       expected: 'sandbox=allow-scripts',
       actual: String(fullSandbox),
     })
+    // 等入场过渡落地（面板 opacity=1）再截图：元素“visible” 判定在过渡起始帧即成立，
+    // 立即截图会拍到半透明中间态（本剧本首轮实测）
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="html-preview-fullscreen-dialog"]')
+        return !!el && getComputedStyle(el).opacity === '1'
+      },
+      null,
+      { timeout: 5_000 },
+    )
     // 单实例不变量：全屏期间内联 iframe 卸载
     const inlineFrameDuringFullscreen = await page.locator('[data-testid="html-preview-frame"]').count()
     ev.assert('A: 全屏期间内联 iframe 卸载（单 iframe 实例执行）', inlineFrameDuringFullscreen === 0, {

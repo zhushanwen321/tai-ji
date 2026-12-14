@@ -182,7 +182,7 @@ testid 权威：`docs/testing/01-chat-panel-composer.md` §3（对话流锚点�
 
 - **通道**：A（`html-preview-inline` / `html-preview-frame` / `html-preview-degraded`）/ B（`localFile:servable` 预检 IPC 结果——不进 WS 协议）/ C（`<dataDir>/ext-sessions/<sid>/artifacts/` 产物文件）
 - **前置**：`requires: faux`（让 agent 写 HTML 并给出路径）+ 依赖 `render.markdown` / `chat.send`
-- **用于**：`p1-render-html-preview`（矩阵伞形 `p0-markdown-render`；covers: `render.html-preview`, `render.markdown`, `evidence.tree`）
+- **用于**：`p1-render-html-preview-fullscreen`（全屏 Dialog + 「在浏览器打开」一键入口，含内联正常态；covers: `render.html-preview`, `render.markdown`, `evidence.tree`）
 
 ### 入口（用户 POV / 协议 / 副作用点）
 
@@ -201,9 +201,17 @@ testid 权威：`docs/testing/01-chat-panel-composer.md` §3（对话流锚点�
     `not_found` / `is_dir` / `out_of_whitelist` → 降级占位。
 - 高度：iframe 固定 480px（展开 720px），**不做内容自适应**（opaque origin 读不到
   `contentDocument`，无测高通道）。
+- 全屏与浏览器打开（HtmlPreviewInline 头部动作 + `HtmlPreviewFullscreenDialog.vue`）：
+  全屏 = ui Dialog 原语（遮罩/Esc/关闭按钮）内 iframe 占满视口，打开期间内联 iframe
+  卸载（单 iframe 实例执行脚本）；在浏览器打开 = `deps.openArtifactInBrowser` → 主进程
+  `localFile:open-in-browser`（与读通道同一白名单 + `.html`/`.htm` 扩展名白名单）→
+  `shell.openPath` 交系统默认程序；失败在头部条下方显结构化原因文案。
 - testid（同文件）：`html-preview-inline`（根）/ `html-preview-degraded`（降级容器）/
   `html-preview-name` / `html-preview-meta` / `html-preview-source`（源码态）/
-  `html-preview-frame`（iframe）。
+  `html-preview-frame`（iframe）/ `html-preview-fullscreen`（全屏按钮）/
+  `html-preview-open-browser`（浏览器打开按钮）/ `html-preview-open-error`（打开失败行）/
+  `html-preview-fullscreen-dialog` / `html-preview-fullscreen-frame` /
+  `html-preview-fullscreen-close`。
 
 ### 驱动
 
@@ -218,6 +226,11 @@ testid 权威：`docs/testing/01-chat-panel-composer.md` §3（对话流锚点�
 5. 切「源码」→ `html-preview-source` 可见（转义展示源码，不是 iframe）。
 6. 负向：把围栏指向 `<dataDir>/agent/auth.json`（白名单外/敏感）→ 必须 `html-preview-degraded`
    + 原因 `out_of_whitelist`（**不得**真的渲染凭据）。
+7. 点 `html-preview-fullscreen` → `html-preview-fullscreen-dialog` 可见、`html-preview-fullscreen-frame`
+   挂载、内联 `html-preview-frame` 卸载（count=0）；用 `page.frameLocator` 断 frame 内正文可见
+   （元素 visible ≠ 文档已加载）；关闭 → Dialog 消失、内联 iframe 恢复。
+8. 点 `html-preview-open-browser` → 等 IPC 回执后 `html-preview-open-error` 不出现
+   （`shell.openPath` 成功语义）；失败时读该行文案定位 reason。
 
 ### 断言（期望终态 / 失败信号）
 
@@ -229,13 +242,18 @@ testid 权威：`docs/testing/01-chat-panel-composer.md` §3（对话流锚点�
 | 4 | C | `<dataDir>/ext-sessions/<sid>/artifacts/demo.html` 存在且内容 = agent 写入 | 文件不在 = 写路径错（写到项目目录也能渲染，但证据要按实际路径取） |
 | 5 | A | 白名单外路径 → `html-preview-degraded` + `out_of_whitelist` | 渲染成功 = 白名单被放宽（严重） |
 | 6 | A | iframe 高度 480px（展开 720px），超内容内部滚动 | 高度 0 = 样式/布局失败 |
+| 7 | A | 全屏 Dialog 内 iframe 与内联同一 src；打开期间内联 iframe 卸载 | 两个 iframe 同时在跑 = 单实例不变量破坏 |
+| 8 | A | `frameLocator` 在内外 frame 都命中文档正文（`[data-verify]` 节点可见） | 白屏 = local-file 服务/白名单失败（元素 visible 不代表加载成功） |
+| 9 | A | 「在浏览器打开」后无 `html-preview-open-error` | 出现错误行 = IPC reason（not_found / unsupported_type / open_failed…） |
 
 > 1/2/3/5/6 是 A，4 是 C。2 与 5 是**安全断言**，失败一律按缺陷处理，不得降级为「已知限制」。
 
 ### 证据（A/B/C 各抓什么）
 
 - **A**：`html-preview-default.png`（卡片 + iframe 头）、`html-preview-degraded.png`（负向）、
-  `html-preview-source.png`；DOM 抓 `html-preview-frame` 的 `sandbox` 属性 + iframe 尺寸。
+  `html-preview-source.png`、`html-preview-fullscreen.png`（全屏 Dialog）、
+  `html-preview-open-browser.png`（无错误行）；DOM 抓 `html-preview-frame` 的 `sandbox`
+  属性 + iframe 尺寸。
 - **B**：无（预检是 main 进程 IPC，不进 WS）。
 - **C**：产物文件路径 + `ls -l` + 内容 sha256；若降级原因是 `out_of_whitelist`，
   附 `getAllowedLocalFilePrefixes` 的当前前缀清单（只读）。
@@ -264,6 +282,11 @@ testid 权威：`docs/testing/01-chat-panel-composer.md` §3（对话流锚点�
 - iframe 用 `allow-scripts` + **无** `allow-same-origin`：产物里的
   `localStorage`/`parent.document` 访问会抛错，这是 sandbox 语义，不是产物 bug。
 - 高度自适应是**明确放弃**的（设计 §6.3 实施降级）；不要写「高度等于内容高度」的断言。
+- **验收 fixture 的 cwd 不要用 `os.tmpdir()`**：macOS `/var` 是 `/private/var` 符号链接，
+  会话 `.tmp/` 准入的 realpath 复核会按真实路径重算 encodeCwd，与 pi 会话目录名不匹配 →
+  `out_of_whitelist` 降级（实测事故）。fixture cwd 放 `~/.taiji-dev/` 下即可。
+- 全屏 Dialog 有入场过渡：元素 `visible` 在过渡起始帧即成立，立即截图会拍到半透明中间态；
+  等面板 `getComputedStyle(...).opacity === '1'` 后再截图。
 - HTML 产物写盘位置推荐 `artifacts/`；写到项目 cwd 也能渲染（白名单含 `<dataDir>` 前缀
   与项目路径？——按 `getAllowedLocalFilePrefixes` 实读为准），但证据路径要按实际写盘取。
 
