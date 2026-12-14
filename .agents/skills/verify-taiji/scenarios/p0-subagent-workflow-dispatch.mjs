@@ -370,37 +370,38 @@ export async function run(ctx) {
   })
   ev.attach('workflow-runs', JSON.stringify(runs, null, 2).slice(0, 60_000))
 
-  // C 通道：record 两成员 outcome=done + canary 摘要
-  const recDir = path.join(dataDir, 'ext-sessions', String(sidB), 'workflow', 'runs')
-  const recFiles = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith('.record.jsonl')) : []
-  const recordText = recFiles.map((f) => `# ${f}\n${readTextFile(path.join(recDir, f))}`).join('\n')
-  const memberOutcomes = recordText
+  // C 通道：run journal（新格式 `<runId>.jsonl`，旧 `.record.jsonl` 一刀切拒读）两成员
+  // outcome=done + canary 摘要（成员结算 = step.settled.outcome，canary 从 result 找）
+  const runsDirB = path.join(dataDir, 'ext-sessions', String(sidB), 'workflow', 'runs')
+  const journalFiles = fs.existsSync(runsDirB) ? fs.readdirSync(runsDirB).filter((f) => f.endsWith('.jsonl') && !f.endsWith('.record.jsonl')) : []
+  const journalText = journalFiles.map((f) => `# ${f}\n${readTextFile(path.join(runsDirB, f))}`).join('\n')
+  const memberOutcomes = journalText
     .split('\n')
     .map((l) => {
       try {
         const o = JSON.parse(l)
-        return o?.type === 'agent-settled' ? { taskIndex: o.taskIndex, outcome: o.outcome } : null
+        return o?.type === 'step.settled' ? { stepIndex: o.stepIndex, outcome: o.outcome } : null
       } catch {
         return null
       }
     })
     .filter(Boolean)
-  const canaryMarkers = [...new Set([...recordText.matchAll(new RegExp(`${WF_CANARY_PREFIX}\\d+_CANARY`, 'g'))].map((m) => m[0]))]
+  const canaryMarkers = [...new Set([...journalText.matchAll(new RegExp(`${WF_CANARY_PREFIX}\\d+_CANARY`, 'g'))].map((m) => m[0]))]
   ev.step({
-    step: 'workflow.record', channel: 'C', exitCode: 0,
-    stats: { recordFiles: recFiles.length, members: JSON.stringify(memberOutcomes), canary: canaryMarkers.length },
+    step: 'workflow.journal', channel: 'C', exitCode: 0,
+    stats: { journalFiles: journalFiles.length, members: JSON.stringify(memberOutcomes), canary: canaryMarkers.length },
   })
   ev.assert('B③ 两成员 outcome=done', memberOutcomes.length >= 2 && memberOutcomes.every((m) => m.outcome === 'done'), {
     channel: 'C',
-    expected: '2 × agent-settled outcome=done',
+    expected: '2 × step.settled outcome=done',
     actual: JSON.stringify(memberOutcomes),
   })
-  ev.assert('B③ canary 摘要落 record（≥2 个不同标记）', canaryMarkers.length >= 2, {
+  ev.assert('B③ canary 摘要落 journal（≥2 个不同标记）', canaryMarkers.length >= 2, {
     channel: 'C',
     expected: '≥2 个 FANOUT_MEMBER_STEP_N_CANARY',
     actual: canaryMarkers.join(', ') || '(无)',
   })
-  ev.attach('workflow-records', recordText.slice(0, 200_000))
+  ev.attach('workflow-journal', journalText.slice(0, 200_000))
 
   // ══ 铁证：mock 服务端收到的成员模型请求 ═══════════════════════
   // 只计 HTTP 200：成员 done 后的收尾轮会命中「剧本耗尽」404（预期形态），混入计数会稀释
@@ -434,7 +435,7 @@ export async function run(ctx) {
   )
 
   // ══ 段 C：setModel 对终局 run 拒绝 ═══════════════════════════
-  // B② 已实证 run status=done（journal 存在 run-settled 帧）。此时 run 级 setModel
+  // B② 已实证 run status=done（journal 存在 run.settled 事件）。此时 run 级 setModel
   // 必须被拒绝（failures 含该 runId，reason 指向「已终局…不可切换」）——终局 run 的
   // 模型覆盖改写是被判终局断言拦截的（assertRunNotTerminalForSwitch，直读 findRunSettledEvent）。
   let setReply = null

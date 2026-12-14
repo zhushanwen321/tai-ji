@@ -23,8 +23,8 @@
  *     批量成员构造性不发通知（2026-10-24 a2a6 首跑实测 0 条 + 源码核实）。
  *   段 2 开始前条件等待主队游标恰为 3（waitMainQueueConsumed，fail-fast 形态同范本）。
  *
- * 断言通道：B（getSubagents / message.customStart 通知事件）+ C（workflow runs record journal、
- * subagents records 树、mock.requests 成员模型请求 = 孙进程真的打到 mock 的铁证）。
+ * 断言通道：B（getSubagents / message.customStart 通知事件）+ C（workflow run journal 新格式
+ * `<runId>.jsonl`、subagents records 树、mock.requests 成员模型请求 = 孙进程真的打到 mock 的铁证）。
  * 本剧本刻意不碰 UI。
  *
  * 通知消费表面的可观测锚（源码核实）：
@@ -157,8 +157,8 @@ export const meta = {
   provable: [
     'A2① fanout-partial 夹具 allSettled 吸收成员失败正常收尾：workflow_run 受理且 run 出现',
     'A2② session.getWorkflows 的 run 终局 = partially_succeeded（RunOutcome 第五值词表；outcome/reason 任一承载）',
-    'A2③ record journal run-settled 帧 outcome=partially_succeeded 且 failedMembers 恰含 1 条 {taskIndex, cause}（cause 为 class.kind 点拼形态，预期 provider.protocol_unsupported）',
-    'A2③ 成员结算对账：agent-settled 恰 1 × done + 1 × failed；成功成员 canary 落 record',
+    'A2③ run.settled 事件 outcome=partially_succeeded 且失败成员恰 1 条（step.settled 信封 error.code 为 class.kind 点拼形态，预期 provider.protocol_unsupported）',
+    'A2③ 成员结算对账：step.settled 恰 1 × done + 1 × failed；成功成员 canary 落 journal',
     'A2④ 铁证：mock 收到 ≥2 条成员模型有效请求（200）+ 恰 1 条失败成员的耗尽 404（失败注入确实命中 provider 通道）',
     'A6 派发受理：同一 assistant 步的两条 subagent_start 都被受理（getSubagents 出现 ≥2 条 record，模型 = 各自派发参数）',
     'A6⑤ 即时单条：轮终（通知 details.endedAt）→ 完成通知事件到达（message.customStart receivedAt）时差 ≤1s（2 条通知各自满足）',
@@ -248,13 +248,14 @@ async function waitForEventCount(protocol, predicate, minCount, since, timeoutMs
 }
 
 /**
- * 条件轮询 record journal：等目录下 record.jsonl 里谓词命中的帧数 ≥minCount。
+ * 条件轮询 run journal（新格式 `<runId>.jsonl`，裁决 2=A 旧 `.record.jsonl` 一刀切拒读）：
+ * 等目录下 journal 里谓词命中的帧数 ≥minCount。
  * 返回全部解析成功的帧（供断言复用），超时返回 null——调用方必须归一为 []。
  */
-async function waitForRecordFrames(recDir, predicate, minCount, timeoutMs) {
+async function waitForJournalFrames(runsDir, predicate, minCount, timeoutMs) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const frames = readRecordFrames(recDir)
+    const frames = readJournalFrames(runsDir)
     const hits = frames.filter(predicate)
     if (hits.length >= minCount) return frames
     if (Date.now() >= deadline) return null
@@ -262,9 +263,9 @@ async function waitForRecordFrames(recDir, predicate, minCount, timeoutMs) {
   }
 }
 
-/** 读目录下全部 *.record.jsonl 并逐行解析（坏行跳过；行形态 = {type, ts, seq, ...}）。 */
-function readRecordFrames(recDir) {
-  const files = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith('.record.jsonl')) : []
+/** 读目录下全部 `<runId>.jsonl` 并逐行解析（排除旧 `.record.jsonl`；坏行跳过；行形态 = {v:1, seq, ts, type, ...}）。 */
+function readJournalFrames(runsDir) {
+  const files = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((f) => f.endsWith('.jsonl') && !f.endsWith('.record.jsonl')) : []
   const frames = []
   for (const f of files) {
     const text = readTextFile(path.join(recDir, f))
@@ -281,13 +282,13 @@ function readRecordFrames(recDir) {
   return frames
 }
 
-/** 读目录下全部 *.record.jsonl 原文（证据附件用）。 */
-function readRecordText(recDir) {
-  if (!fs.existsSync(recDir)) return ''
+/** 读目录下全部 `<runId>.jsonl` 原文（证据附件用；旧 `.record.jsonl` 不读）。 */
+function readJournalText(runsDir) {
+  if (!fs.existsSync(runsDir)) return ''
   return fs
-    .readdirSync(recDir)
-    .filter((f) => f.endsWith('.record.jsonl'))
-    .map((f) => `# ${f}\n${readTextFile(path.join(recDir, f))}`)
+    .readdirSync(runsDir)
+    .filter((f) => f.endsWith('.jsonl') && !f.endsWith('.record.jsonl'))
+    .map((f) => `# ${f}\n${readTextFile(path.join(runsDir, f))}`)
     .join('\n')
 }
 
@@ -426,50 +427,54 @@ export async function run(ctx) {
   })
   ev.attach('workflow-runs-partial', JSON.stringify(runs, null, 2).slice(0, 60_000))
 
-  // A2③：record journal 对账（C 通道）。run-settled 帧的 outcome 与 failedMembers 是
-  // §3.3.8 的权威落盘面；agent-settled 帧对账成员结算集合（恰 1 done + 1 failed）。
-  const recDir1 = path.join(dataDir, 'ext-sessions', String(sid1), 'workflow', 'runs')
-  // waitForRecordFrames 超时返回 null（不是空数组）——统一归一为 []，防后续 .filter/.find 崩溃。
-  const frames1 = (await waitForRecordFrames(recDir1, (f) => f.type === 'run-settled', 1, 180_000)) ?? []
-  const recordText1 = readRecordText(recDir1)
+  // A2③：run journal 对账（C 通道，新格式 9 类事件词表）。run.settled 事件的 outcome 是
+  // §3.3.8 的权威落盘面；step.settled 事件对账成员结算集合（恰 1 done + 1 failed），
+  // 失败成员的分类锚 = step.settled 信封 result.error.code（旧 failedMembers 帧字段已随旧
+  // journal 词表退役，cause 点拼形态移到信封 error.code，同值同源）。
+  const runsDir1 = path.join(dataDir, 'ext-sessions', String(sid1), 'workflow', 'runs')
+  // waitForJournalFrames 超时返回 null（不是空数组）——统一归一为 []，防后续 .filter/.find 崩溃。
+  const frames1 = (await waitForJournalFrames(runsDir1, (f) => f.type === 'run.settled', 1, 180_000)) ?? []
+  const journalText1 = readJournalText(runsDir1)
   ev.step({
-    step: 'workflow.record.partial', channel: 'C', exitCode: frames1.length > 0 ? 0 : 1,
-    stats: { frames: frames1.length, runSettled: frames1.filter((f) => f.type === 'run-settled').length, agentSettled: frames1.filter((f) => f.type === 'agent-settled').length },
+    step: 'workflow.journal.partial', channel: 'C', exitCode: frames1.length > 0 ? 0 : 1,
+    stats: { frames: frames1.length, runSettled: frames1.filter((f) => f.type === 'run.settled').length, stepSettled: frames1.filter((f) => f.type === 'step.settled').length },
   })
-  const settledFrame = frames1.find((f) => f.type === 'run-settled') ?? null
-  const failedMembers = Array.isArray(settledFrame?.failedMembers) ? settledFrame.failedMembers : []
+  const settledEvent = frames1.find((f) => f.type === 'run.settled') ?? null
   const causeShapeRe = /^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*$/
-  ev.assert('A2③ run-settled 帧 outcome=partially_succeeded', settledFrame?.outcome === 'partially_succeeded', {
+  ev.assert('A2③ run.settled 事件 outcome=partially_succeeded', settledEvent?.outcome === 'partially_succeeded', {
     channel: 'C',
-    expected: 'run-settled.outcome=partially_succeeded',
-    actual: `outcome=${String(settledFrame?.outcome ?? '<缺帧>')} errorCode=${String(settledFrame?.errorCode ?? '<缺>')}`,
+    expected: 'run.settled.outcome=partially_succeeded',
+    actual: `outcome=${String(settledEvent?.outcome ?? '<缺事件>')} error=${String(settledEvent?.error ?? '<缺>')}`,
   })
+  const failedSettles = frames1
+    .filter((f) => f.type === 'step.settled' && f.outcome === 'failed')
+    .map((f) => ({ stepIndex: f.stepIndex, code: f.result?.error?.code }))
   ev.assert(
-    'A2③ failedMembers 恰含 1 条 {taskIndex, cause}（cause 为 class.kind 点拼形态）',
-    failedMembers.length === 1 &&
-      typeof failedMembers[0]?.taskIndex === 'number' &&
-      typeof failedMembers[0]?.cause === 'string' &&
-      causeShapeRe.test(failedMembers[0].cause),
+    'A2③ 失败成员恰 1 条且分类锚为点拼形态（step.settled 信封 result.error.code；预期 provider.protocol_unsupported——耗尽 404 的 provider 分类；cancelled 成员不进失败集合）',
+    failedSettles.length === 1 &&
+      typeof failedSettles[0]?.stepIndex === 'number' &&
+      typeof failedSettles[0]?.code === 'string' &&
+      causeShapeRe.test(failedSettles[0].code),
     {
       channel: 'C',
-      expected: 'failedMembers=[{taskIndex:number, cause:"<class>.<kind>"}] 恰 1 条（点拼形态；预期值 provider.protocol_unsupported——耗尽 404 的 provider 分类；cancelled 成员不进失败明细）',
-      actual: JSON.stringify(failedMembers),
+      expected: 'step.settled(failed) × 1，result.error.code="<class>.<kind>" 点拼形态（预期值 provider.protocol_unsupported）',
+      actual: JSON.stringify(failedSettles),
     },
   )
   const memberSettles = frames1
-    .filter((f) => f.type === 'agent-settled')
-    .map((f) => ({ taskIndex: f.taskIndex, outcome: f.outcome }))
+    .filter((f) => f.type === 'step.settled')
+    .map((f) => ({ stepIndex: f.stepIndex, outcome: f.outcome }))
   ev.assert('A2③ 成员结算对账：恰 1 × done + 1 × failed', memberSettles.length === 2 && memberSettles.filter((m) => m.outcome === 'done').length === 1 && memberSettles.filter((m) => m.outcome === 'failed').length === 1, {
     channel: 'C',
-    expected: 'agent-settled × 2（done=1, failed=1）',
+    expected: 'step.settled × 2（done=1, failed=1）',
     actual: JSON.stringify(memberSettles),
   })
-  ev.assert('A2③ 成功成员 canary 落 record（PARTIAL_MEMBER_OK_CANARY）', recordText1.includes(PARTIAL_OK_CANARY), {
+  ev.assert('A2③ 成功成员 canary 落 journal（PARTIAL_MEMBER_OK_CANARY）', journalText1.includes(PARTIAL_OK_CANARY), {
     channel: 'C',
-    expected: `record 含 ${PARTIAL_OK_CANARY}`,
-    actual: `bytes=${recordText1.length} hit=${recordText1.includes(PARTIAL_OK_CANARY)}`,
+    expected: `journal 含 ${PARTIAL_OK_CANARY}`,
+    actual: `bytes=${journalText1.length} hit=${journalText1.includes(PARTIAL_OK_CANARY)}`,
   })
-  ev.attach('workflow-records-partial', recordText1.slice(0, 200_000))
+  ev.attach('workflow-journal-partial', journalText1.slice(0, 200_000))
 
   // A2④：铁证——mock 服务端收到的成员模型请求（段 1 末统计）。成功成员 2 条 200
   // （SO + stop 收尾）；失败成员 1 条 404（失败注入本体，命中 provider 错误通道）。

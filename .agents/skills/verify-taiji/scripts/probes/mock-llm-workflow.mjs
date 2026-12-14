@@ -10,7 +10,7 @@
  * 四条断言：
  *   ① 主轮完成（message.complete 且非 error）；
  *   ② `session.getWorkflows` 里 run 走到终态（done/partial/failed）；
- *   ③ run record 里两个成员 outcome=done，且 canary 摘要落盘；
+ *   ③ run journal（新格式 `<runId>.jsonl`）里两个成员 outcome=done，且 canary 摘要落盘；
  *   ④ `mockLlm.requests` 出现 ≥2 条 `model === 'mock-sub-a'` 的请求（铁证：成员真的打到 mock）。
  *
  * 用法：
@@ -110,7 +110,7 @@ const facts = {
   runStatus: null,
   runId: null,
   memberOutcomes: [],
-  canaryInRecord: false,
+  canaryInJournal: false,
   canaryMarkers: [],
   childRequests: 0,
   childStepIndexes: [],
@@ -176,40 +176,41 @@ try {
     actual: `status=${run?.status} runId=${run?.runId}`,
   })
 
-  // ③ record 磁盘证据（成员 outcome + canary）
-  const recDir = path.join(dataDir, 'ext-sessions', String(sid), 'workflow', 'runs')
-  const recFiles = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith('.record.jsonl')) : []
-  let recordText = ''
-  for (const f of recFiles) {
+  // ③ journal 磁盘证据（新格式 `<runId>.jsonl`，旧 `.record.jsonl` 一刀切拒读；
+  // 成员 outcome = step.settled.outcome，canary 从 result 找）
+  const runsDir = path.join(dataDir, 'ext-sessions', String(sid), 'workflow', 'runs')
+  const journalFiles = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((f) => f.endsWith('.jsonl') && !f.endsWith('.record.jsonl')) : []
+  let journalText = ''
+  for (const f of journalFiles) {
     try {
-      recordText += `# ${f}\n${fs.readFileSync(path.join(recDir, f), 'utf8')}\n`
+      journalText += `# ${f}\n${fs.readFileSync(path.join(runsDir, f), 'utf8')}\n`
     } catch {
       /* race */
     }
   }
-  ev.attach('workflow-records', recordText.slice(0, 200_000))
-  const canaryMarkers = [...new Set([...recordText.matchAll(new RegExp(`${CANARY_PREFIX}(\\d+)_CANARY`, 'g'))].map((m) => m[0]))]
-  facts.canaryInRecord = canaryMarkers.length >= 2
-  facts.memberOutcomes = recordText
+  ev.attach('workflow-journal', journalText.slice(0, 200_000))
+  const canaryMarkers = [...new Set([...journalText.matchAll(new RegExp(`${CANARY_PREFIX}(\\d+)_CANARY`, 'g'))].map((m) => m[0]))]
+  facts.canaryInJournal = canaryMarkers.length >= 2
+  facts.memberOutcomes = journalText
     .split('\n')
     .map((l) => {
       try {
         const o = JSON.parse(l)
-        return o?.type === 'agent-settled' ? { taskIndex: o.taskIndex, outcome: o.outcome, failureKind: o.result?.failureKind } : null
+        return o?.type === 'step.settled' ? { stepIndex: o.stepIndex, outcome: o.outcome, errorCode: o.result?.error?.code } : null
       } catch {
         return null
       }
     })
     .filter(Boolean)
   ev.step({
-    step: 'workflow.record',
+    step: 'workflow.journal',
     channel: 'C',
     exitCode: 0,
-    stats: { recordFiles: recFiles.length, memberOutcomes: JSON.stringify(facts.memberOutcomes), canary: canaryMarkers.length },
+    stats: { journalFiles: journalFiles.length, memberOutcomes: JSON.stringify(facts.memberOutcomes), canary: canaryMarkers.length },
   })
-  ev.assert('③ 两个成员 outcome=done（canary 摘要落盘）', facts.memberOutcomes.length >= 2 && facts.memberOutcomes.every((m) => m.outcome === 'done'), {
+  ev.assert('③ 两个成员 outcome=done（canary 摘要落 journal）', facts.memberOutcomes.length >= 2 && facts.memberOutcomes.every((m) => m.outcome === 'done'), {
     channel: 'C',
-    expected: '2 × agent-settled outcome=done',
+    expected: '2 × step.settled outcome=done',
     actual: JSON.stringify(facts.memberOutcomes),
   })
   facts.canaryMarkers = canaryMarkers
@@ -250,7 +251,7 @@ try {
     actual: `${facts.childRequests} 条（steps=${facts.childStepIndexes.join(',')}）`,
   })
 
-  const haystack = [readRuntimeLogs(dataDir), readPiLogs(dataDir), stderrText, recordText].join('\n')
+  const haystack = [readRuntimeLogs(dataDir), readPiLogs(dataDir), stderrText, journalText].join('\n')
   const hits = haystack
     .split('\n')
     .filter((l) => /Model .* not found|No API provider|not found|Failed to load extension|mock_llm_/i.test(l))
@@ -258,12 +259,12 @@ try {
   ev.attach('model-error-hits', hits.join('\n') || '(no hits)')
 
   const memberOk = facts.memberOutcomes.length >= 2 && facts.memberOutcomes.every((m) => m.outcome === 'done')
-  if (facts.childRequests >= 2 && memberOk && facts.canaryInRecord) {
+  if (facts.childRequests >= 2 && memberOk && facts.canaryInJournal) {
     conclusion = 'mock-workflow-reachable'
-    reason = `${facts.childRequests} 条成员模型请求命中本机 mock；run status=${facts.runStatus}，两成员 outcome=done，canary 摘要落 record（${canaryMarkers.join(', ')}）`
+    reason = `${facts.childRequests} 条成员模型请求命中本机 mock；run status=${facts.runStatus}，两成员 outcome=done，canary 摘要落 journal（${canaryMarkers.join(', ')}）`
   } else if (facts.childRequests >= 1) {
     conclusion = 'inconclusive'
-    reason = `成员打到 mock（${facts.childRequests} 条）但未全绿：run=${facts.runStatus} members=${JSON.stringify(facts.memberOutcomes)} canary=${facts.canaryInRecord}`
+    reason = `成员打到 mock（${facts.childRequests} 条）但未全绿：run=${facts.runStatus} members=${JSON.stringify(facts.memberOutcomes)} canary=${facts.canaryInJournal}`
   } else if (/Model .* not found|Failed to load extension/i.test(haystack)) {
     conclusion = 'verified-unreachable'
     reason = '成员未打到 mock，且日志出现模型/扩展装配错误（见 model-error-hits）'
@@ -307,7 +308,7 @@ try {
       `- run：${facts.runId} status=${facts.runStatus}`,
       `- 成员 outcome：${JSON.stringify(facts.memberOutcomes)}`,
       `- mock 请求：main=${facts.mainRequests} × ${MAIN_MODEL} / child=${facts.childRequests} × ${SUB_MODEL}（steps=${facts.childStepIndexes.join(',')}）`,
-      `- canary 落盘：${facts.canaryInRecord}（命中 ${facts.canaryMarkers.join(', ') || '无'}）`,
+      `- canary 落盘：${facts.canaryInJournal}（命中 ${facts.canaryMarkers.join(', ') || '无'}）`,
     ].join('\n'),
   })
   ev.verdict({

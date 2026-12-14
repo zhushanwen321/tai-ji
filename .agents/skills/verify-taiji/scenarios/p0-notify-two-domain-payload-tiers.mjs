@@ -179,7 +179,7 @@ export const meta = {
 		'B：② 对账边沿已驱动（回合收尾轮 message.complete）',
 		'C：② wf-done 补投恰 1 条（读侧 = message.customStart 事件流，details.notifyId = wf-done:<runId>；事件总线不落盘、不受会话文件双写者裂脑影响）',
 		'C：② 补投受理可辨——fileLog「workflow notify reconciled via delivery port」行含 runId 与 notifyId（产品受理日志，单写者可靠）',
-		'C：② payload 同构段在场——标题行 `Workflow \'fanout-partial\' done: done (<doneReason>)`（doneReason 按 run-settled 终局帧派生，与主路径载荷源同源）+ Agent Trace 段 + Artifacts 段；details 含 {runId, name, status, reason, traceLength, notifyId, outcome} 且与终局帧同值',
+		'C：② payload 同构段在场——标题行 `Workflow \'fanout-partial\' done: done (<doneReason>)`（doneReason 按 run.settled 终局事件派生，与主路径载荷源同源）+ Agent Trace 段 + Artifacts 段；details 含 {runId, name, status, reason, traceLength, notifyId, outcome} 且与终局事件同值',
 		'C：② 缺席省略段——content 无 Script Result 段；details 无 resultSummary 键（补投侧 run 聚合 fold 重建 scriptResult 构造性缺席——预期分层形态，非缺陷）',
 		'C：② 幂等——静默窗 + 二次边沿后通知计数恒 1（无第二条同 id）',
 	],
@@ -318,10 +318,10 @@ export async function run(ctx) {
 	const gotchas = [
 		'【session-manager 组注销条目的组装注记（非断言放宽）】只读窗在拦截投递落盘的同时必然拦截同通道的 pending:unregister 落盘（两写共用同一 pi appendEntry 通道与会话文件——delivery-port persistOutboxRecord:690 / pending-notifications safeAppendEntry:199；flushBatch 先 recordManagedNotify 后 unregisterPending，watch-coordinator.ts:325-331，同步链无窗口缝隙），而磁盘注销条目是本域对账候选的必要事实（notify-reconcile.ts 四项读取规则①：注销存在 = 新闻已到达并被处理过——「应投递而 rejected」的必要前提）。真实事实链：死亡新闻确已到达并被处理（session-manager fileLog rejected 双 warn + flushBatch 注销 emit），被钩子吞掉的只是该事实的落盘。恢复权限后按产品写侧原形态重建（pending-notifications listener 写形状 {id, reason, status: mapReasonToStatus(reason)}，id = 磁盘 register 条目 id（真实 lifetime 债权），reason = 死亡新闻原词 exited——session-manager-handler.ts:170 cause 分派 death→exited，forceQuit 即 death 通道；status = cancelled）。补投本身不作任何短路：仍须由真实对账链路（agent_settled 边沿 → runNotifyReconcileMaintenance 磁盘判据 → submitNotify → port 受理落盘）完成，骨架简报 payload 断言全部照设计原文',
 		'①组 create_managed_session 刻意不带 prompt：无 prompt 不产生 send 债权与子会话首轮 LLM 消耗（工具描述原文「without a prompt, no completion notification」）——只 arm lifetime 死亡债权，受试新闻唯一且子会话零 mock 队列消耗（per-model 游标零交错）',
-		'双钩子装配竞态（②组）：chmod 时点锚 = 成员首个模型请求已发生（A15-dry3 实测：chmod 抢在成员注册前落位会让成员同步注册撞只读文件 EACCES、run 秒败，rejected 窗口失真）；锚后 run 收尾必被拦（12 步 SO 队列收尾跑道）。若成员异常秒败（run-settled 帧 reason=failed 且零成员请求），装配竞态/环境抖动归因，重跑',
+		'双钩子装配竞态（②组）：chmod 时点锚 = 成员首个模型请求已发生（A15-dry3 实测：chmod 抢在成员注册前落位会让成员同步注册撞只读文件 EACCES、run 秒败，rejected 窗口失真）；锚后 run 收尾必被拦（12 步 SO 队列收尾跑道）。若成员异常秒败（run.settled 事件 outcome=failed 且零成员请求），装配竞态/环境抖动归因，重跑',
 		'②组成员队列 SO 步后必须带文本 stop 收尾步（A14 探针实测：无文本 stop 步后引擎仍再请求、队列耗尽 404 使成员判 failed）；SO 在途步数给足双钩子跑道（run 收尾被拦发生在收尾边沿，不在成员轮中）',
 		'两组共用进程级 fileLog（session-manager-<date>.log / subagents-<date>.log），隔离口径 = 时窗 + 幂等键 id 双过滤（A5 同款教训：无过滤会读到跨组行假阳性）',
-		'wf-done 主路径投递被拦后，run 收尾的运行时事实（run-settled 帧）照常落 run journal（<runsDir>/<runId>.record.jsonl，独立文件不受会话文件只读影响）——补投判据的终局事实源与 rejected 窗口正交',
+		'wf-done 主路径投递被拦后，run 收尾的运行时事实（run.settled 事件）照常落 run journal（<runsDir>/<runId>.jsonl 新格式，独立文件不受会话文件只读影响）——补投判据的终局事实源与 rejected 窗口正交',
 		'【双写者裂脑（A15-dry5/6/7/8 实测）】只读窗期间 pi 直写会话文件持续 EACCES，而 runtime 侧以原子重写（tmp+rename，绕过目标文件权限位）维护自己的会话视图——窗内/窗邻经 pi 落盘的条目（outbox/通知）会被 runtime 的全量重写抹除。组②读侧因此全面改走内存事件流（message.customStart）与 fileLog（各单写者）；组①的简报落盘时点在窗闭合且重写收敛之后（实测 4/4 稳定），保留会话文件读侧',
 	]
 
@@ -542,20 +542,21 @@ export async function run(ctx) {
 
 	// run 终局帧（判据源同源——payload 断言按 journal 推导，与主路径构造同源）
 	const runsDirB = path.join(dataDir, 'ext-sessions', String(gb.sid), 'workflow', 'runs')
-	const settledFrame = await pollUntil(() => {
+	// 新格式 journal（9 类事件词表，{v:1, seq, ts, type} 信封）；旧 `.record.jsonl` 裁决 2=A 一刀切拒读。
+	const settledEvent = await pollUntil(() => {
 		try {
-			for (const line of readRaw(path.join(runsDirB, `${runIdB}.record.jsonl`)).split('\n')) {
+			for (const line of readRaw(path.join(runsDirB, `${runIdB}.jsonl`)).split('\n')) {
 				if (!line.trim()) continue
 				try {
 					const o = JSON.parse(line)
-					if (o?.type === 'run-settled') return o
+					if (o?.type === 'run.settled') return o
 				} catch { /* 坏行跳过 */ }
 			}
 		} catch { /* 文件未在 */ }
 		return null
 	}, { timeoutMs: 120_000, intervalMs: 500 })
-	ev.attach('groupB-run-settled-frame', JSON.stringify(settledFrame ?? null, null, 1))
-	ev.step({ step: 'groupB.run.settled', channel: 'C', exitCode: settledFrame ? 0 : 1, stats: { outcome: settledFrame?.outcome, errorCode: settledFrame?.errorCode } })
+	ev.attach('groupB-run-settled-event', JSON.stringify(settledEvent ?? null, null, 1))
+	ev.step({ step: 'groupB.run.settled', channel: 'C', exitCode: settledEvent ? 0 : 1, stats: { outcome: settledEvent?.outcome, error: settledEvent?.error } })
 
 	// ②-2：等 run 收尾 + rejected 双 warn（subagents fileLog，wf-done:<runId> 过滤）。
 	// 轮询间隔 50ms：run 收尾后 ~300ms 内的唤醒边沿（agent_settled）会触发对账补投，
@@ -634,17 +635,17 @@ export async function run(ctx) {
 	}
 
 	// ②-4：payload 分层断言（同构段在场 + 分层口径；读侧 = customStart 事件 payload，
-	// 顶层 content/details——event-adapter.ts:1160-1175；期望值按 run-settled 终局帧
-	// 推导——与主路径 buildDoneNotifyContent/Details 的载荷源同源）。
+	// 顶层 content/details——event-adapter.ts:1160-1175；期望值按 run.settled 终局事件
+	// 推导——与主路径通知载荷构造同源）。
 	const wfEventPayload = wfDoneEvents[0]?.payload ?? {}
 	let wfContent = String(wfEventPayload.content ?? '')
 	let wfDetails = wfEventPayload.details ?? null
-	const frameOutcome = String(settledFrame?.outcome ?? '')
-	const frameErrorCode = settledFrame?.errorCode
-	const frameFailed = Array.isArray(settledFrame?.failedMembers) ? settledFrame.failedMembers : []
-	const framePartial = Array.isArray(settledFrame?.partialMembers) ? settledFrame.partialMembers : []
-	// runSettledOutcomeToDoneReason 同构派生（run-vocabulary.ts:239；本域无 budget 场景）
-	const doneReason = frameOutcome === 'done' ? 'completed' : frameOutcome === 'cancelled' ? 'aborted' : frameOutcome === 'time_limited' ? 'time_limited' : frameOutcome === 'partially_succeeded' ? 'partially_succeeded' : (frameErrorCode === 'budget_limited' ? 'budget_limited' : 'failed')
+	const frameOutcome = String(settledEvent?.outcome ?? '')
+	const frameError = settledEvent?.error
+	// outcomeToContractReason 同构派生（core script-outcome.ts：四值词表 done→completed /
+	// cancelled→aborted / partially_succeeded / failed；旧 time_limited/budget_limited 已随
+	// 旧 journal 词表退役）
+	const doneReason = frameOutcome === 'done' ? 'completed' : frameOutcome === 'cancelled' ? 'aborted' : frameOutcome === 'partially_succeeded' ? 'partially_succeeded' : 'failed'
 	const expectedTitle = `Workflow 'fanout-partial' done: done (${doneReason})`
 	const wfDetailKeys = wfDetails && typeof wfDetails === 'object' ? Object.keys(wfDetails) : []
 	const hasKey = (k) => wfDetailKeys.includes(k)
@@ -674,9 +675,9 @@ export async function run(ctx) {
 		expected: `resultSummary 在场=${resultSummaryExpected}（outcome=${frameOutcome}，Script Result 段在场=${scriptResultSegment}）`,
 		actual: `resultSummary=${hasKey('resultSummary')} scriptResultSegment=${scriptResultSegment}`,
 	})
-	ev.assert('C: ② 缺席省略 details——errorCode/failedMembers/partialMembers 与终局帧同构（帧有则在场、帧无则缺席）', hasKey('errorCode') === (frameErrorCode !== undefined) && hasKey('failedMembers') === (frameFailed.length > 0) && hasKey('partialMembers') === (framePartial.length > 0), {
+	ev.assert('C: ② 缺席省略 details——errorCode 与终局事件 error 同构（帧有则在场、帧无则缺席），成员明细字段不在新词表（failedMembers/partialMembers 已随旧 journal 词表退役，双侧恒缺席）', hasKey('errorCode') === (frameError !== undefined) && !hasKey('failedMembers') && !hasKey('partialMembers'), {
 		channel: 'C',
-		expected: `errorCode=${frameErrorCode !== undefined} failedMembers=${frameFailed.length > 0} partialMembers=${framePartial.length > 0}`,
+		expected: `errorCode=${frameError !== undefined}（终局事件 error=${frameError !== undefined ? '在场' : '缺席'}）且 failedMembers/partialMembers 恒缺席`,
 		actual: `present=${JSON.stringify(wfDetailKeys.filter((k) => ['resultSummary', 'errorCode', 'failedMembers', 'partialMembers'].includes(k)))}`,
 	})
 	if (wfDoneEvents[0]) ev.attach('groupB-wfdone-event', JSON.stringify(wfDoneEvents[0], null, 1).slice(0, 16_000))
