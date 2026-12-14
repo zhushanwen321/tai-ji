@@ -298,7 +298,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-91308d4b"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-721df855"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -1491,12 +1491,16 @@ async function main(): Promise<Record<string, unknown>> {
     // missing 补上一轮；drafter 跨轮复用同一实例（保留前轮上下文，补漏无需重述背景）
     // csDraftedFiles 声明在 main() 主作用域（branch-review 归属对账读同一引用），此处直接沿用
     // branch 声明（E32 方案 iii）：changeset 起草修复分支（drafter + 无效声明修复）——
+    // 收敛出口变量（csSettled/csSettledStatus/csRoundMissing/csSkipReasons）在 branch fn 外
+    // 消费；branch 双平台均为壳级直通 shim（(label, fn) => fn()，zcode/pi 引擎都不注入
+    // 原生命令），fn 内声明不外泄——原写法在收敛出口必 ReferenceError（2026-12-14 pi 实证），
+    // 故声明提升到 branch 调用前；csSkippedPkgs 仅 fn 内消费，留原地。
+    let csSettled = false;
+    let csSettledStatus = "";
+    const csSkipReasons: string[] = [];
+    const csRoundMissing: string[] = [];
     await branch("changeset 起草分支", async () => {
-      const csSkipReasons: string[] = [];
       const csSkippedPkgs = new Set<string>();
-      const csRoundMissing: string[] = [];
-      let csSettled = false;
-      let csSettledStatus = "";
       const drafter = agent(
         "dmg-changeset-draft",
         "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。",

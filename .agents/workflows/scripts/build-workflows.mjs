@@ -23,7 +23,7 @@
 // pi 管线（zcode 产物 = 壳 + 观测层 + shared 原文，零转换；pi 产物 = 壳 + 观测层 +
 // shared 原生翻译）：
 //   [原生翻译] 构建期 AST 切轨（E11）：.ask<T>( 全形态展开为恒信封 agent(opts) 派发点
-//   （persona 前置 + SCHEMA_BY_KEY 取表 + $CTX.model 透传 + 失败回 { __invalidAsk }），
+//   （persona 前置 + SCHEMA_BY_KEY 取表 + $MODEL 透传 + 失败回 { __invalidAsk }），
 //   句柄解析按 AST 词法作用域树（互斥分支同名 const 合法；同块内 let 声明-赋值唯一
 //   配对；第二个 constructor 写点/动态句柄/未登记 schemaKey 构建 fail-fast，不退回
 //   运行时 shim）。branch(...) 调用原样透传（pi 沙箱第 8 形参承接）；产物零 .ask()/
@@ -220,9 +220,11 @@ export function extractSchemaKeys(piTpl) {
 
 // ── 原生 AST 翻译（E11；api.md §3 语义表的唯一实现）──
 // 展开语义：h.ask<T>(prompt) → 局部 IIFE——
-//   raw = await agent({ name, prompt: persona + "\n\n" + prompt, schema: SCHEMA_BY_KEY["T"], model: $CTX.model })
+//   raw = await agent({ name, prompt: persona + "\n\n" + prompt, schema: SCHEMA_BY_KEY["T"], model: $MODEL })
 //   raw.ok === true → raw.value；否则 { __invalidAsk: "<code>: <message>" }
-// persona 前置、model 透传、每次独立派发（无 reuse）；基元类型/无泛型 ask 不带 schema。
+// persona 前置、model 透传（$MODEL = pi 引擎注入的 run 级模型 override，脚本不显式传时
+// 引擎 fallback 链自动补齐；未 override 时 undefined = 引擎默认继承主会话模型）、
+// 每次独立派发（无 reuse）；基元类型/无泛型 ask 不带 schema。
 // 句柄解析：AST 词法作用域树（互斥分支块/兄弟函数同名声明是不同绑定；同块内 let 无
 // 初始化声明与唯一后续赋值配对）。任何静态不可判定形态 fail-fast，不退回运行时 shim。
 
@@ -374,7 +376,7 @@ export function translateNativeAsk(src, schemaKeys, name, opts = {}) {
 
       const replacement = `(async () => {\n  const __wfAskPromptArg = (${promptText});\n` +
         `  const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\\n") : __wfAskPromptArg;\n` +
-        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt${schemaSnippet}, model: $CTX.model });\n` +
+        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt${schemaSnippet}, model: $MODEL });\n` +
         `  return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };\n})()`;
       edits.push({ start: node.getStart(sf), end: node.getEnd(), text: replacement });
     }

@@ -865,7 +865,7 @@ async function rescueOnce(stage, round, failureText, rerunHint) {
             const v = await (async () => {
                 const __wfAskPromptArg = (attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${lastErr}）。重新输出有效 JSON。`);
                 const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
-                const __wfAskRaw = await agent({ name: `rescue-premerge-r${round}`, prompt: "merge 发布流程阶段 1 的兜底修复 agent，只在 feature worktree 内修门禁失败，严格遵守红线。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["RescueReport"], model: $CTX.model });
+                const __wfAskRaw = await agent({ name: `rescue-premerge-r${round}`, prompt: "merge 发布流程阶段 1 的兜底修复 agent，只在 feature worktree 内修门禁失败，严格遵守红线。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["RescueReport"], model: $MODEL });
                 return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
             })();
             const err = validate(v);
@@ -879,7 +879,7 @@ async function rescueOnce(stage, round, failureText, rerunHint) {
             const v = await (async () => {
                 const __wfAskPromptArg = (attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${lastErr}）。重新输出有效 JSON。`);
                 const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
-                const __wfAskRaw = await agent({ name: `rescue-version-r${round}`, prompt: "merge 发布流程阶段 3.5 的兜底恢复 agent，只做非破坏版本回退，严格遵守红线。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["RescueReport"], model: $CTX.model });
+                const __wfAskRaw = await agent({ name: `rescue-version-r${round}`, prompt: "merge 发布流程阶段 3.5 的兜底恢复 agent，只做非破坏版本回退，严格遵守红线。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["RescueReport"], model: $MODEL });
                 return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
             })();
             const err = validate(v);
@@ -893,7 +893,7 @@ async function rescueOnce(stage, round, failureText, rerunHint) {
             const v = await (async () => {
                 const __wfAskPromptArg = (attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${lastErr}）。重新输出有效 JSON。`);
                 const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
-                const __wfAskRaw = await agent({ name: `rescue-bump-r${round}`, prompt: "merge 发布流程阶段 4 的兜底修复 agent，只修 pre-commit 拦截点名的文件，严格遵守红线。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["RescueReport"], model: $CTX.model });
+                const __wfAskRaw = await agent({ name: `rescue-bump-r${round}`, prompt: "merge 发布流程阶段 4 的兜底修复 agent，只修 pre-commit 拦截点名的文件，严格遵守红线。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["RescueReport"], model: $MODEL });
                 return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
             })();
             const err = validate(v);
@@ -1050,7 +1050,7 @@ ${commits.join("\n")}
         const v = await (async () => {
             const __wfAskPromptArg = (attempt === 1 ? prompt : `${prompt}\n\n上一次返回被判为无效（原因：${vErr}）。重新输出有效 JSON。`);
             const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
-            const __wfAskRaw = await agent({ name: "squash-plan", prompt: "merge 发布流程的 commit 粒度判定 agent，只判不执行，拿不准一律倾向保留。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["SquashVerdict"], model: $CTX.model });
+            const __wfAskRaw = await agent({ name: "squash-plan", prompt: "merge 发布流程的 commit 粒度判定 agent，只判不执行，拿不准一律倾向保留。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["SquashVerdict"], model: $MODEL });
             return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
         })();
         const err = validateVerdict(v);
@@ -1326,7 +1326,7 @@ ${commits}
         const draft = await (async () => {
             const __wfAskPromptArg = (attempt === 1 ? prompt : `${prompt}\n\n上一次产出未通过机器校验（原因：${lastErr}）。修正后重写同一文件并返回。`);
             const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
-            const __wfAskRaw = await agent({ name: "notes-draft", prompt: "merge 发布流程的 Release Notes 撰写 agent，严格按两级规范写中英双语 notes。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["NotesDraft"], model: $CTX.model });
+            const __wfAskRaw = await agent({ name: "notes-draft", prompt: "merge 发布流程的 Release Notes 撰写 agent，严格按两级规范写中英双语 notes。" + "\n\n" + __wfAskPrompt, schema: SCHEMA_BY_KEY["NotesDraft"], model: $MODEL });
             return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };
         })();
         const draftInv = invalidAskNote(draft);

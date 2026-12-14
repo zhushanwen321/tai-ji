@@ -1190,12 +1190,16 @@ async function main(): Promise<Record<string, unknown>> {
     // missing 补上一轮；drafter 跨轮复用同一实例（保留前轮上下文，补漏无需重述背景）
     // csDraftedFiles 声明在 main() 主作用域（branch-review 归属对账读同一引用），此处直接沿用
     // branch 声明（E32 方案 iii）：changeset 起草修复分支（drafter + 无效声明修复）——
+    // 收敛出口变量（csSettled/csSettledStatus/csRoundMissing/csSkipReasons）在 branch fn 外
+    // 消费；branch 双平台均为壳级直通 shim（(label, fn) => fn()，zcode/pi 引擎都不注入
+    // 原生命令），fn 内声明不外泄——原写法在收敛出口必 ReferenceError（2026-12-14 pi 实证），
+    // 故声明提升到 branch 调用前；csSkippedPkgs 仅 fn 内消费，留原地。
+    let csSettled = false;
+    let csSettledStatus = "";
+    const csSkipReasons: string[] = [];
+    const csRoundMissing: string[] = [];
     await branch("changeset 起草分支", async () => {
-      const csSkipReasons: string[] = [];
       const csSkippedPkgs = new Set<string>();
-      const csRoundMissing: string[] = [];
-      let csSettled = false;
-      let csSettledStatus = "";
       const drafter = agent(
         "dmg-changeset-draft",
         "你是 changeset 起草工程师：按 Gate-1a.5 同款分类逻辑处置 changeset 缺失，分类判断必须有 diff 证据，不弹窗问用户。",
