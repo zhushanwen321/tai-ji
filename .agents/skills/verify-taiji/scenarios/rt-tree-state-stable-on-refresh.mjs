@@ -73,11 +73,13 @@ export async function run(ctx) {
     await expandDir(ui, 'a', 'file-tree-dir-a/b')
     await expandDir(ui, 'a/b', 'file-tree-dir-a/b/c')
     await expandDir(ui, 'a/b/c', 'file-tree-file-a/b/c/h119.txt')
-    // 选中一个文件（点行 → selectFile + 打开 detail 抽屉；抽屉宽度变化不改树滚动容器的 scrollTop）
-    const selectedPath = 'a/b/c/h060.txt'
-    await ui.click(`testid=file-tree-file-${selectedPath}`, { timeoutMs: 15_000 })
-
-    // 滚动到中部 + 标记视口内行 + 读前态
+    // 三层展开态（此时视口在顶部，三行均在 DOM）—— aria-expanded 是行元素属性，行滚出视口后 virtua 卸载，
+    // 故展开态在「刷新前（顶部）」与「刷新后滚回顶部」两个时点读
+    const expandedBefore = {}
+    for (const d of ['a', 'a/b', 'a/b/c']) expandedBefore[d] = await ui.attr(`testid=file-tree-dir-${d}`, 'aria-expanded')
+    // 滚到中部（files 降序：a/f* → a/b/g* → a/b/c/h*；中部行落在 a/b/g* 段），选中一个文件
+    // （点行 → selectFile + 打开 detail 抽屉；抽屉宽度变化不改树滚动容器的 scrollTop）
+    const selectedPath = 'a/b/g060.txt'
     await page.evaluate(() => {
       const root = document.querySelector('[data-testid="file-view-root"]')
       const scroller = Array.from(root.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 10 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))
@@ -85,13 +87,13 @@ export async function run(ctx) {
     })
     // 让滚动落定：等一帧渲染（事件驱动同步点，非时间窗）
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(null))))
+    await ui.expectVisible(`testid=file-tree-file-${selectedPath}`, { timeoutMs: 15_000 })
+    await ui.click(`testid=file-tree-file-${selectedPath}`, { timeoutMs: 15_000 })
     const stateBefore = await page.evaluate(treeStateScript, SELECTED_CLASS)
     if (!stateBefore.scrollerFound) throw new Error('T4 未找到滚动容器（文件树不足以滚动？）')
     await page.evaluate(() => {
       for (const el of document.querySelectorAll('[data-testid^="file-tree-"][role="treeitem"]')) el.__rtKept = true
     })
-    const expandedBefore = {}
-    for (const d of ['a', 'a/b', 'a/b/c']) expandedBefore[d] = await ui.attr(`testid=file-tree-dir-${d}`, 'aria-expanded')
     ev.step({ step: 't4.before', channel: 'A', exitCode: 0, stats: { ...stateBefore, expandedBefore } })
     ev.assert('A: 前态——三层目录均展开且容器已滚到中部（scrollTop > 0）、选中行唯一', Object.values(expandedBefore).every((v) => v === 'true') && stateBefore.scrollTop > 0 && stateBefore.selectedRows.length === 1, {
       channel: 'A', expected: 'expanded ×3 true / scrollTop>0 / selected=1', actual: { expandedBefore, scrollTop: stateBefore.scrollTop, selected: stateBefore.selectedRows },
@@ -104,32 +106,61 @@ export async function run(ctx) {
     writeFile(repo.cwd, 'a/b/c/new.txt', 'new\n')
     await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'a/b/c/new.txt'), evtCursor)
     await ev.shot(page, 't4-m-refresh')
-    await ui.expectVisible('testid=file-tree-file-a/b/c/new.txt', { timeoutMs: 30_000 })
+    // 重拉完成的同步点（事件驱动 DOM 判据）：a/b/c 的 children 多一行 → 扁平行数 +1 → 容器 scrollHeight +1 行
+    await page.waitForFunction((h0) => {
+      const root = document.querySelector('[data-testid="file-view-root"]')
+      const scroller = Array.from(root.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 10 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))
+      return scroller && scroller.scrollHeight > h0
+    }, stateBefore.scrollHeight, { timeoutMs: 30_000 })
     const stateAfter = await page.evaluate((sel) => {
       const s = ((document.querySelector('[data-testid="file-view-root"]')))
       const scroller = Array.from(s.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 10 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))
       const rows = Array.from(document.querySelectorAll('[data-testid^="file-tree-"][role="treeitem"]'))
       return {
         scrollTop: scroller.scrollTop,
+        scrollHeight: scroller.scrollHeight,
         selectedRows: rows.filter((el) => el.classList.contains(sel)).map((el) => el.getAttribute('data-testid')),
         kept: rows.filter((el) => el.__rtKept === true).length,
         total: rows.length,
+        testids: rows.map((el) => el.getAttribute('data-testid')),
+        markedTestids: rows.filter((el) => el.__rtKept === true).map((el) => el.getAttribute('data-testid')),
       }
     }, SELECTED_CLASS)
-    const expandedAfter = {}
-    for (const d of ['a', 'a/b', 'a/b/c']) expandedAfter[d] = await ui.attr(`testid=file-tree-dir-${d}`, 'aria-expanded')
+    ev.attach('t4-row-identity', JSON.stringify({
+      beforeVisible: stateBefore.visibleRows,
+      afterAll: stateAfter.testids,
+      afterMarked: stateAfter.markedTestids,
+      beforeVisibleStillPresent: stateBefore.visibleRows.filter((t) => stateAfter.testids.includes(t)),
+      beforeVisibleKept: stateBefore.visibleRows.filter((t) => stateAfter.markedTestids.includes(t)),
+    }, null, 1))
     await ev.shot(page, 't4-after')
 
-    ev.assert('A: 三层目录 aria-expanded 刷新前后均 true', Object.values(expandedAfter).every((v) => v === 'true'), { channel: 'A', expected: 'true ×3', actual: expandedAfter })
     const scrollDiff = Math.abs((stateAfter.scrollTop ?? 0) - stateBefore.scrollTop)
     ev.assert('A: 滚动容器 scrollTop 前后差 ≤ 2px', scrollDiff <= 2, { channel: 'A', expected: '≤2', actual: `before=${stateBefore.scrollTop} after=${stateAfter.scrollTop} diff=${scrollDiff}` })
     ev.assert('A: 选中行不变（同一 testid 且唯一）', stateAfter.selectedRows.length === 1 && stateAfter.selectedRows[0] === `file-tree-file-${selectedPath}` && stateBefore.selectedRows[0] === `file-tree-file-${selectedPath}`, {
       channel: 'A', expected: `file-tree-file-${selectedPath}`, actual: { before: stateBefore.selectedRows, after: stateAfter.selectedRows },
     })
-    ev.assert('A: 无整树重渲染——刷新前在 DOM 的行元素刷新后仍是同一节点（expando 标记保留 ≥ 视口行数）', stateAfter.kept >= Math.min(stateBefore.visibleRows.length, stateAfter.total), {
-      channel: 'A', expected: `kept ≥ ${stateBefore.visibleRows.length}（刷新前视口内行数）`, actual: `kept=${stateAfter.kept} total=${stateAfter.total} beforeVisible=${stateBefore.visibleRows.length}`,
+    // 判据：刷新前视口内的行，刷新后仍在 DOM 的那些全部保留 expando 标记（同一节点）；滚出视口被 virtua 卸载的行不计
+    const stillPresent = stateBefore.visibleRows.filter((t) => stateAfter.testids.includes(t))
+    const keptVisible = stateBefore.visibleRows.filter((t) => stateAfter.markedTestids.includes(t))
+    ev.assert('A: 无整树重渲染——刷新前视口内的行刷新后仍是同一 DOM 节点（expando 标记保留；virtua 卸载的滚出行不计）', stillPresent.length > 0 && keptVisible.length === stillPresent.length, {
+      channel: 'A', expected: `keptVisible(${keptVisible.length}) === stillPresent(${stillPresent.length})`, actual: `kept=${stateAfter.kept} total=${stateAfter.total} beforeVisible=${stateBefore.visibleRows.length} stillPresent=${stillPresent.length} keptVisible=${keptVisible.length}`,
     })
-    ev.step({ step: 't4.after', channel: 'A', exitCode: 0, stats: { ...stateAfter, expandedAfter, scrollDiff } })
+    ev.step({ step: 't4.after', channel: 'A', exitCode: 0, stats: { ...stateAfter, scrollDiff } })
+
+    // 滚回顶部：三层目录行与新行均回到视口 → 读展开态、断新行在场
+    await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="file-view-root"]')
+      const scroller = Array.from(root.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 10 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))
+      scroller.scrollTop = 0
+    })
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(null))))
+    const expandedAfter = {}
+    for (const d of ['a', 'a/b', 'a/b/c']) expandedAfter[d] = await ui.attr(`testid=file-tree-dir-${d}`, 'aria-expanded')
+    ev.assert('A: 三层目录 aria-expanded 刷新前后均 true', Object.values(expandedAfter).every((v) => v === 'true'), { channel: 'A', expected: 'true ×3', actual: expandedAfter })
+    await ui.expectVisible('testid=file-tree-file-a/b/c/new.txt', { timeoutMs: 15_000 })
+    ev.assert('A: 新建文件行 file-tree-file-a/b/c/new.txt 出现（a/b/c 重拉带回）', true, { channel: 'A', expected: '可见', actual: '可见' })
+    await ev.shot(page, 't4-after-top')
 
     const cReloads = ws.since(wsCursor).sentFrames('file.tree.expand').filter((f) => f.payload?.path === 'a/b/c')
     ev.assert('B: a/b/c 自动重拉恰一次；a / a/b 无重拉', cReloads.length === 1 && ws.since(wsCursor).sentFrames('file.tree.expand').filter((f) => f.payload?.path === 'a' || f.payload?.path === 'a/b').length === 0, {

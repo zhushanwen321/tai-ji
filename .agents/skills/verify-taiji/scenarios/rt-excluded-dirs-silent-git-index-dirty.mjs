@@ -11,7 +11,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { makeTempRepo, createSession, openFileTab, git, watchWsFrames, waitFileChanged, frameShapeViolations, writeFile } from './lib/rt-lib.mjs'
 
-/** 读 git 面里某文件行的状态徽标字母（M / A / ? …）；面板未渲染该行返回 null。 */
+/** 读 git 面四态 pill 文案（干净 / 已暂存 / 有改动 / 冲突；en: Clean / Staged / Dirty / Conflict）。 */
+function readPill(page) {
+  return page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="drawer-panel"]')
+    const span = panel ? Array.from(panel.querySelectorAll('span')).find((el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto')) : null
+    return span ? span.textContent?.trim() ?? null : null
+  })
+}
+const PILL = { dirty: ['有改动', 'Dirty'], staged: ['已暂存', 'Staged'], clean: ['干净', 'Clean'] }
+
+/** 读 git 面里某文件行的状态徽标字母（M / D / ? …）；面板未渲染该行返回 null。 */
 function readBadge(page, rel) {
   return page.evaluate((p) => {
     const li = Array.from(document.querySelectorAll('[data-testid="git-file-scroll"] li')).find((el) => el.getAttribute('title')?.includes(p))
@@ -40,6 +50,7 @@ export async function run(ctx) {
     files: {
       'README.md': '# rt\n',
       'tracked.txt': 'v1\n',
+      '.gitignore': 'node_modules/\ndist/\n',
       'node_modules/dep/index.js': '// dep\n',
       'dist/bundle.js': '// dist\n',
     },
@@ -78,10 +89,15 @@ export async function run(ctx) {
     ev.assert('B: 零排除路径重拉（expand 请求 path 不以 node_modules / dist 开头）', excludedReloads.length === 0, { channel: 'B', expected: '0', actual: String(excludedReloads.length) })
     ev.step({ step: 't5.excluded-counts', channel: 'B', exitCode: 0, stats: { frames: frames1.length, expandRequests: since1.sent('file.tree.expand'), treeRequests: since1.sent('file.tree') } })
     await ev.shot(page, 't5-after-real')
+    // 阳性对照文件退场（事件驱动：等它的帧），让 ② 的起点回到「工作树干净」——untracked 会让四态 pill 停在「有改动」
+    const evtCursorReal = protocol.events.length
+    fs.unlinkSync(path.join(repo.cwd, 'real.txt'))
+    await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'real.txt'), evtCursorReal)
+    await ui.expectGone('testid=file-tree-file-real.txt', { timeoutMs: 30_000 })
 
     // ② 外部 git add 只写 .git/index
     const badgeClean = await readBadge(page, 'tracked.txt')
-    ev.assert('A: 前态——tracked.txt 已提交未修改，变更集不含它（徽标空）', badgeClean === null, { channel: 'A', expected: 'null', actual: String(badgeClean) })
+    ev.assert('A: 前态——tracked.txt 已提交未修改，变更集不含它（徽标空），pill 为干净', badgeClean === null && PILL.clean.includes(await readPill(page)), { channel: 'A', expected: 'null / 干净', actual: `${badgeClean} / ${await readPill(page)}` })
     // 先外部修改 tracked.txt（工作树写 → 帧 → git 面自动刷新出 M），再 git add（纯索引写 → 帧只含 .git/index）
     const wsCursor2 = ws.cursor()
     const evtCursor2 = protocol.events.length
@@ -92,7 +108,12 @@ export async function run(ctx) {
       const li = Array.from(document.querySelectorAll('[data-testid="git-file-scroll"] li')).find((el) => el.getAttribute('title')?.includes(p))
       return li?.querySelector('span')?.textContent?.trim() === 'M'
     }, 'tracked.txt', { timeout: 30_000 })
-    ev.assert('A: 外部修改工作树后 git 面自动出现 tracked.txt（徽标 M，无手动刷新）', true, { channel: 'A', expected: 'M', actual: 'M' })
+    await page.waitForFunction((labels) => {
+      const panel = document.querySelector('[data-testid="drawer-panel"]')
+      const span = panel ? Array.from(panel.querySelectorAll('span')).find((el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto')) : null
+      return labels.includes(span?.textContent?.trim())
+    }, PILL.dirty, { timeout: 30_000 })
+    ev.assert('A: 外部修改工作树后 git 面自动出现 tracked.txt（徽标 M）且 pill 为「有改动」（无手动刷新）', PILL.dirty.includes(await readPill(page)), { channel: 'A', expected: 'M / 有改动', actual: `M / ${await readPill(page)}` })
     const indexMtimeBefore = fs.statSync(path.join(repo.cwd, '.git/index')).mtimeMs
     const wsCursor3 = ws.cursor()
     const evtCursor3 = protocol.events.length
@@ -103,12 +124,14 @@ export async function run(ctx) {
     ev.assert('B: 外部 git add 只写 .git/index → 一帧含 .git/index（.git 未被排除集排除）', frame3.payload.changes.some((c) => c.path === '.git/index'), {
       channel: 'B', expected: 'changes 含 .git/index', actual: frame3.payload.changes.map((c) => c.path),
     })
-    await page.waitForFunction((p) => {
-      const li = Array.from(document.querySelectorAll('[data-testid="git-file-scroll"] li')).find((el) => el.getAttribute('title')?.includes(p))
-      return li?.querySelector('span')?.textContent?.trim() === 'A'
-    }, 'tracked.txt', { timeout: 30_000 })
-    const badgeAfter = await readBadge(page, 'tracked.txt')
-    ev.assert('A: git 面暂存态翻转——tracked.txt 徽标 M → A（无手动刷新点击）', badgeAfter === 'A', { channel: 'A', expected: 'A', actual: String(badgeAfter) })
+    await page.waitForFunction((labels) => {
+      const panel = document.querySelector('[data-testid="drawer-panel"]')
+      const span = panel ? Array.from(panel.querySelectorAll('span')).find((el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto')) : null
+      return labels.includes(span?.textContent?.trim())
+    }, PILL.staged, { timeout: 30_000 })
+    const pillAfter = await readPill(page)
+    // 徽标字母按 status 枚举（modified → M）不区分暂存列，暂存态由 pill 四态（有改动 → 已暂存）与 stagedCount 承载
+    ev.assert('A: git 面暂存态翻转——pill「有改动」→「已暂存」（无手动刷新点击）', PILL.staged.includes(pillAfter), { channel: 'A', expected: '已暂存 / Staged', actual: String(pillAfter) })
     await ev.shot(page, 't5-after-git-add')
     const since3 = ws.since(wsCursor3)
     const gitReloads = since3.sentFrames('file.tree.expand').filter((f) => (f.payload?.path ?? '').startsWith('.git')).length + since3.sentFrames('file.tree').length

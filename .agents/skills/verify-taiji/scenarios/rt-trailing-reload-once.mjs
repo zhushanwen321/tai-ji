@@ -50,10 +50,9 @@ export async function run(ctx) {
     let firstRequestSeen = null
     const firstRequest = new Promise((r) => { firstRequestSeen = r })
     const released = new Promise((r) => { releaseHeld = r })
-    let wsHandle = null
+    let heldWs = null
     await page.routeWebSocket(new RegExp(`^ws://(localhost|127\\.0\\.0\\.1):${runtimePort}/?$`), (ws) => {
       const server = ws.connectToServer()
-      wsHandle = ws
       ws.onMessage((message) => {
         let m = null
         try { m = JSON.parse(String(message)) } catch { server.send(message); return }
@@ -70,6 +69,7 @@ export async function run(ctx) {
         if (holdArmed && m?.type === 'file.tree.expand:result' && reqPath.get(m.id) === TARGET) {
           holdArmed = false
           held = message
+          heldWs = ws // 扣留在该回执所属的 WS 路由实例上（多连接时各回各）
           return // 扣留：不转发给 renderer
         }
         ws.send(message)
@@ -116,7 +116,7 @@ export async function run(ctx) {
     if (held) {
       const pending = expandRequests.filter((r) => r.path === TARGET).length
       // 找到该 WS 路由实例的 ws 句柄：在路由回调里闭包捕获
-      wsHandle.send(held)
+      heldWs.send(held)
       held = null
       releaseHeld()
       ev.step({ step: 't7.release', channel: 'C', exitCode: 0, stats: { pendingBefore: pending } })
