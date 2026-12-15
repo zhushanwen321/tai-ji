@@ -164,3 +164,84 @@ export function writeFile(cwd, rel, content = `rt ${Date.now()}\n`) {
   fs.mkdirSync(path.dirname(path.join(cwd, rel)), { recursive: true })
   fs.writeFileSync(path.join(cwd, rel), content)
 }
+
+// ── preview 枝（realtime-file-refresh P 系）共用原语 ──
+
+/** 只改 mtime 不改内容（touch 语义；P4② 全量重读触发源）。 */
+export function touchFile(cwd, rel) {
+  const abs = path.join(cwd, rel)
+  const { atime, mtime } = fs.statSync(abs)
+  const future = new Date(Math.max(mtime.getTime() + 5_000, Date.now() + 5_000))
+  fs.utimesSync(abs, atime, future)
+}
+
+/**
+ * 点击文件树文件行打开 drawer detail 预览（FileView.onSelectRow：selectFile + drawer.open('detail')）。
+ * @param expectContentTestid 内容区出现后的锚点（如 detail-content）
+ */
+export async function openPreviewByTreeClick(ui, relPath, expectContentTestid = 'detail-content') {
+  await ui.click(`testid=file-tree-file-${relPath}`, { timeoutMs: 15_000 })
+  await ui.expectVisible(`testid=${expectContentTestid}`, { timeoutMs: 30_000 })
+}
+
+/** detail-content 容器滚动到 height 的 fraction 处，返回滚动后 scrollTop。 */
+export async function scrollDetailContent(page, fraction) {
+  return page.evaluate((f) => {
+    const el = document.querySelector('[data-testid="detail-content"]')
+    if (!el) throw new Error('detail-content 不在场')
+    el.scrollTop = (el.scrollHeight - el.clientHeight) * f
+    return el.scrollTop
+  }, fraction)
+}
+
+/** 读 detail-content 当前 scrollTop。 */
+export function readDetailScroll(page) {
+  return page.evaluate(() => document.querySelector('[data-testid="detail-content"]')?.scrollTop ?? -1)
+}
+
+/** 等 detail-image 内 img 加载完成（naturalWidth > 0），返回当前 src。 */
+export async function expectImageLoaded(page, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const state = await page.evaluate(() => {
+      const img = document.querySelector('[data-testid="detail-image"] img')
+      if (!img) return null
+      return { src: img.getAttribute('src'), loaded: img.complete && img.naturalWidth > 0 }
+    })
+    if (state?.loaded) return state
+    if (Date.now() >= deadline) throw new Error(`detail-image img 未在 ${timeoutMs}ms 内加载完成（state=${JSON.stringify(state)}）`)
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** 触发 renderer 补偿边沿（E17 预览面切片的 window focus 监听；事件驱动同步点，非等待窗）。 */
+export function dispatchWindowFocus(page) {
+  return page.evaluate(() => window.dispatchEvent(new Event('focus')))
+}
+
+/** 打开 composer 行首命令浮层并点击指定文本的候选项（slash / skill 路）。 */
+export async function pickCommandFromPopover(ui, query, itemText) {
+  await ui.type('role=textbox', query, { timeoutMs: 15_000 })
+  await ui.click(`.pop-item:has-text("${itemText}")`, { timeoutMs: 15_000 })
+}
+
+/** 点击用户气泡里的 skill badge（UserBubble openCommandDoc → drawer doc tab）。 */
+export async function clickSkillBadge(ui, skillName) {
+  await ui.click(`span[role="button"]:has-text("${skillName}")`, { timeoutMs: 15_000 })
+}
+
+/** 等 renderer 发出的 file.read 请求（B 通道，按 payload 过滤）；返回该请求帧。 */
+export async function waitFileReadSent(ws, since, predicate, timeoutMs = FRAME_WAIT_MS) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const hits = ws.since(since).sentFrames('file.read').filter((f) => predicate(f.payload ?? {}))
+    if (hits.length > 0) return hits[hits.length - 1]
+    if (Date.now() >= deadline) throw new Error(`file.read 请求未在 ${timeoutMs}ms 内出现（since=${since}）`)
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** 收集自 since 起的 file.read:result 回执帧（B 通道；按 path / notModified 过滤由调用方做）。 */
+export function fileReadReplies(ws, since) {
+  return ws.since(since).receivedFrames('file.read:result')
+}
