@@ -17,6 +17,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { readRegistry, findRegistryEntry, pollUntil } from './fg-bg-lib.mjs'
 
 export class RtLibError extends Error {
   constructor(message, { hint, evidence } = {}) {
@@ -431,4 +432,191 @@ export async function fillGitCommitMessage(page, text) {
   const input = page.locator('[data-testid="drawer-panel"] input').first()
   await input.waitFor({ state: 'visible', timeout: 15_000 })
   await input.fill(text, { timeout: 15_000 })
+}
+
+// ── bashtail 枝（realtime-file-refresh B 系）共用原语 ──
+
+/** 侧栏选中 session（按 label；不切文件 tab —— bashTask 场景只激活 session 渲染 composer 托盘） */
+export async function selectSessionByLabel(ui, label) {
+  const rowSel = `.session-item[aria-label="${label}"]`
+  const expanded = await ui.attr('testid=default-project-anchor', 'aria-expanded').catch(() => null)
+  if (expanded !== null && expanded !== 'true') await ui.click('testid=default-project-anchor')
+  try {
+    await ui.expectVisible(rowSel, { timeoutMs: 8_000 })
+  } catch {
+    await ui.click('testid=session-mode-flat', { timeoutMs: 5_000 })
+    await ui.expectVisible(rowSel, { timeoutMs: 20_000 })
+  }
+  await ui.click(rowSel, { timeoutMs: 30_000 })
+  await ui.expectVisible('testid=panel-session-label', { timeoutMs: 30_000 })
+}
+
+/** 打开/展开 composer 托盘 bash 面板（expanded 档 bash 入口优先，fallback aggregated 档聚合入口） */
+export async function openTrayBashPanel(ui) {
+  try {
+    await ui.click('css=[data-testid="tray-builtin-button"][data-kind="bash"]', { timeoutMs: 8_000 })
+    return 'builtin'
+  } catch {
+    await ui.click('testid=tray-aggregate-button', { timeoutMs: 8_000 })
+    return 'aggregate'
+  }
+}
+
+/**
+ * 打开运行中任务的 drawer bashTask 详情：托盘面板不在位则先展开 → 点 tray-bash-row →
+ * 等 bash-task-detail。命令子串用于选中目标任务行。
+ */
+export async function openBashTaskDrawer(ui, page, commandIncludes) {
+  const detailVisible = await page.locator('[data-testid="bash-task-detail"]').isVisible().catch(() => false)
+  if (detailVisible) return
+  const panelVisible = await page.locator('[data-testid="tray-native-panel"]').isVisible().catch(() => false)
+  if (!panelVisible) await openTrayBashPanel(ui)
+  await ui.expectVisible('testid=tray-native-panel', { timeoutMs: 15_000 })
+  await ui.expectVisible('testid=tray-bash-row', { timeoutMs: 20_000 })
+  if (commandIncludes) await ui.expectText('testid=tray-bash-row', commandIncludes, { timeoutMs: 15_000 })
+  await ui.click('testid=tray-bash-row', { timeoutMs: 10_000 })
+  await ui.expectVisible('testid=bash-task-detail', { timeoutMs: 15_000 })
+}
+
+/** 关闭右抽屉（drawer-close）并等 drawer-panel 消失（aside v-if → 内容组件卸载 → outputUnwatch） */
+export async function closeDrawer(ui) {
+  await ui.click('testid=drawer-close', { timeoutMs: 10_000 })
+  await ui.expectGone('testid=drawer-panel', { timeoutMs: 15_000 })
+}
+
+/** 读 bashTask 输出区文本（输出区不在场 → ''） */
+export function readBashTaskOutput(page) {
+  return page.evaluate(() => document.querySelector('[data-testid="bash-task-output"]')?.innerText ?? '')
+}
+
+/** 读 bashTask 时长文本（「已运行 00:37」/「Running for 00:37」） */
+export function readBashTaskDuration(page) {
+  return page.evaluate(() => document.querySelector('[data-testid="bash-task-meta-duration"]')?.innerText ?? '')
+}
+
+/** 时长文本提取 MM:SS / HH:MM:SS → 秒数（无匹配 → null） */
+export function parseDurationSeconds(text) {
+  const m = /(\d{1,3}):(\d{2})(?::(\d{2}))?/.exec(text ?? '')
+  if (!m) return null
+  return m[3] !== undefined
+    ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
+    : Number(m[1]) * 60 + Number(m[2])
+}
+
+/** 输出文本里出现过的最大 line-N 编号（无匹配 → 0） */
+export function maxLineNumber(text) {
+  let max = 0
+  for (const m of String(text ?? '').matchAll(/line-(\d+)/g)) max = Math.max(max, Number(m[1]))
+  return max
+}
+
+/** 等 bashTask 输出区文本满足谓词（条件轮询，返回匹配时文本） */
+export async function waitBashTaskOutput(page, predicate, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  let last = ''
+  for (;;) {
+    last = await readBashTaskOutput(page)
+    if (predicate(last)) return last
+    if (Date.now() >= deadline) {
+      throw new RtLibError(`bash-task-output 未在 ${timeoutMs}ms 内满足谓词`, { evidence: { tail: last.slice(-300) } })
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** 协议客户端在 since 之后某类型帧计数（按 sid 过滤） */
+export function countSessionFrames(protocol, since, type, sid) {
+  return protocol.events
+    .slice(since)
+    .filter((e) => e.type === type && (sid === undefined || e.payload?.sessionId === sid)).length
+}
+
+/** 等 CDP WS 发送方向出现满足谓词的帧（renderer → runtime） */
+export async function waitWsSent(ws, since, type, predicate = () => true, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const hits = ws.since(since).sentFrames(type).filter((f) => predicate(f.payload ?? {}))
+    if (hits.length > 0) return hits[hits.length - 1]
+    if (Date.now() >= deadline) {
+      throw new RtLibError(`renderer 未在 ${timeoutMs}ms 内发送 ${type}`, { evidence: { recent: ws.since(since).frames.slice(-10).map((f) => `${f.dir}:${f.type}`) } })
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** 等特定任务进入终态（读 registry；超时返回 undefined） */
+export async function waitTaskTerminal(dataDir, sid, sentinel, timeoutMs = 60_000) {
+  return pollUntil(() => {
+    const e = findRegistryEntry(readRegistry(dataDir, sid), sentinel)
+    return e && e.state !== 'running' && e.state !== 'killing' ? e : undefined
+  }, { timeoutMs, intervalMs: 300 })
+}
+
+/** 读任务输出文件行数（不存在 → 0） */
+export function outputLineCount(entry) {
+  try {
+    return fs.readFileSync(entry.outputFile, 'utf8').split('\n').filter((l) => l.length > 0).length
+  } catch {
+    return 0
+  }
+}
+
+/** 等输出文件行数达到 minLines（条件轮询；文件丢失超时返回 0） */
+export async function waitOutputLines(entry, minLines, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const n = outputLineCount(entry)
+    if (n >= minLines) return n
+    if (Date.now() >= deadline) return n
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+// ── runtime 日志探针（订阅表生命周期旁证：B3）──
+
+/** 读 <dataDir>/logs/runtime-*.log 尾部（各文件末 512KB，避免长会话整文件读开销） */
+export function readRuntimeLogText(dataDir) {
+  const logsDir = path.join(dataDir, 'logs')
+  if (!fs.existsSync(logsDir)) return ''
+  const files = fs.readdirSync(logsDir).filter((f) => /^runtime-.*\.log$/.test(f)).sort()
+  const chunks = []
+  for (const f of files) {
+    const abs = path.join(logsDir, f)
+    try {
+      const size = fs.statSync(abs).size
+      const start = Math.max(0, size - 512 * 1024)
+      const fd = fs.openSync(abs, 'r')
+      try {
+        const buf = Buffer.alloc(size - start)
+        fs.readSync(fd, buf, 0, buf.length, start)
+        chunks.push(buf.toString('utf8'))
+      } finally {
+        fs.closeSync(fd)
+      }
+    } catch {
+      /* 轮转窗口读失败：跳过 */
+    }
+  }
+  return chunks.join('\n')
+}
+
+/** 条件等 runtime 日志满足谓词（predicate 返回真值即返回之） */
+export async function waitRuntimeLog(dataDir, predicate, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const text = readRuntimeLogText(dataDir)
+    const hit = predicate(text)
+    if (hit) return hit
+    if (Date.now() >= deadline) return null
+    await new Promise((r) => setTimeout(r, 200))
+  }
+}
+
+/** runtime 日志中某 (sid, taskId) 的最后一条输出订阅行（无 → null） */
+export function lastOutputWatchLogLine(logText, sid, taskId) {
+  const lines = String(logText ?? '')
+    .split('\n')
+    .filter((l) => l.includes('outputWatch') || l.includes('outputUnwatch'))
+    .filter((l) => l.includes(`sid=${sid}`) && l.includes(`taskId=${taskId}`))
+  return lines.length > 0 ? lines[lines.length - 1] : null
 }
