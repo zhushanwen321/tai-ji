@@ -7,8 +7,10 @@
  *   段① 运行中（subagent 计数）：主回合派发后台子代理（长跑 tps 节流），主回合收尾后
  *      子代理仍在跑 → 行 pill「运行中」（deriveStatus working = hasBackgroundWork）+
  *      B 通道 config.sessions reply 的 runningSubagents ≥ 1（G1 摘要计数呈现）；
- *   段② 运行中（workflow 计数）：主回合派发两路 fan-out workflow（成员 structured_output
- *      快速收敛）→ 观察窗内 runningWorkflows ≥ 1（G1 同字段另一半）+ 行 pill「运行中」；
+ *   段② 运行中（workflow 计数）：帧游标先落（观察起点）→ 派发两路 fan-out workflow →
+ *      计数轮询 / DOM 轮询 / turnEnd 三路并行观察（观察先于派发收尾，无空窗）→
+ *      runningWorkflows ≥ 1 的 upsert 帧在案（wire 正向取证，帧级断言为主）+
+ *      行 pill「运行中」（DOM 辅助）；成员长 text 撑 ~31s 确定性运行窗；
  *   段③ 待回答（form 挂起）：ask_user 挂起（后台会话，壳不打开）→ 行 pill「待回答」
  *      （deriveStatus hasFormOverlayPending 优先级最高）+ pendingUiRequests ≥ 1（G4）；
  *   段④ 终态翻转（done/stopped/error）：回合终态后行 pill 消失、不再需要点开即正确
@@ -64,8 +66,16 @@ function longSubText(marker) {
   return `${marker} ` + 'process the queued subtask step by step and report intermediate findings. '.repeat(14)
 }
 
-/** 成员步长 thinking（tps=8 节流拉长成员轮 → workflow 运行计数观察窗撑到秒级量）。 */
-function longMemberThinking(tag) {
+/**
+ * 成员步长旁白 text（tps=8 → ≈31ms/字符 → ~1000 字符 ≈ 31s 流式窗口 → workflow run 存活
+ * ≥ 31s，计数观察窗稳稳覆盖）。
+ *
+ * 为什么不用 thinking 撑窗（上轮教训 20261215-100220，B②/A② fail 根因）：mock-llm 的
+ * tps 节流只作用于 delta.content 逐字符切块（scripts/lib/mock-llm.mjs 节流段），
+ * thinking / tool_calls 帧整帧直发零延迟——长 thinking 瞬时下发，成员轮秒级收敛，
+ * 观察窗起跑前 run 已 done，计数永远读不到。text（content）是唯一被节流的通道。
+ */
+function longMemberNarration(tag) {
   return `${tag} ` + 'verify the workflow member contract before emitting the final structured output. '.repeat(12)
 }
 
@@ -132,7 +142,7 @@ export const meta = {
   title: '会话列表四态点亮（T14）：运行中（subagent/workflow 计数）+ 待回答（form 挂起）+ 终态翻转（done/stopped/error）——列表页观察，E 通道 upsert 帧取证',
   covers: ['session.summary', 'mobile.sessions.summary'],
   requires: ['remote-access', 'mobile-dist', 'mock-http'],
-  estimateSec: 480,
+  estimateSec: 540,
   remoteAccess: {},
   llm: {
     tps: 8,
@@ -141,12 +151,13 @@ export const meta = {
       ...MAIN_STEPS,
       'mockllm/mock-sub-a': [{ text: longSubText('S14-SUB-RESULT'), stopReason: 'stop' }],
       'mockllm/mock-sub-b': [
-        // workflow 两路并发共享本队列（游标 per-model）：每步都是独立合法终局（坑 5）
-        // + 长 thinking 撑运行窗。工具名 = structured_output（AGENTS.md 规则 23 下划线现行形态）
-        { thinking: longMemberThinking('WF-A0'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_A0' } }], stopReason: 'toolUse' },
-        { thinking: longMemberThinking('WF-B0'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_B0' } }], stopReason: 'toolUse' },
-        { thinking: longMemberThinking('WF-A1'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_A1' } }], stopReason: 'toolUse' },
-        { thinking: longMemberThinking('WF-B1'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_B1' } }], stopReason: 'toolUse' },
+        // workflow 两路并发共享本队列（游标 per-model）：每步都是独立合法终局（坑 5）。
+        // 撑窗靠长 text（delta.content 逐字符节流，见 longMemberNarration 注释）——
+        // 工具名 = structured_output（AGENTS.md 规则 23 下划线现行形态）
+        { text: longMemberNarration('WF-A0'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_A0' } }], stopReason: 'toolUse' },
+        { text: longMemberNarration('WF-B0'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_B0' } }], stopReason: 'toolUse' },
+        { text: longMemberNarration('WF-A1'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_A1' } }], stopReason: 'toolUse' },
+        { text: longMemberNarration('WF-B1'), toolCalls: [{ name: 'structured_output', args: { summary: 'WF_MEMBER_CANARY_B1' } }], stopReason: 'toolUse' },
       ],
     },
   },
@@ -265,10 +276,11 @@ export async function run(ctx) {
   const { protocol: proto, ev, log, repo } = ctx
   const uncovered = []
   const gotchas = [
-    'subagent/workflow 孙进程只有 mock-http 零 token 通道（faux 不可达，SKILL.md §1.1b）；子代理长跑由 tps=8 节流撑观察窗',
+    'subagent/workflow 孙进程只有 mock-http 零 token 通道（faux 不可达，SKILL.md §1.1b）；撑窗唯一通道 = delta.content 逐字符节流（tps=8 ≈ 31ms/字符）——thinking/tool_calls 帧整帧直发不节流，不能用来撑窗（上轮教训：成员长 thinking 瞬时下发，run 秒级收敛，计数窗被错过）；子代理/成员步用长 text 撑窗（子代理 ~28s、成员 ~31s）',
+    'workflow 观察窗先起观察再派发：帧游标先落 → 派发 → 计数轮询 / DOM 轮询 / turnEnd 三路并行——旧「turnEnd → 取证 → 轮询」串行前置链是空窗来源；帧级断言（payload.session.runningWorkflows ≥ 1 的 upsert 帧在案）为主，DOM pill 为辅',
     '四段各自独立会话 + 独立 model 队列（首跑教训：单会话单队列时完成通知轮数不可预知，步错位让后续工具步从未被消费）',
     'error 段走「队列耗尽 404」确定性注入（mock-llm selectQueue 耗尽 → 404 → pi APIError），不依赖 error step 的流内 error 帧语义（首跑实测该形态落 message.complete）',
-    'workflow 完成通知与子代理完成通知都会触发主 agent 轮（各段队列 spare 步吸收）——观察窗断言用条件轮询跨过秒级 active 窗',
+    'workflow 完成通知与子代理完成通知都会触发主 agent 轮（各段队列 spare 步吸收）——工作流收敛断言（done 翻转）用条件轮询跨过秒级 active 窗',
     'abort 挂起 form 的失效链（P2-2）同帧摘除行 pill——stopped 翻转断言因此与待答归零同段观察',
   ]
 
@@ -324,34 +336,62 @@ export async function run(ctx) {
 
     // ── 段②：workflow 运行计数 → 完成翻转 done ──
     sids.wf = await prepareSession(ctx, shell, LABELS.wf, 'mockllm/mock-2')
-    since = proto.events.length
+    // 观察先于派发收尾（时序竞争根修，上轮 20261215-100220 教训）：帧游标先落（帧采集
+    // 起点，localSeq 锚——events.length 索引在缓冲满载截断后漂移，勿用）→ 派发 → 计数轮询
+    // / DOM 轮询 / turnEnd 三路并行——旧顺序「waitTurnEnd → dispatchEvidence → 计数轮询」
+    // 的串行前置链让观察窗起跑时成员已收敛，runningWorkflows 永远读不到。成员长 text 撑
+    // ~31s 运行窗，三路观察从派发后立即活跃，稳稳落在窗内。
+    const wfFrameCursor = proto.eventCursor()
     await proto.send(sids.wf, '跑一个两路 fan-out 的 workflow')
-    const end2 = await proto.waitTurnEnd(sids.wf, { since, timeoutMs: 120_000 })
+    const [countWf, pillRunning2, end2] = await Promise.all([
+      waitForBackgroundCount(proto, sids.wf, 'runningWorkflows', { timeoutMs: 60_000 }),
+      waitForRowPill(shell.page, sids.wf, '运行中', { timeoutMs: 60_000 }),
+      proto.waitTurnEnd(sids.wf, { since: wfFrameCursor, timeoutMs: 120_000 }),
+    ])
     ev.step({ step: 'round2.turnEnd', channel: 'B', exitCode: end2.ok ? 0 : 1, stats: { type: end2.type, mark: ROUND_WF_MARK } })
-    // 派发取证先行（区分「派发失败」vs「计数不进摘要」两个失败面）：workflow run 记录 RPC +
-    // 主回合 history 里 workflow_run 工具结果文本。记录存在 = 派发成功，计数未现 = 产品
-    // 接线问题（如实红 + 上报）；记录缺失 = 派发失败（剧本/fixture 问题，附详情）。
+    // 派发取证（区分「派发失败」vs「计数未现」两个失败面）——放在观察之后，不再构成
+    // 观察窗的前置链：workflow run 记录 RPC + 主回合 history 里 workflow_run 工具结果
+    // 文本。记录存在 = 派发成功；记录缺失 = 派发失败（剧本/fixture 问题，附详情）。
     const wfRecords = await proto.call('session.getWorkflows', { sessionId: sids.wf }, { timeoutMs: 30_000 }).catch(() => null)
     const wfHist = await proto.history(sids.wf, { limitTurns: 10 }).catch(() => null)
     const wfHistText = JSON.stringify(wfHist?.messages ?? [])
     const wfDispatchOk = wfHistText.includes('workflow_run') || JSON.stringify(wfRecords ?? {}).includes('fanout-canary')
     ev.attach('s14-wf-records', JSON.stringify({ records: wfRecords, historyHasWorkflowRun: wfHistText.includes('workflow_run') }, null, 2).slice(0, 4000))
     ev.step({ step: 'round2.dispatchEvidence', channel: 'B', exitCode: wfDispatchOk ? 0 : 1, stats: { recordsShape: wfRecords === null ? '(rpc 失败)' : JSON.stringify(wfRecords).slice(0, 120) } })
-    const countWf = await waitForBackgroundCount(proto, sids.wf, 'runningWorkflows', { timeoutMs: 45_000 })
-    ev.assert('B②: runningWorkflows ≥ 1（G1 计数另一半——fanout 运行观察窗）', countWf !== null, {
+    // wire 正向取证：帧游标后 wf 会话的 session.summary upsert 帧中，捕获到
+    // payload.session.runningWorkflows ≥ 1 的帧（帧级断言为主——E 通道 wire 层证据，
+    // DOM pill 为辅）。帧摘录入附件，runningWorkflows=1 帧必须在案。
+    const wfFrames = proto.events.filter((e) => e.localSeq > wfFrameCursor && e.type === 'session.summary' && e.payload?.sessionId === sids.wf)
+    const wfRunningFrames = wfFrames.filter((e) => (e.payload?.session?.runningWorkflows ?? 0) >= 1)
+    const wfFrameExcerpt = wfRunningFrames.map((f) => ({
+      receivedAt: f.receivedAt, seq: f.seq,
+      runningWorkflows: f.payload?.session?.runningWorkflows,
+      status: f.payload?.session?.status,
+      runningSubagents: f.payload?.session?.runningSubagents,
+    }))
+    ev.attach('s14-wf-running-frame', JSON.stringify({
+      frameCursor: wfFrameCursor,
+      wfSegmentFrames: wfFrames.length,
+      runningWorkflowsFrames: wfRunningFrames.length,
+      snapshotPollHit: countWf !== null ? { runningWorkflows: countWf.runningWorkflows } : null,
+      frames: wfFrameExcerpt,
+    }, null, 2))
+    ev.assert('B②: runningWorkflows ≥ 1 的 upsert 帧在案（wire 正向取证——G1 计数另一半，观察先于派发无空窗）', wfRunningFrames.length >= 1, {
       channel: 'B',
-      expected: 'runningWorkflows ≥ 1',
-      actual: countWf
-        ? `=${countWf.runningWorkflows}`
+      expected: 'session.summary upsert 帧 payload.session.runningWorkflows ≥ 1（帧游标后 wf 段）',
+      actual: wfRunningFrames.length >= 1
+        ? `running 帧=${wfRunningFrames.length}/${wfFrames.length}（快照轮询命中=${countWf ? `=${countWf.runningWorkflows}` : '否'}，摘录见 s14-wf-running-frame）`
         : wfDispatchOk
-          ? '45s 内未现——workflow 派发已成功（工具调用在 history）但运行计数未进摘要：计数投影接线缺失，产品问题上报'
-          : '45s 内未现且 history 无 workflow_run 调用——派发失败（见 s14-wf-records 附件）',
+          ? `帧游标后 wf 段 summary 帧=${wfFrames.length} 均无运行计数，快照轮询命中=${countWf ? '是' : '否'}——计数链 wire 断裂，产品问题上报`
+          : 'history 无 workflow_run 调用——派发失败（见 s14-wf-records 附件）',
     })
-    const pillRunning2 = countWf !== null ? await waitForRowPill(shell.page, sids.wf, '运行中', { timeoutMs: 8_000 }) : null
-    ev.assert('A②: workflow 运行窗行 pill「运行中」', pillRunning2 === '运行中', {
-      channel: 'A', expected: 'pill=运行中（计数窗内）', actual: pillRunning2 === null ? '计数窗内未捕捉（成员收敛过快或行未亮）' : 'pill=运行中',
+    ev.assert('A②: workflow 运行窗行 pill「运行中」（DOM 辅助证据——行呈现由同一摘要帧驱动）', pillRunning2 === '运行中', {
+      channel: 'A', expected: 'pill=运行中（计数窗内）', actual: pillRunning2 === null ? '计数窗内未点亮' : 'pill=运行中',
     })
-    const idleAfterWf = await waitSessionIdle(proto, sids.wf, { timeoutMs: 60_000 })
+    // idle 预算 120s：两路成员各 ~32s（并发也在完成通知轮后若干秒；若引擎串行执行成员
+    // 则 ~64s+）——60s 预算在 32s 成员窗下不够跨过完成通知轮的 active 窗（20261215-101546
+    // 实测 idle=false 假红）。
+    const idleAfterWf = await waitSessionIdle(proto, sids.wf, { timeoutMs: 120_000 })
     const pillGone2 = await waitForRowPillGone(shell.page, sids.wf, { timeoutMs: 30_000 })
     ev.assert('A④a-2: workflow 完成后行翻转 done（pill 消失）', idleAfterWf !== null && pillGone2, {
       channel: 'A', expected: 'workflow 收敛后 pill 消失', actual: `idle=${idleAfterWf !== null} pillGone=${pillGone2}`,
@@ -417,6 +457,7 @@ export async function run(ctx) {
       configSessionsReplyCount: configSessionsCalls.length,
       sessions: sids,
       frameTypes,
+      wfSegment: { frameCursor: wfFrameCursor, framesAfterCursor: wfFrames.length, runningWorkflowsFrames: wfRunningFrames.length },
     }, null, 2))
     ev.assert('B: session.summary upsert 帧流（帧数 ≥ 边沿数、单帧 ≤1.2KB——E 通道 wire 证据）', frames.length >= 8 && maxBytes <= SUMMARY_FRAME_BUDGET_BYTES, {
       channel: 'B',

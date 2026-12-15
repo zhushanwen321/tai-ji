@@ -92,6 +92,8 @@ export async function createProtocol(options) {
 
   const ws = new WebSocket(`ws://127.0.0.1:${runtimePort}`)
   const events = []
+  /** 本地单调帧序（截断免疫游标锚）：splice 挤头后数组索引漂移，localSeq 不漂移。 */
+  let localSeqCounter = 0
   const pending = new Map() // id -> { resolve, reject, timer, type, startedAt }
   let seq = 0
   let closed = false
@@ -110,6 +112,7 @@ export async function createProtocol(options) {
       payload: frame.payload ?? {},
       receivedAt: Date.now(),
       seq: frame.seq,
+      localSeq: ++localSeqCounter,
     })
     if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS)
   }
@@ -340,17 +343,30 @@ export async function createProtocol(options) {
     const timeoutMs = opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS
     const sid = opts.sessionId
     const startedAt = Date.now()
-    let cursor = Math.max(0, Math.min(opts.since ?? 0, events.length))
+    // 游标用本地单调 localSeq（不用数组索引）：缓冲满载后 splice 挤头使 length 恒等于
+    // MAX_EVENTS，索引游标 clamp 后 ≥ length、扫描循环永不推进——长跑剧本（流式期产生
+    // 数千帧）waitFor 必然全部假超时（2026-12-15 mobile-session-summary-list 首跑实测）。
+    // since 契约（调用方全仓形态只有两种，均精确）：
+    //   - since >= events.length（「从现在开始扫」，调用方传 events.length）→ 锚 = 尾帧
+    //     localSeq + 1，只扫其后的新帧；
+    //   - since < events.length → 锚 = events[since].localSeq，含锚帧起扫（帧必在——
+    //     截断只挤头部，since < length 时锚帧不可能已被挤掉）。
+    const sinceIdx = Math.max(0, Math.min(opts.since ?? 0, events.length))
+    const lowerSeq = sinceIdx >= events.length
+      ? (events.length > 0 ? events[events.length - 1].localSeq : 0) + 1
+      : events[sinceIdx].localSeq
     const deadline = startedAt + timeoutMs
+    let scanned = 0
     const matchesSession = (evt) =>
       sid === undefined || evt.payload?.sessionId === undefined || evt.payload?.sessionId === sid
     for (;;) {
-      while (cursor < events.length) {
-        const evt = events[cursor++]
+      for (const evt of events) {
+        if (evt.localSeq < lowerSeq || evt.localSeq <= scanned) continue
+        scanned = evt.localSeq
         if (matchesSession(evt) && predicate(evt)) return evt
       }
       if (Date.now() >= deadline) {
-        throw new ProtocolError(`waitFor 超时（${timeoutMs}ms，已扫 ${events.length} 帧）`, {
+        throw new ProtocolError(`waitFor 超时（${timeoutMs}ms，缓冲 ${events.length} 帧，游标后无命中）`, {
           hint: '看 evidence.recentFrames：有推进=慢，无目标类型=可能死锁/未订阅',
           evidence: {
             timeoutMs,
@@ -369,6 +385,11 @@ export async function createProtocol(options) {
         setTimeout(w, POLL_INTERVAL_MS)
       })
     }
+  }
+
+  /** 当前帧游标（尾帧 localSeq；帧过滤用——slice 索引在缓冲截断后漂移，勿用 events.length）。 */
+  function eventCursor() {
+    return events.length > 0 ? events[events.length - 1].localSeq : 0
   }
 
   /** 发消息（默认走 delivery.submit 统一入口；deliver:false 退化 message.send）。 */
@@ -447,8 +468,10 @@ export async function createProtocol(options) {
   }
 
   return {
-    /** 收到的广播帧（无 id），元素 {type,payload,receivedAt,seq?}。 */
+    /** 收到的广播帧（无 id），元素 {type,payload,receivedAt,seq?,localSeq}。 */
     events,
+    /** 当前帧游标（尾帧 localSeq；帧过滤区间起点用，勿用 events.length——截断后索引漂移）。 */
+    eventCursor,
     get closed() {
       return closed
     },
@@ -458,6 +481,7 @@ export async function createProtocol(options) {
     call,
     subscribe,
     waitFor,
+    eventCursor,
     send,
     waitTurnEnd,
     history,
