@@ -188,6 +188,16 @@ export async function run(ctx) {
       expected: 'html-preview-frame count=0',
       actual: `count=${inlineFrameDuringFullscreen}`,
     })
+    // 宽度回归锁：DialogContent 基类 max-w-lg 曾把「全屏」限成 512px（twMerge 里 w 与 max-w
+    // 不同组）——全屏宽度必须接近视口
+    const dialogBox = await page.locator('[data-testid="html-preview-fullscreen-dialog"]').boundingBox()
+    const viewport = page.viewportSize()
+    const widthRatio = dialogBox && viewport ? dialogBox.width / viewport.width : 0
+    ev.assert('A: 全屏 Dialog 宽度 ≥ 视口 90%', widthRatio >= 0.9, {
+      channel: 'A',
+      expected: 'dialog.width / viewport.width ≥ 0.9',
+      actual: `ratio=${widthRatio.toFixed(3)} (${dialogBox?.width ?? '?'}px / ${viewport?.width ?? '?'}px)`,
+    })
     await ev.shot(await instance.page(), 'html-preview-fullscreen')
 
     // ── 关闭全屏 → 内联恢复 ────────────────────────────────
@@ -202,8 +212,16 @@ export async function run(ctx) {
 
     // ── 在浏览器打开（主进程 IPC 回执 ok → 无错误行） ────────
     await ui.click('testid=html-preview-open-browser')
-    // 等待 IPC 回执落 DOM（无错误行 = ok；失败会渲染 html-preview-open-error）
-    await new Promise((r) => setTimeout(r, 1_500))
+    // 等待 IPC 回执落 DOM：以「按钮从 disabled 恢复」为事件信号（opening finally 解锁），
+    // 不设盲等；失败会渲染 html-preview-open-error
+    await page.waitForFunction(
+      () => {
+        const btn = document.querySelector('[data-testid="html-preview-open-browser"]')
+        return !!btn && !(btn as HTMLButtonElement).disabled
+      },
+      null,
+      { timeout: 15_000 },
+    )
     const openErrorVisible = await page
       .locator('[data-testid="html-preview-open-error"]')
       .isVisible()
