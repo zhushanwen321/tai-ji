@@ -78,13 +78,13 @@ export async function run(ctx) {
     await ui.click(`testid=file-tree-file-${selectedPath}`, { timeoutMs: 15_000 })
 
     // 滚动到中部 + 标记视口内行 + 读前态
-    const before = await page.evaluate((sel) => {
+    await page.evaluate(() => {
       const root = document.querySelector('[data-testid="file-view-root"]')
       const scroller = Array.from(root.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 10 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))
       scroller.scrollTop = Math.round((scroller.scrollHeight - scroller.clientHeight) / 2)
-      return null
-    }, SELECTED_CLASS)
-    await page.waitForTimeout(0) // 让滚动落定（一帧渲染，非等待窗）
+    })
+    // 让滚动落定：等一帧渲染（事件驱动同步点，非时间窗）
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(null))))
     const stateBefore = await page.evaluate(treeStateScript, SELECTED_CLASS)
     if (!stateBefore.scrollerFound) throw new Error('T4 未找到滚动容器（文件树不足以滚动？）')
     await page.evaluate(() => {
