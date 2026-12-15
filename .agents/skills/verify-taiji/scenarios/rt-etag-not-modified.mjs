@@ -16,8 +16,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  makeTempRepo, createSession, openFileTab, openPreviewByTreeClick, scrollDetailContent, readDetailScroll,
-  watchWsFrames, touchFile, dispatchWindowFocus,
+  makeTempRepo, createSession, openFileTab, expandDir, openPreviewByTreeClick, scrollDetailContent, readDetailScroll,
+  waitDetailWidthStable, watchWsFrames, touchFile, dispatchWindowFocus,
 } from './lib/rt-lib.mjs'
 
 export const meta = {
@@ -41,7 +41,7 @@ export const meta = {
 
 export async function run(ctx) {
   const { instance, ev, log } = ctx
-  const bodyA = '# rt p4 notes\n\nalpha body line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line\nseventh line\neighth line\nninth line\ntenth line\n'
+  const bodyA = '# rt p4 notes\n\nalpha body line\n' + Array.from({ length: 80 }, (_, i) => `body line ${i + 1}`).join('\n') + '\n'
   const repo = makeTempRepo('rt-p4', { files: { 'README.md': '# rt\n', 'docs/a.md': bodyA, 'src/b.ts': 'const b = 1\nconst c = 2\n' } })
   const uncovered = []
   const gotchas = []
@@ -52,21 +52,32 @@ export async function run(ctx) {
     const ui = ctx.ui
     const page = await instance.page()
     await openFileTab(ui, label)
+    // B 通道 ws 监听必须在开 tab 之前建立：CDP Network 只上报 enable 后的帧，初始 file.read
+    // 回执（etag 来源）从 ws.frames 取
+    const ws = await watchWsFrames(page)
 
     // 打开两个 preview tab（第二个点击后激活 b，但两个 tab 实例都在）
+    await ui.expectVisible('testid=file-tree-dir-docs', { timeoutMs: 30_000 })
+    await expandDir(ui, 'docs', 'file-tree-file-docs/a.md')
+    await expandDir(ui, 'src', 'file-tree-file-src/b.ts')
     await openPreviewByTreeClick(ui, 'docs/a.md')
     await ui.expectVisible('testid=detail-markdown', { timeoutMs: 30_000 })
     await openPreviewByTreeClick(ui, 'src/b.ts')
     await ui.expectVisible('testid=detail-code', { timeoutMs: 30_000 })
     const tabCount = await page.locator('[data-testid="detail-tab"]').count()
     ev.assert('A: 两个 preview tab 已开', tabCount === 2, { channel: 'A', expected: '2', actual: String(tabCount) })
+    // 滚动断言前提（scrollTop > 0 在取 scrollTopBefore 后补断）
 
     // 激活 a.md 并滚动到中部（滚动保持断言对象）；等初始加载回执均已带 etag
-    await ui.click('testid=detail-tab[data-path="docs/a.md"]', { timeoutMs: 15_000 })
+    await ui.click('[data-testid="detail-tab"][data-path="docs/a.md"]', { timeoutMs: 15_000 })
     await ui.expectVisible('testid=detail-markdown', { timeoutMs: 15_000 })
+    await waitDetailWidthStable(page)
     const scrollTopBefore = await scrollDetailContent(page, 0.5)
 
-    const ws = await watchWsFrames(page)
+    ev.assert('A: 初始内容可滚动（scrollTop > 0，滚动保持断言有效）', scrollTopBefore > 0, {
+      channel: 'A', expected: '> 0', actual: String(scrollTopBefore),
+    })
+
     const initialReplies = ws.frames.filter((f) => f.dir === 'received' && f.type === 'file.read:result')
     const etagOf = {}
     for (const f of initialReplies) {
@@ -112,34 +123,40 @@ export async function run(ctx) {
     await ev.shot(page, 'p4-shortcircuit')
 
     // ── ② 全量重读：外部 touch a.md（mtime 变、内容不变）→ 再触发边沿 ──
+    // touch 可能同时产 fs.watch 事件（file:changed 帧也会触发重读，ADR-0097 事件驱动可先行）——
+    // 两条边沿中任一条先到，都必然出现一次「带旧 etag 的请求 → 全量 content + 新 etag」，
+    // 断言按帧集合找该请求 / 回执对，不假设最后一条回执恒为未短路形态。
+    const oldEtag = etagOf['docs/a.md']
+    const cursor2 = ws.cursor()
     touchFile(repo.cwd, 'docs/a.md')
     ev.step({ step: 'p4.external-touch', channel: 'C', exitCode: 0, stats: { mtimeMs: fs.statSync(path.join(repo.cwd, 'docs/a.md')).mtimeMs } })
-    const cursor2 = ws.cursor()
     dispatchWindowFocus(page)
     const deadline2 = Date.now() + 30_000
-    let pair2 = null
+    let round2 = null
     while (Date.now() < deadline2) {
       const sends = ws.since(cursor2).sentFrames('file.read')
       const recvs = ws.since(cursor2).receivedFrames('file.read:result')
-      if (sends.length >= 2 && recvs.length >= 2) { pair2 = { sends, recvs }; break }
+      const aFullRecv = recvs.find((f) => f.payload?.path === 'docs/a.md' && f.payload?.notModified !== true)
+      const bNotModifiedRecv = recvs.find((f) => f.payload?.path === 'src/b.ts' && f.payload?.notModified === true)
+      if (sends.length >= 2 && aFullRecv && bNotModifiedRecv) { round2 = { sends, recvs, aFullRecv, bNotModifiedRecv }; break }
       await new Promise((r) => setTimeout(r, 100))
     }
-    ev.assert('B: ② touch 后边沿 → 两 tab 各一次 file.read', !!pair2, { channel: 'B', expected: '≥2 / ≥2', actual: pair2 ? `${pair2.sends.length} / ${pair2.recvs.length}` : '超时' })
-    const sendByPath2 = Object.fromEntries((pair2?.sends ?? []).map((f) => [f.payload.path, f.payload]))
-    const recvByPath2 = Object.fromEntries((pair2?.recvs ?? []).map((f) => [f.payload.path, f.payload]))
-    const newEtag = recvByPath2['docs/a.md']?.etag
-    ev.assert('B: ② 被 touch 的 tab 请求带旧 etag、回执全量 content + 新 etag（≠ 旧）、notModified 非真',
-      sendByPath2['docs/a.md']?.ifNoneMatch === etagOf['docs/a.md'] && recvByPath2['docs/a.md']?.notModified !== true &&
-      recvByPath2['docs/a.md']?.content === bodyA && typeof newEtag === 'string' && newEtag !== etagOf['docs/a.md'],
-      {
-        channel: 'B', expected: `ifNoneMatch=${etagOf['docs/a.md']} 全量 content + 新 etag`,
-        actual: `ifNoneMatch=${sendByPath2['docs/a.md']?.ifNoneMatch} notModified=${String(recvByPath2['docs/a.md']?.notModified)} etag=${newEtag} contentLen=${recvByPath2['docs/a.md']?.content?.length}`,
-      })
-    ev.assert('C: ② 回执 content = 磁盘文本（未重写仅 touch）', recvByPath2['docs/a.md']?.content === fs.readFileSync(path.join(repo.cwd, 'docs/a.md'), 'utf8'), {
-      channel: 'C', expected: '与磁盘逐字一致', actual: `len=${recvByPath2['docs/a.md']?.content?.length}`,
+    ev.assert('B: ② touch 后边沿 → 两 tab 各一次 file.read，被 touch tab 全量回执 + 未 touch tab notModified', !!round2, {
+      channel: 'B', expected: 'a 全量回执 + b notModified', actual: round2 ? `sends=${round2.sends.length} recvs=${round2.recvs.length}` : '超时',
     })
-    ev.assert('B: ② 未 touch 的 tab 仍 notModified=true', recvByPath2['src/b.ts']?.notModified === true, {
-      channel: 'B', expected: 'true', actual: String(recvByPath2['src/b.ts']?.notModified),
+    const aSendOld = (round2?.sends ?? []).find((f) => f.payload?.path === 'docs/a.md' && f.payload?.ifNoneMatch === oldEtag)
+    const newEtag = round2?.aFullRecv?.payload?.etag
+    ev.assert('B: ② 被 touch 的 tab 请求带旧 etag、回执全量 content + 新 etag（≠ 旧）、notModified 非真',
+      !!aSendOld && round2.aFullRecv.payload.content === bodyA && typeof newEtag === 'string' && newEtag !== oldEtag,
+      {
+        channel: 'B', expected: `ifNoneMatch=${oldEtag} 全量 content + 新 etag`,
+        actual: `ifNoneMatch=${aSendOld?.payload?.ifNoneMatch} notModified=${String(round2?.aFullRecv?.payload?.notModified)} etag=${newEtag} contentLen=${round2?.aFullRecv?.payload?.content?.length}`,
+      })
+    ev.assert('C: ② 回执 content = 磁盘文本（未重写仅 touch）', round2?.aFullRecv?.payload?.content === fs.readFileSync(path.join(repo.cwd, 'docs/a.md'), 'utf8'), {
+      channel: 'C', expected: '与磁盘逐字一致', actual: `len=${round2?.aFullRecv?.payload?.content?.length}`,
+    })
+    ev.assert('B: ② 未 touch 的 tab 仍 notModified=true', round2?.bNotModifiedRecv?.payload?.notModified === true, {
+      channel: 'B', expected: 'true', actual: String(round2?.bNotModifiedRecv?.payload?.notModified),
     })
     await ui.expectText('testid=detail-content', 'alpha body line', { timeoutMs: 10_000 })
     const scrollTopAfter2 = await readDetailScroll(page)
@@ -148,7 +165,7 @@ export async function run(ctx) {
       { channel: 'A', expected: `scrollTop≈${scrollTopBefore} tabs=2`, actual: `scrollTop=${scrollTopAfter2} tabs=${await page.locator('[data-testid="detail-tab"]').count()}` })
     await ev.shot(page, 'p4-fullreload')
 
-    ev.step({ step: 'p4.ws-counts', channel: 'B', exitCode: 0, stats: { etags: etagOf, round1: pair1?.sends.length ?? 0, round2: pair2?.sends.length ?? 0 } })
+    ev.step({ step: 'p4.ws-counts', channel: 'B', exitCode: 0, stats: { etags: etagOf, round1: pair1?.sends.length ?? 0, round2: round2?.sends.length ?? 0 } })
     await ws.stop()
   } finally {
     repo.cleanup()

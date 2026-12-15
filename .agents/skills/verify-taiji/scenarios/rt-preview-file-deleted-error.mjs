@@ -7,7 +7,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { makeTempRepo, createSession, openFileTab, openPreviewByTreeClick, waitFileChanged, writeFile } from './lib/rt-lib.mjs'
+import { makeTempRepo, createSession, openFileTab, expandDir, openPreviewByTreeClick, waitFileChanged, writeFile } from './lib/rt-lib.mjs'
 
 export const meta = {
   id: 'rt-preview-file-deleted-error',
@@ -36,15 +36,17 @@ export async function run(ctx) {
     const ui = ctx.ui
     const page = await instance.page()
     await openFileTab(ui, label)
+    await ui.expectVisible('testid=file-tree-dir-docs', { timeoutMs: 30_000 })
+    await expandDir(ui, 'docs', 'file-tree-file-docs/gone.md')
     await openPreviewByTreeClick(ui, 'docs/gone.md')
     await ui.expectText('testid=detail-content', 'original body', { timeoutMs: 30_000 })
     await ev.shot(page, 'p3-before')
 
-    // 外部删除
+    // 外部删除（游标先于外部操作取，防帧早于游标丢失）
+    const evtCursor = protocol.events.length
     fs.rmSync(path.join(repo.cwd, 'docs/gone.md'))
     ev.step({ step: 'p3.external-rm', channel: 'C', exitCode: 0, stats: { onDisk: fs.existsSync(path.join(repo.cwd, 'docs/gone.md')) } })
 
-    const evtCursor = protocol.events.length
     await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'docs/gone.md'), evtCursor)
 
     // A：显式错误态，旧内容不保留

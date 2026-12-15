@@ -37,8 +37,12 @@ export function git(cwd, args) {
  * @param spec { files: { [relPath]: string }, dirs?: string[] }
  * @returns {{ cwd: string, cleanup(): void }}
  */
-export function makeTempRepo(prefix, spec = {}) {
-  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`)))
+export function makeTempRepo(prefix, spec = {}, opts = {}) {
+  const raw = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
+  // realpath=false（P7 图片预览）：local-file:// 协议白名单前缀取自 os.tmpdir() 词法形态
+  // （macOS /var → /private/var），realpath 后的 cwd 词法不命中前缀；保留词法临时路径
+  // 使图片走白名单通道（runtime file.read 侧经 canonicalizePath 归一不受影响）
+  const cwd = opts.realpath === false ? raw : fs.realpathSync(raw)
   for (const d of spec.dirs ?? []) fs.mkdirSync(path.join(cwd, d), { recursive: true })
   for (const [rel, content] of Object.entries(spec.files ?? {})) {
     fs.mkdirSync(path.dirname(path.join(cwd, rel)), { recursive: true })
@@ -184,6 +188,25 @@ export async function openPreviewByTreeClick(ui, relPath, expectContentTestid = 
   await ui.expectVisible(`testid=${expectContentTestid}`, { timeoutMs: 30_000 })
 }
 
+/** 等 detail-content 宽度稳定（drawer 开合宽度过渡结束后再量滚动/布局；条件轮询，非产品等待窗）。 */
+export async function waitDetailWidthStable(page, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs
+  let last = -1
+  let same = 0
+  for (;;) {
+    const w = await page.evaluate(() => document.querySelector('[data-testid="detail-content"]')?.getBoundingClientRect().width ?? -1)
+    if (w > 0 && Math.abs(w - last) < 0.5) {
+      same += 1
+      if (same >= 2) return w
+    } else {
+      same = 0
+    }
+    last = w
+    if (Date.now() >= deadline) throw new Error(`detail-content 宽度未在 ${timeoutMs}ms 内稳定（last=${last}）`)
+    await new Promise((r) => setTimeout(r, 50))
+  }
+}
+
 /** detail-content 容器滚动到 height 的 fraction 处，返回滚动后 scrollTop。 */
 export async function scrollDetailContent(page, fraction) {
   return page.evaluate((f) => {
@@ -221,7 +244,8 @@ export function dispatchWindowFocus(page) {
 
 /** 打开 composer 行首命令浮层并点击指定文本的候选项（slash / skill 路）。 */
 export async function pickCommandFromPopover(ui, query, itemText) {
-  await ui.type('role=textbox', query, { timeoutMs: 15_000 })
+  // 侧栏「文件」tab 的过滤 input 也是 implicit role=textbox；限定 composer 容器内定位
+  await ui.type('[data-testid="composer-box"] [role="textbox"]', query, { timeoutMs: 15_000 })
   await ui.click(`.pop-item:has-text("${itemText}")`, { timeoutMs: 15_000 })
 }
 

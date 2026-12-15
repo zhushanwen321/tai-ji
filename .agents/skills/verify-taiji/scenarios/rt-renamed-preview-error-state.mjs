@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { makeTempRepo, createSession, openFileTab, openPreviewByTreeClick, waitFileChanged } from './lib/rt-lib.mjs'
+import { makeTempRepo, createSession, openFileTab, expandDir, openPreviewByTreeClick, waitFileChanged } from './lib/rt-lib.mjs'
 
 export const meta = {
   id: 'rt-renamed-preview-error-state',
@@ -33,17 +33,19 @@ export async function run(ctx) {
     const ui = ctx.ui
     const page = await instance.page()
     await openFileTab(ui, label)
+    await ui.expectVisible('testid=file-tree-dir-docs', { timeoutMs: 30_000 })
+    await expandDir(ui, 'docs', 'file-tree-file-docs/moved.md')
     await openPreviewByTreeClick(ui, 'docs/moved.md')
     await ui.expectText('testid=detail-content', 'body here', { timeoutMs: 30_000 })
     const tabCountBefore = await page.locator('[data-testid="detail-tab"]').count()
     const tabPathBefore = await ui.attr('testid=detail-tab', 'data-path')
     await ev.shot(page, 'p5-before')
 
-    // 外部 mv 改名（旧路径消失；darwin 上该路径报 rename 事件）
+    // 外部 mv 改名（旧路径消失；darwin 上该路径报 rename 事件）；游标先于外部操作取
+    const evtCursor = protocol.events.length
     fs.renameSync(path.join(repo.cwd, 'docs/moved.md'), path.join(repo.cwd, 'docs/renamed.md'))
     ev.step({ step: 'p5.external-mv', channel: 'C', exitCode: 0, stats: { oldOnDisk: fs.existsSync(path.join(repo.cwd, 'docs/moved.md')), newOnDisk: fs.existsSync(path.join(repo.cwd, 'docs/renamed.md')) } })
 
-    const evtCursor = protocol.events.length
     await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'docs/moved.md'), evtCursor)
 
     // A：旧路径 tab 重读失败 → 显式错误态

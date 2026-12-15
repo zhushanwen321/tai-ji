@@ -102,6 +102,18 @@ export async function run(ctx) {
     let wsCursor = ws.cursor()
     let evtCursor = protocol.events.length
 
+    // 全程观测：重读期间任一 loading testid 进入 DOM 即置位（N-23 静默重读不得闪 loading）；
+    // 给正文根节点打标记（节点身份保持 = 不重挂）
+    await page.evaluate(() => {
+      window.__rtLoadingSeen = false
+      window.__rtLoadingObserver = new MutationObserver(() => {
+        if (document.querySelector('[data-testid="command-doc-loading"], [data-testid="plan-docs-loading"]')) window.__rtLoadingSeen = true
+      })
+      window.__rtLoadingObserver.observe(document.body, { childList: true, subtree: true })
+      const el = document.querySelector('[data-testid="command-doc-content"]')
+      if (el) el.dataset.rtMark = 'p6-doc-node'
+    })
+
     // 外部改写 SKILL.md（cwd 内 → watcher 事件）
     writeFile(repo.cwd, skillRel, SKILL_V1.replace('doc-v1-marker alpha', 'doc-v2-marker ALPHA-CHANGED'))
     ev.step({ step: 'p6.external-rewrite-skill', channel: 'C', exitCode: 0, stats: { onDisk: fs.readFileSync(path.join(repo.cwd, skillRel), 'utf8').includes('doc-v2-marker') } })
@@ -109,17 +121,21 @@ export async function run(ctx) {
 
     await ui.expectText('testid=command-doc-content', 'doc-v2-marker ALPHA-CHANGED', { timeoutMs: 30_000 })
     ev.assert('A: doc 正文就地更新为新内容', true, { channel: 'A', expected: 'doc-v2-marker', actual: '可见' })
-    ev.assert('A: doc 重读零 loading、零失败态（N-23：静默路径不清空正文）',
-      (await page.locator('[data-testid="command-doc-loading"]').count()) === 0 && (await page.locator('[data-testid="command-doc-load-failed"]').count()) === 0,
-      { channel: 'A', expected: '0 / 0', actual: `${await page.locator('[data-testid="command-doc-loading"]').count()} / ${await page.locator('[data-testid="command-doc-load-failed"]').count()}` })
-    ev.assert('A: doc tab 不重挂（command-doc-content 恒 1）', (await page.locator('testid=command-doc-content').count()) === 1, {
-      channel: 'A', expected: '1', actual: String(await page.locator('testid=command-doc-content').count()),
+    const docLoadingSeen = await page.evaluate(() => window.__rtLoadingSeen === true)
+    const docMarked = await page.evaluate(() => document.querySelector('[data-testid="command-doc-content"]')?.dataset?.rtMark === 'p6-doc-node')
+    ev.assert('A: doc 重读期间 command-doc-loading 从未出现（MutationObserver 全程观测）、零失败态（N-23：静默路径不清空正文）',
+      docLoadingSeen === false && (await page.locator('[data-testid="command-doc-loading"]').count()) === 0 && (await page.locator('[data-testid="command-doc-load-failed"]').count()) === 0,
+      { channel: 'A', expected: 'observer=false / 0 / 0', actual: `observer=${String(docLoadingSeen)} / ${await page.locator('[data-testid="command-doc-loading"]').count()} / ${await page.locator('[data-testid="command-doc-load-failed"]').count()}` })
+    ev.assert('A: doc tab 不重挂（command-doc-content 节点身份保持 + 恒 1）', docMarked && (await page.locator('[data-testid="command-doc-content"]').count()) === 1, {
+      channel: 'A', expected: '标记仍在 / 1', actual: `${String(docMarked)} / ${await page.locator('[data-testid="command-doc-content"]').count()}`,
     })
     await ev.shot(page, 'p6-doc-after')
 
     // B（doc）：重读带 ifNoneMatch、回执 etag 变化
-    const skillSends = ws.since(wsCursor).sentFrames('file.read').filter((f) => f.payload?.path === skillRel)
-    const skillRecvs = ws.since(wsCursor).receivedFrames('file.read:result').filter((f) => f.payload?.path === skillRel)
+    // 路径形态归一：CommandDocPanel 的 skillPath 来自 settings.skills.sourcePath（绝对路径）
+    const isSkillFrame = (f) => typeof f.payload?.path === 'string' && (f.payload.path === skillRel || f.payload.path.endsWith('/' + skillRel) || f.payload.path.endsWith('SKILL.md'))
+    const skillSends = ws.since(wsCursor).sentFrames('file.read').filter(isSkillFrame)
+    const skillRecvs = ws.since(wsCursor).receivedFrames('file.read:result').filter(isSkillFrame)
     ev.assert('B: doc 面重读带 ifNoneMatch、回执 etag 变化且 notModified 非真',
       skillSends.some((f) => typeof f.payload.ifNoneMatch === 'string' && f.payload.ifNoneMatch.length > 0) &&
       skillRecvs.some((f) => f.payload.notModified !== true && typeof f.payload.etag === 'string'),
@@ -127,7 +143,7 @@ export async function run(ctx) {
 
     // ── plan 段：faux 驱动 plan enter → bash 写产物 → register-doc ──
     const cur1 = protocol.events.length
-    await ui.type('role=textbox', 'drive plan docs for p6', { timeoutMs: 15_000 })
+    await ui.type('[data-testid="composer-box"] [role="textbox"]', 'drive plan docs for p6', { timeoutMs: 15_000 })
     await ui.press('Enter')
     await protocol.waitTurnEnd(sid, { since: cur1, timeoutMs: 120_000 })
     await ui.click('testid=drawer-tab-plan', { timeoutMs: 15_000 })
@@ -145,7 +161,12 @@ export async function run(ctx) {
     const planAbs = planCandidates[0]
     const planRel = path.relative(repo.cwd, planAbs)
 
-    // 外部改写 plan.md（plan tab 激活中）
+    // 外部改写 plan.md（plan tab 激活中）：重置观测位（plan tab 初次加载允许 loading）+ 打节点标记
+    await page.evaluate(() => {
+      window.__rtLoadingSeen = false
+      const el = document.querySelector('[data-testid="plan-docs-content"]')
+      if (el) el.dataset.rtMark = 'p6-plan-node'
+    })
     wsCursor = ws.cursor()
     evtCursor = protocol.events.length
     writeFile(repo.cwd, planRel, fs.readFileSync(planAbs, 'utf8').replace('plan-v1-marker bravo', 'plan-v2-marker BRAVO-CHANGED'))
@@ -154,8 +175,13 @@ export async function run(ctx) {
 
     await ui.expectText('testid=plan-docs-content', 'plan-v2-marker BRAVO-CHANGED', { timeoutMs: 30_000 })
     ev.assert('A: plan 正文就地更新为新内容', true, { channel: 'A', expected: 'plan-v2-marker', actual: '可见' })
-    ev.assert('A: plan 重读零 loading、零失败态', (await page.locator('[data-testid="plan-docs-loading"]').count()) === 0 && (await page.locator('[data-testid="plan-docs-error"]').count()) === 0, {
-      channel: 'A', expected: '0 / 0', actual: `${await page.locator('[data-testid="plan-docs-loading"]').count()} / ${await page.locator('[data-testid="plan-docs-error"]').count()}`,
+    const planLoadingSeen = await page.evaluate(() => window.__rtLoadingSeen === true)
+    const planMarked = await page.evaluate(() => document.querySelector('[data-testid="plan-docs-content"]')?.dataset?.rtMark === 'p6-plan-node')
+    ev.assert('A: plan 重读期间 plan-docs-loading 从未出现（MutationObserver 全程观测）、零失败态',
+      planLoadingSeen === false && (await page.locator('[data-testid="plan-docs-loading"]').count()) === 0 && (await page.locator('[data-testid="plan-docs-error"]').count()) === 0,
+      { channel: 'A', expected: 'observer=false / 0 / 0', actual: `observer=${String(planLoadingSeen)} / ${await page.locator('[data-testid="plan-docs-loading"]').count()} / ${await page.locator('[data-testid="plan-docs-error"]').count()}` })
+    ev.assert('A: plan tab 不重挂（plan-docs-content 节点身份保持 + 恒 1）', planMarked && (await page.locator('[data-testid="plan-docs-content"]').count()) === 1, {
+      channel: 'A', expected: '标记仍在 / 1', actual: `${String(planMarked)} / ${await page.locator('[data-testid="plan-docs-content"]').count()}`,
     })
     await ev.shot(page, 'p6-plan-after')
 

@@ -12,8 +12,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  makeTempRepo, createSession, openFileTab, openPreviewByTreeClick, scrollDetailContent, readDetailScroll,
-  watchWsFrames, waitFileChanged, writeFile,
+  makeTempRepo, createSession, openFileTab, expandDir, openPreviewByTreeClick, scrollDetailContent, readDetailScroll,
+  waitDetailWidthStable, watchWsFrames, waitFileChanged, writeFile,
 } from './lib/rt-lib.mjs'
 
 export const meta = {
@@ -36,7 +36,7 @@ export const meta = {
 
 export async function run(ctx) {
   const { instance, ev, log } = ctx
-  const body = [
+  const lines = [
     '# rt p1 notes',
     '',
     'line-one alpha',
@@ -60,7 +60,10 @@ export async function run(ctx) {
     'line-nineteen sierra',
     'line-twenty tango',
     '',
-  ].join('\n')
+  ]
+  // 足量追加行使抽屉宽度过渡结束（50%）后内容仍可滚动——scrollTop 断言前提
+  for (let i = 21; i <= 90; i += 1) lines.push(`line-${i} filler content`)
+  const body = lines.join('\n') + '\n'
   const repo = makeTempRepo('rt-p1', { files: { 'README.md': '# rt\n', 'docs/notes.md': body } })
   const uncovered = []
   const gotchas = []
@@ -73,14 +76,20 @@ export async function run(ctx) {
     const ui = ctx.ui
     const page = await instance.page()
     await openFileTab(ui, label)
+    await ui.expectVisible('testid=file-tree-dir-docs', { timeoutMs: 30_000 })
+    await expandDir(ui, 'docs', 'file-tree-file-docs/notes.md')
     await openPreviewByTreeClick(ui, 'docs/notes.md')
     await ui.expectVisible('testid=detail-markdown', { timeoutMs: 30_000 })
     await ui.expectText('testid=detail-content', 'line-one alpha', { timeoutMs: 10_000 })
+    await waitDetailWidthStable(page)
 
     const tabCountBefore = await page.locator('[data-testid="detail-tab"]').count()
     const tabPathBefore = await ui.attr('testid=detail-tab', 'data-path')
     const scrollTopBefore = await scrollDetailContent(page, 0.5)
     await ev.shot(page, 'p1-before')
+    ev.assert('A: 初始内容可滚动（scrollTop > 0，滚动保持断言有效）', scrollTopBefore > 0, {
+      channel: 'A', expected: '> 0', actual: String(scrollTopBefore),
+    })
     ev.assert('A: 打开即 preview 模式（detail-markdown 在场、detail-diff 不在场）、单 tab', tabCountBefore === 1 && (await page.locator('[data-testid="detail-diff"]').count()) === 0, {
       channel: 'A', expected: 'tab=1 diff=0', actual: `tab=${tabCountBefore} diff=${await page.locator('[data-testid="detail-diff"]').count()}`,
     })

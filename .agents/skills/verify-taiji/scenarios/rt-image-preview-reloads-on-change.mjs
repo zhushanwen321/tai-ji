@@ -10,7 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  makeTempRepo, createSession, openFileTab, openPreviewByTreeClick, watchWsFrames, waitFileChanged, expectImageLoaded, writeFile,
+  makeTempRepo, createSession, openFileTab, expandDir, openPreviewByTreeClick, watchWsFrames, waitFileChanged, expectImageLoaded, writeFile, git,
 } from './lib/rt-lib.mjs'
 
 /** 1x1 红色 PNG（base64）。 */
@@ -41,8 +41,12 @@ export async function run(ctx) {
   const { instance, ev, log } = ctx
   const pngA = Buffer.from(PNG_A, 'base64')
   const pngB = Buffer.from(PNG_B, 'base64')
-  const repo = makeTempRepo('rt-p7', { files: { 'README.md': '# rt\n' }, dirs: ['assets'] })
+  const repo = makeTempRepo('rt-p7', { files: { 'README.md': '# rt\n' }, dirs: ['assets'] }, { realpath: false })
   fs.writeFileSync(path.join(repo.cwd, 'assets/shot.png'), pngA)
+  // 初始图片须为已跟踪干净文件（未跟踪文件 gitOverlay 判为改动 → startLoad 默认 diff 模式；
+  // 初始入仓后 clean → 直接 preview image 模式；后续覆盖写只影响文件内容不切视图模式）
+  git(repo.cwd, ['add', '-A'])
+  git(repo.cwd, ['-c', 'user.name=rt-verify', '-c', 'user.email=rt-verify@local', 'commit', '-qm', 'add shot'])
   const uncovered = []
   const gotchas = []
   try {
@@ -52,6 +56,8 @@ export async function run(ctx) {
     const ui = ctx.ui
     const page = await instance.page()
     await openFileTab(ui, label)
+    await ui.expectVisible('testid=file-tree-dir-assets', { timeoutMs: 30_000 })
+    await expandDir(ui, 'assets', 'file-tree-file-assets/shot.png')
     await openPreviewByTreeClick(ui, 'assets/shot.png', 'detail-image')
 
     // 初始加载完成：img 在场且已解码，src 带 ?v=<etag>（E5 回执经同一 file.read）

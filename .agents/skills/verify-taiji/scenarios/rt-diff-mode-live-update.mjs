@@ -11,7 +11,7 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { makeTempRepo, createSession, openFileTab, openPreviewByTreeClick, watchWsFrames, waitFileChanged, writeFile } from './lib/rt-lib.mjs'
+import { makeTempRepo, createSession, openFileTab, expandDir, openPreviewByTreeClick, watchWsFrames, waitFileChanged, writeFile } from './lib/rt-lib.mjs'
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }).trim()
@@ -54,6 +54,8 @@ export async function run(ctx) {
     const ui = ctx.ui
     const page = await instance.page()
     await openFileTab(ui, label)
+    await ui.expectVisible('testid=file-tree-dir-src', { timeoutMs: 30_000 })
+    await expandDir(ui, 'src', 'file-tree-file-src/index.ts')
     // 有改动的文件 → startLoad 按 gitOverlay 判定默认 diff
     await openPreviewByTreeClick(ui, 'src/index.ts', 'detail-content')
     await ui.expectVisible('testid=detail-diff', { timeoutMs: 30_000 })
