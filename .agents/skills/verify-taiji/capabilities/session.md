@@ -256,6 +256,73 @@ const { groups, archiveCount } = await p.call('config.sessions', {}, { replyType
 
 ---
 
+## session.summary · 会话摘要增量通道（upsert / removed 帧，E 程序）
+
+- **通道**：B（`session.summary` upsert 帧 + `session.removed` 结构移除帧，broker.broadcast
+  全局通道）——**不经 message-bus**（无 seq / 无 ring / 无 stateSnapshot 回放；
+  `scripts/check-summary-channel.mjs` 静态防线）
+- **前置**：`requires` = none；依赖 `env.ready` `protocol.rpc` `session.list`（快照基线）
+- **用于**：`mobile-session-summary-list`（T14：列表四态点亮 + 帧取证）、
+  `mobile-disconnect-reconnect`（T15 重连收敛面）
+
+### 入口（用户 POV / 协议 / 副作用点）
+
+- **用户 POV**：侧栏/移动列表页的实时点亮——运行中（subagent/workflow 计数 pill）、
+  待回答（form 挂起「待回答」pill）、终态翻转（done/stopped/error），不点开会话即正确。
+- **协议**：`session.summary` payload `{ sessionId, session: SessionSummary, archiveCount? }`；
+  `session.removed` payload `{ sessionId, reason, archiveCount? }`（reason 封闭枚举
+  `deleted/deleteByCwd/archived/purged`）。wire SSOT = `packages/shared/src/protocol.ts`。
+- **副作用点**：无写副作用；触发点 = runtime `SessionSummaryPublisher`
+  （`packages/runtime/src/services/session/session-summary-publisher.ts`）19 触发点全量
+  增量边沿（turn 终态 / git / 归档 / pendingUi 四口 / 结构移除族），逐字段 diff 命中才发帧。
+
+### 驱动
+
+帧面取证（scenario 首选，WS 抓帧）：
+
+```js
+// 连接后记帧；触发边沿（发消息 / 建子代理 / 表单挂起 / 应答）后核对 upsert 帧列
+const frames = recorded.filter((m) => m.type === 'session.summary')
+expect(frames.every((m) => m.payload.session.sessionId != null)).toBe(true)
+```
+
+UI 断言（移动列表页）：列表行 pill 随 turn 边沿点亮/熄灭；form 挂起后「待回答」pill 出现，
+应答后熄灭（respond 摘除边沿——pendingUi 四口挂钩，见 Gotchas 4）。
+
+### 断言（期望终态 / 失败信号）
+
+- 期望：边沿后目标 sid 的 upsert 帧字段与 `config.sessions` 快照同源一致（帧即增量快照）；
+  内容无变化的边沿零帧（diff 门）；帧体积小（T14 实测 25 帧 max 690B ≤ 1.2KB 档）。
+- 失败信号：列表状态与事实漂移（点亮不灭 / 终态不翻转）且重连 + 快照拉取后仍不一致
+  （短暂漂移重连自愈 = 丢帧，常态漂移 = 通道缺陷）；窗口内出现 `config.sessions` **推送**帧
+  （整表广播已退役，出现 = 广播面回归，本地 `node scripts/check-summary-channel.mjs` 复现）。
+
+### 证据（A/B/C 各抓什么）
+
+- B：`session.summary` / `session.removed` 帧原文序列（含 archiveCount 伴随元数据）；
+  `session.removed` reason 与动作对账（archive 动作 → reason='archived'）。
+- A：移动列表页四态 pill 截图（边沿前后各一张）。
+- C：无（纯通道帧，无磁盘新事实）。
+
+### 证不了
+
+- 帧序在多客户端间的全局全序（无 seq，通道不承诺跨帧有序对账语义）。
+
+### Gotchas
+
+1. **帧无 seq 不入 ring**：断连重连不回放历史帧，丢帧收敛 = 重连 + `config.sessions`
+   拉取快照（ADR-0097 拉为主）。帧取证必须连着 WS 现场抓，不能重连后「补抓」。
+2. **diff 空 = 零帧是设计语义**：断言「某边沿必须收到帧」只在验证边沿接线时成立；
+   内容无变化的重复边沿（如同请求重复帧）零帧是正确行为，不是丢帧。
+3. **进程重启后首批边沿 = 全表 N 帧**（diff 缓存即空，重启即首刷重发，幂等无害）——
+   帧数预算断言要在热进程上做，冷启动首刷会把「帧数 ≤N」打爆。
+4. **pendingUi 四口挂钩（N2）**：登记 / 应答（respond 摘除）/ 失效 / 会话清理四边沿各发一帧
+   计数回落 upsert；应答口走 `server.clearExtensionTimeout` 单点（直调 mgr.removeRequest
+   绕过挂钩 = 「待回答」不熄灭缺陷形态，MF-1 修复锚）。runtime 侧四口挂钩单测 =
+   `server-pending-ui-summary-notify.test.ts`。
+
+---
+
 ## session.switch · 切换活跃会话
 
 - **通道**：B（RPC + 后续 `session.history` / 订阅）+ A（`panel-session-label` / 对话流替换）
