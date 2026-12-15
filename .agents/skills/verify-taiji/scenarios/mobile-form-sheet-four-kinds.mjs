@@ -149,28 +149,39 @@ export async function run(ctx) {
     })
     await clickTestid(shell, 'form-sheet-dialog-ok')
 
-    // 表单节呈现 + 提交门（未答完禁用）
+    // 表单节呈现 + stepper 分步门（未答完 next 禁用；[判据漂移修复 2026-12-15] 表单已重构为
+    // 一题一屏 stepper（e52ee8d2a）：同屏只有当前题 form-sheet-question-${activeIdx}，
+    // 下一题经 form-sheet-next 前进；旧「双题同屏 + 提交未答完禁用」形态不可达）
     const formShown = await pollVisible(shell, 'form-sheet-form-section', { timeoutMs: 60_000 })
     ev.assert('A: 审批放行后 ask_user 表单在 FormSheet form 节呈现（C4 通道分流）', formShown, {
       channel: 'A', expected: 'form-sheet-form-section 可见', actual: formShown ? '可见' : '60s 未现',
     })
     const q0 = await pollVisible(shell, 'form-sheet-question-0', { timeoutMs: 10_000 })
-    const q1 = await pollVisible(shell, 'form-sheet-question-1', { timeoutMs: 10_000 })
-    ev.assert('A: 两题堆叠单列呈现（form-sheet-question-0/1）', q0 && q1, {
-      channel: 'A', expected: '双题节均在', actual: `q0=${q0} q1=${q1}`,
+    const progress = await pollVisible(shell, 'form-sheet-progress', { timeoutMs: 5_000 })
+    const q1Early = await isVisible(shell, 'form-sheet-question-1')
+    ev.assert('A: stepper 形态——题 0 呈现 + 分段进度条在场 + 题 1 不同屏（一题一屏）', q0 && progress && !q1Early, {
+      channel: 'A', expected: 'q0 在 ∧ progress 在 ∧ q1 不在同屏', actual: `q0=${q0} progress=${progress} q1Early=${q1Early}`,
     })
-    const submitDisabledBefore = await isButtonDisabled(shell, 'form-sheet-form-submit')
-    ev.assert('A: 未答完提交禁用（allAnswered 门）', submitDisabledBefore === true, {
-      channel: 'A', expected: 'form-sheet-form-submit disabled', actual: `disabled=${String(submitDisabledBefore)}`,
+    const nextDisabledBefore = await isButtonDisabled(shell, 'form-sheet-next')
+    ev.assert('A: 未答当前题 next 禁用（stepper 分步门，语义等价旧提交门）', nextDisabledBefore === true, {
+      channel: 'A', expected: 'form-sheet-next disabled', actual: `disabled=${String(nextDisabledBefore)}`,
     })
     await ev.shot(shell.page, 'a6-form-pending')
 
-    // 答 Q1（单选 Postgres）+ Q2（多选：指标 + 追踪）→ 提交可点 → 提交
+    // 答 Q1（单选 Postgres）→ 单选题点选自动前进（[现行形态] stepper hint「点选后自动进入
+    // 下一题」，无 next 按钮过渡）→ 题 2（多选：指标 + 追踪）→ 提交可点 → 提交
     await clickTestid(shell, 'form-sheet-option-Postgres')
+    const q1 = await pollVisible(shell, 'form-sheet-question-1', { timeoutMs: 10_000 })
+    ev.assert('A: 单选题点选自动前进（题 2 多选呈现，无需 next 过渡）', q1, {
+      channel: 'A', expected: 'form-sheet-question-1 可见', actual: q1 ? '可见' : '10s 未现',
+    })
     await clickTestid(shell, 'form-sheet-option-指标')
     await clickTestid(shell, 'form-sheet-option-追踪')
-    const submitEnabled = await pollFor(async () => !(await isButtonDisabled(shell, 'form-sheet-form-submit')), { timeoutMs: 10_000 })
-    ev.assert('A: 两题答完提交可点', submitEnabled === true, {
+    const submitEnabled = await pollFor(async () => {
+      const disabled = await isButtonDisabled(shell, 'form-sheet-form-submit')
+      return disabled === false
+    }, { timeoutMs: 10_000 })
+    ev.assert('A: 两题答完（allAnswered）提交可点', submitEnabled === true, {
       channel: 'A', expected: 'form-sheet-form-submit enabled', actual: submitEnabled ? 'enabled' : '10s 后仍禁用',
     })
     await clickTestid(shell, 'form-sheet-form-submit')

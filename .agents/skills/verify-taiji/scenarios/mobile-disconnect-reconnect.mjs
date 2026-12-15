@@ -1,46 +1,42 @@
 /**
- * mobile-disconnect-reconnect —— 移动壳断线与重连预算（remote-use-mobile-v2 §8.2 场景 V10；
- * A10；session-summary-channel T15 扩展段：R0 offline / R2 1006 / R3 1008）。
+ * mobile-disconnect-reconnect —— 移动壳断线与恢复（remote-use-mobile-v2 §8.2 场景 V10；
+ * A10；session-summary-channel T15 扩展段：R0 offline / R1 1001 / R2 1006 / R3 1008）。
  *
- * 五段结构（close code 分流为主线）：
+ * **现行契约基线（ADR-0190，2026-11-04）**：ws-client onclose 一律置 failed 终态，
+ * **壳无自动重连**（旧「断线条 + 60s 重连预算」行为已退役）——恢复 = 用户在 failed 页
+ * 点 shell-failed-retry（重试编排：reset 抑制位 → disconnect → 重走连接编排）。
+ * [判据漂移重写 2026-12-15] 旧剧本断言按自动重连契约写（断线条呈现/视图不卸载/草稿保留），
+ * 首跑实测 close 1001 后直接落 failed 全屏——本版按现行契约重写：close code 分流以
+ * **failed 页提示行文案**承载（failedHintI18nKey 按 getLastCloseCode 分流）。
+ *
+ * 四段结构（close code 分流为主线）：
  *   R0 offline→online（context.setOffline 网络仿真，探测先行分流断言链）；
- *   第一段 SIGTERM 优雅关停（close 1001）→ 断线条 restarting 文案 → 视图/草稿/滚动不卸载
- *     → supervisor 自动重启 → 列表/历史收敛；
- *   R2 SIGKILL 异常死亡（close 1006，无优雅 close 帧）→ 断线条 reconnecting 文案 →
- *     崩溃重启恢复（与第一段对照成 close code 分流双证）；
- *   R3 token 轮换（auth 拒绝 close 1008）→ failed/token-input 双落点事实分支 →
- *     shell-failed-retry 点击恢复或手输凭据恢复（真实用户路径：桌面端重新扫码）；
- *   第二段 预算耗尽：连杀耗尽 supervisor 重启配额 → 服务不再回来 → 壳重连预算 60s
- *     耗尽 → failed 进连接页 + 可行动指引。
+ *   R1 SIGTERM 优雅关停（close 1001）→ failed 页 + failedRestarting 文案「桌面端正在
+ *     重启，稍候重试」→ supervisor 自动重启 → 点 shell-failed-retry → 恢复 → 列表/历史收敛；
+ *   R2 SIGKILL 异常死亡（close 1006，无优雅 close 帧）→ failed 页 + 通用指引「请刷新页面
+ *     重试」→ 与 R1 成 close code 分流对照；含「runtime 未回时点重试保持 failed（不假成功）」
+ *     + runtime 回来后重试恢复；
+ *   R3 token 轮换（auth 拒绝 close 1008）→ failedHostClosed 文案或凭据重摄先行落
+ *     token-input（真机事实分支）→ shell-failed-retry / 手输凭据恢复。
  *
  * 断线模拟形态（机制说明，非产品行为）：runtime 进程以 SIGTERM/SIGKILL 精确杀死（PID 取
  * <dataDir>/runtime-instance.json——runtime 自登记契约，shared/runtime-instance.ts）。
  * Electron main 的 runtime-supervisor 有崩溃自动重启（restart-policy 退避 1-16s，
  * MAX_RESTARTS=5），重启走 findAvailablePort（端口段起点探测，旧端口已释放 → 复得同
- * 端口）→ 移动壳 ws-client 自动重连成功。SIGTERM 走 graceful shutdown 链 →
- * connection-manager.stop() 对全部存量连接 close(1001,'Server shutting down')；SIGKILL
- * 无优雅链 → Chromium abnormal closure（close 1006）——杀法差异即 close code 分流变量。
+ * 端口）。SIGTERM 走 graceful shutdown 链 → connection-manager.stop() 对全部存量连接
+ * close(1001,'Server shutting down')；SIGKILL 无优雅链 → Chromium abnormal closure
+ * （close 1006）——杀法差异即 close code 分流变量。
  *
- * 预算耗尽段：ws-client 重连总时长上限 60s 为模块硬编码常量（packages/core/src/
- * transport/ws-client.ts MAX_RECONNECT_DURATION_MS = 60_000，无 env 覆盖点——已核实），
- * 无法缩短。为制造「服务长期不在」，连杀 runtime 耗尽 supervisor 重启配额
- * （MAX_RESTARTS=5，前面段落已消耗部分配额，连杀至「无新实例登记」即 break）：配额尽后
- * 死亡不再重启，壳侧重连预算 60s 耗尽 → failed 终态。全程产品机制（占端口方案在 macOS
- * 原理性不可行已实测弃用：SO_REUSEADDR 双方重叠 bind 合法、连接归后绑者）。
- *
- * 断言（§8.2 V10 + T15 扩展，逐条对应）：
- *   ① close code 分流文案三态：1001→restarting「服务重启中」/ 1006→reconnecting「连接已断
- *      开，正在重连」/ 1008→failed 页「主机已关闭远程访问或凭据失效」（或凭据重摄先行落
- *      token-input——真机事实分支如实断言，failed 分支单测背书）；
- *   ② 断线期间视图不卸载（chat-screen 保持）+ 草稿保留 + 滚动位置保持；
- *   ③ 恢复收敛：断线条消失 + 会话列表回到（runtime 重启后 config.sessions 重扫）
- *      + 历史回到（refreshHistory 重拉，消息文本在流；offline 段含窗口内边照轮收敛）；
- *   ④ shell-failed-retry 点击恢复（failed 落点分支）或 token-input 手输凭据恢复；
- *   ⑤ 预算耗尽：failed 进连接页（connect-screen + shell-failed-screen）+ 指引文案
- *      （「连接失败」+「请刷新页面重试…」）。
+ * 断言（V10 现行契约 + T15 扩展，逐条对应）：
+ *   ① close code 分流文案：1001→failedRestarting / 1006→通用 connectionFailedHint /
+ *      1008→failedHostClosed（或凭据重摄先行落 token-input——真机事实分支如实断言）；
+ *   ② failed 页 shell-failed-retry：runtime 未回时点击保持 failed（不假成功）；回来后
+ *      点击恢复（路由视图回归 + 列表收敛 + 历史收敛）；
+ *   ③ R0 offline 段：fetch 层阻断事实 + WS 切断探测（切不断则如实降级登记）。
  */
 import { execSync } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 
 import {
@@ -50,7 +46,6 @@ import {
   openSessionInShell,
   probeShellServing,
   resolveMobileDist,
-  shellComposerInput,
   waitForShellConnected,
   waitForTestidVisible,
 } from './lib/mobile-shell-helper.mjs'
@@ -64,10 +59,9 @@ const OFFLINE_EDGE_MARKER = 'ACK-OFFLINE-EDGE'
 const DRAFT_TEXT = 'draft-keep-me-through-reconnect'
 /** 滚动就位目标（mobile-message-stream scrollTop）。 */
 const SCROLL_TARGET = 120
-/** close code 分流文案锚（zh-CN mobile.restarting / mobile.reconnecting；SSOT = locales 双侧文件）。 */
-const BANNER_RESTARTING_TEXT = '服务重启中'
-const BANNER_RECONNECTING_TEXT = '连接已断开，正在重连'
-/** failed 页 1008 分流文案（mobile.failedHostClosed）。 */
+/** close code 分流文案锚（zh-CN；SSOT = locales 双侧文件 mobile.failedRestarting / mobile.connectionFailedHint / mobile.failedHostClosed）。 */
+const FAILED_RESTARTING_TEXT = '桌面端正在重启，稍候重试'
+const FAILED_GENERIC_HINT_TEXT = '请刷新页面重试'
 const FAILED_HOST_CLOSED_TEXT = '主机已关闭远程访问或凭据失效'
 
 export const meta = {
@@ -95,17 +89,15 @@ export const meta = {
     },
   },
   provable: [
-    'A：SIGTERM 优雅关停（close 1001）断线条呈现且文案分流为 restarting「服务重启中」',
-    'A：SIGKILL 异常死亡（close 1006）断线条文案分流为 reconnecting「连接已断开，正在重连」',
-    'A：断线期间 chat-screen 不卸载 + Composer 草稿原值保留 + 滚动位置保持（1001 段）',
-    'A：runtime 回来后断线条消失 + 列表收敛（会话行在）+ 历史收敛（轮次文本在流）',
-    'A：offline 段按探测事实分流：WS 被切断 → 断线条 + 窗口内边照轮 + online 后快照收敛；WS 切不断（工具限制）→ fetch 层阻断事实 + 降级登记',
+    'A：SIGTERM 优雅关停（close 1001）→ failed 页落地 + 提示行分流「桌面端正在重启，稍候重试」（failedRestarting）',
+    'A：SIGKILL 异常死亡（close 1006）→ failed 页 + 通用指引「请刷新页面重试」——与 1001 段成 close code 分流对照',
+    'A：failed-retry 双面：runtime 未回时点击保持 failed（不假成功）→ 回来后点击恢复（路由视图回归 + 列表收敛 + 历史收敛）',
+    'A：offline 段按探测事实分流：WS 被切断 → 恢复出口收敛断言；WS 切不断（工具限制）→ fetch 层阻断事实 + 降级登记',
     'A：token 轮换（auth 拒绝 close 1008）→ failed 页 failedHostClosed 文案分流 + shell-failed-retry 点击恢复；或凭据重摄先行落 token-input（真机事实分支，如实断言）',
-    'A：服务不再回来 >60s → failed 进连接页 + 「连接失败」指引文案（以耗尽 supervisor 重启配额模拟，60s 预算硬编码）',
   ],
   notProvable: [
-    '真实网络层断开（Wi-Fi 关断/防火墙）——SIGKILL/SIGTERM 段以「runtime 不再回来/异常死亡」机制等价模拟；offline 段若探测证实 CDP 仿真切不断已建立 WS，则该工具限制如实登记（e2e-map S6 同款）',
-    '重连预算的精确秒数（60s 常量不可 env 化；断言只证「断线条长时间呈现后才落 failed」的事实序列）',
+    '真实网络层断开（Wi-Fi 关断/防火墙）——SIGKILL/SIGTERM 段以「runtime 异常死亡」机制等价模拟；offline 段若探测证实 CDP 仿真切不断已建立 WS，则该工具限制如实登记（e2e-map S6 同款）',
+    '[ADR-0190 契约退役]「断线条呈现 / 视图不卸载 / 草稿跨断线保留 / 滚动位置保持 / 60s 重连预算耗尽」为旧自动重连契约行为——现行壳 close 即 failed 终态（无自动重连），旧形态不可达；草稿持久化未实现（InputOverlay 内存态，failed 接管卸载后丢失属现行契约）',
     '1008 落 failed 的文案分流真机可达性——若 auth 拒绝被凭据重摄链先拦（token-input 视图），failed 页 1008 分流由 connect-screen 单测背书（failed 分支渲染 + 提示行分流），真机只断言实际落点',
   ],
 }
@@ -118,10 +110,6 @@ function readRuntimeInstance(dataDir) {
     throw new Error(`runtime-instance.json 形态异常：${JSON.stringify(rec).slice(0, 200)}`)
   }
   return { pid: rec.pid, port: rec.port }
-}
-
-function readRuntimeStartedAt(dataDir) {
-  return JSON.parse(fs.readFileSync(path.join(dataDir, 'runtime-instance.json'), 'utf8')).startedAt ?? ''
 }
 
 /** 等 supervisor 重启的新 runtime 登记出现（pid 与上次被杀者不同）。超时返回 null。 */
@@ -145,6 +133,27 @@ function isAlive(pid) {
     return true
   } catch {
     return false
+  }
+}
+
+/** 等新 runtime 的 HTTP 服务真正就绪（GET /health 200——runtime-instance.json 登记早于 WS 监听，retry 点击前置）。 */
+async function waitForRuntimeHttpReady(port, { timeoutMs = 30_000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const ok = await new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 2_000 }, (res) => {
+        res.resume()
+        resolve(res.statusCode === 200)
+      })
+      req.on('error', () => resolve(false))
+      req.on('timeout', () => {
+        req.destroy()
+        resolve(false)
+      })
+    })
+    if (ok) return true
+    if (Date.now() >= deadline) return false
+    await new Promise((r) => setTimeout(r, 400))
   }
 }
 
@@ -200,6 +209,30 @@ async function waitForSessionRow(page, sessionId, { timeoutMs = 30_000 } = {}) {
   } catch {
     return false
   }
+}
+
+/** 等内联预览条文本包含目标串（docked overlay 草稿形态读侧；超时返回 false）。 */
+async function pollPreviewContains(page, needle, { timeoutMs = 10_000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const text = await page
+      .locator('[data-testid="mobile-composer-preview"]')
+      .first()
+      .innerText()
+      .catch(() => '')
+    if (text.includes(needle)) return true
+    if (Date.now() >= deadline) return false
+    await new Promise((r) => setTimeout(r, 250))
+  }
+}
+
+/** 桌面端代点 runtime-retry-btn（ADR-0190：无自动重启，恢复 = 用户手动重试；剧本代点 = 真实用户路径的脚本化，chat-log-reconnect-restart 先例）。 */
+async function retryRuntimeViaDesktop(instance, ev, { timeoutMs = 60_000 } = {}) {
+  const desktop = await instance.page()
+  const btn = desktop.locator('[data-testid="runtime-retry-btn"]').first()
+  await btn.waitFor({ state: 'visible', timeout: timeoutMs })
+  await btn.click()
+  ev.step({ step: 'desktop.retryRuntime', channel: 'C', exitCode: 0, stats: {} })
 }
 
 export async function run(ctx) {
@@ -272,17 +305,30 @@ export async function run(ctx) {
       }, SCROLL_TARGET)
     }
     const scrolledTo = await stream.evaluate((el) => el.scrollTop)
-    // 草稿就位
-    const input = shellComposerInput(shell.page)
-    await input.waitFor({ state: 'visible', timeout: 15_000 })
-    await input.click()
-    await input.pressSequentially(DRAFT_TEXT, { delay: 10 })
-    const draftIn = (await input.innerText()).includes(DRAFT_TEXT)
+    // 草稿就位（docked overlay 形态 [判据漂移修复 2026-12-15]：Composer 输入区已重构为
+    // 「内联预览开浮层」——直接 contenteditable 输入位已删；新路径 = 点预览开 InputOverlay
+    // → 浮层编辑器输入 → Esc 收起，草稿保留在预览条 mobile-composer-preview）
+    await shell.page.locator('[data-testid="mobile-composer-preview"]').first().click()
+    const editor = shell.page.locator('[data-testid="mobile-input-overlay-editor"]').first()
+    await editor.waitFor({ state: 'visible', timeout: 15_000 })
+    await editor.click()
+    await shell.page.keyboard.type(DRAFT_TEXT, { delay: 10 })
+    await shell.page.keyboard.press('Escape')
+    const preview = shell.page.locator('[data-testid="mobile-composer-preview"]').first()
+    const draftIn = await pollPreviewContains(shell.page, DRAFT_TEXT)
     ev.assert('A: 基线就位（滚动 + 草稿）', scrolledTo === SCROLL_TARGET && draftIn, {
       channel: 'A',
-      expected: `scrollTop=${SCROLL_TARGET} 且草稿在输入框`,
-      actual: `scrollTop=${scrolledTo} draft=${draftIn}`,
+      expected: `scrollTop=${SCROLL_TARGET} 且草稿在预览条`,
+      actual: `scrollTop=${scrolledTo} draft=${draftIn ? '在' : '未现（见 preview 文本附件）'}`,
     })
+    if (!draftIn) {
+      const previewText = await shell.page
+        .locator('[data-testid="mobile-composer-preview"]')
+        .first()
+        .innerText()
+        .catch(() => '')
+      ev.attach('a10-preview-text', previewText.slice(0, 120))
+    }
     await ev.shot(shell.page, 'a10-baseline')
 
     // ── 段 R0：offline→online（context.setOffline 网络仿真）。探测先行：既有登记
@@ -330,92 +376,102 @@ export async function run(ctx) {
       await shell.context.setOffline(false)
     }
 
-    // ── 第一段：杀 runtime（SIGTERM 优雅关停 → close 1001）→ 断线条 + 不卸载 → 自动重启恢复 ──
-    const kill1 = sigtermRuntime(ev, ctx.dataDir)
-    const bannerShown = await waitForTestidVisible(shell.page, 'shell-reconnecting-banner', { timeoutMs: 20_000 })
-    const bannerText = bannerShown
-      ? await shell.page.locator('[data-testid="shell-reconnecting-banner"]').first().innerText()
-      : ''
-    ev.assert('A: 断线条呈现（shell-reconnecting-banner）', bannerShown, {
-      channel: 'A', expected: '断线条可见', actual: bannerShown ? `可见，文案「${bannerText.trim()}」` : '20s 内未出现',
-    })
-    // close 1001 分流（SIGTERM 优雅关停 → connection-manager stop 广播 Going Away）：
-    // 文案应落 restarting「服务重启中」而非通用 reconnecting（D8 文案区分，ws-client onclose 读码）
-    ev.assert('A: close 1001 分流——断线条文案为 restarting「服务重启中」（计划内关停）', bannerText.includes(BANNER_RESTARTING_TEXT), {
-      channel: 'A', expected: `含「${BANNER_RESTARTING_TEXT}」`, actual: `文案「${bannerText.trim()}」`,
-    })
-    ev.step({
-      step: 'banner.copy',
-      channel: 'A',
-      exitCode: bannerText.includes(BANNER_RESTARTING_TEXT) ? 0 : 1,
-      stats: { text: bannerText.trim(), isRestarting: bannerText.includes('重启'), isReconnecting: bannerText.includes('重连') },
-    })
-
-    // 断线期间：视图不卸载 + 草稿保留 + 滚动保持
-    const chatAlive = await shell.page
-      .locator('[data-testid="chat-screen"]')
-      .first()
-      .isVisible()
-      .catch(() => false)
-    const draftKept = (await input.innerText().catch(() => '')).includes(DRAFT_TEXT)
-    const scrollKept = overflow > 200 ? (await stream.evaluate((el) => el.scrollTop)) === SCROLL_TARGET : null
-    ev.assert('A: 断线期间视图不卸载（chat-screen 保持）', chatAlive, {
-      channel: 'A', expected: 'chat-screen 可见', actual: chatAlive ? '可见' : '已卸载',
-    })
-    ev.assert('A: 断线期间草稿保留', draftKept, {
-      channel: 'A', expected: DRAFT_TEXT, actual: draftKept ? '原值保留' : '草稿丢失',
-    })
-    if (scrollKept !== null) {
-      ev.assert('A: 断线期间滚动位置保持', scrollKept, {
-        channel: 'A', expected: `scrollTop=${SCROLL_TARGET}`, actual: `scrollTop=${await stream.evaluate((el) => el.scrollTop)}`,
+    // ── 段 R1：SIGTERM 优雅关停（close 1001）→ failed 页 + failedRestarting 文案 →
+    //    supervisor 重启 → shell-failed-retry 点击恢复 → 列表/历史收敛。
+    //    [现行契约 ADR-0190] ws-client onclose 一律置 failed（无自动重连）——旧「断线条 +
+    //    视图不卸载」断言形态已随契约退役；close code 分流以 failed 页提示行承载。
+    {
+      const kill1 = sigtermRuntime(ev, ctx.dataDir)
+      const failed1 = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 30_000 })
+      const hint1 = failed1 ? await waitForTextVisible(shell.page, FAILED_RESTARTING_TEXT, { timeoutMs: 5_000 }) : false
+      ev.attach('a10-r1-hint', failed1 ? await shell.page.locator('[data-testid="shell-failed-hint"]').first().innerText().catch(() => '') : '(failed 未落地)')
+      ev.assert('A: SIGTERM（close 1001）→ failed 页落地（现行契约：close 即 failed 终态，无自动重连）', failed1, {
+        channel: 'A', expected: 'shell-failed-screen 可见', actual: failed1 ? '可见' : '30s 内未落地',
       })
+      ev.assert('A: close 1001 分流——failed 提示行「桌面端正在重启，稍候重试」（failedRestarting）', hint1, {
+        channel: 'A', expected: `含「${FAILED_RESTARTING_TEXT}」`, actual: hint1 ? '命中' : '未命中（见 a10-r1-hint 附件）',
+      })
+      await ev.shot(shell.page, 'a10-r1-failed-1001')
+      if (!failed1) throw new Error('R1 恢复链前置缺失：failed 页未落地（见 a10-r1-hint 附件）')
+
+      // 恢复链（ADR-0190：无自动重启）：桌面 renderer 代点 runtime-retry-btn（IPC
+      // runtime-restart → supervisor.restartRuntime，真实用户路径）→ 新 runtime 就绪 →
+      // 壳 failed 页点 shell-failed-retry → 重连恢复。
+      await retryRuntimeViaDesktop(ctx.instance, ev)
+      const respawn1 = await waitForRuntimeRespawn(ctx.dataDir, { pid: kill1.pid }, { timeoutMs: 45_000 })
+      const ready1 = respawn1 ? await waitForRuntimeHttpReady(respawn1.port, { timeoutMs: 30_000 }) : false
+      ev.step({ step: 'runtime.respawn.r1', channel: 'C', exitCode: respawn1 && ready1 ? 0 : 1, stats: { pid: respawn1?.pid, httpReady: ready1 } })
+      if (!respawn1 || !ready1) throw new Error('R1 恢复链前置缺失：桌面 retry 后 runtime 未就绪')
+      await shell.page.locator('[data-testid="shell-failed-retry"]').first().click()
+      const recovered1 = await waitForShellConnected(shell.page, { timeoutMs: 60_000 })
+      if (!recovered1) {
+        // 失败现场保全：壳侧 console 尾部 + 当前视图锚点 + failed hint 文本（归因证据先于重试）
+        ev.attach('a10-r1-retry-console', shell.consoleLines.slice(-30).join('\n'))
+        const viewSnap = await shell.page.evaluate(() => {
+          const ids = ['shell-failed-screen', 'shell-failed-hint', 'shell-failed-retry', 'token-input-view', 'shell-boot-skeleton', 'screen-sessions', 'screen-chat', 'chat-screen', 'shell-reconnecting-banner']
+          return ids.filter((id) => document.querySelector(`[data-testid="${id}"]`) !== null)
+        }).catch(() => ['(evaluate 失败)'])
+        ev.attach('a10-r1-view-snapshot', viewSnap.join(', '))
+      }
+      ev.assert('A: shell-failed-retry 点击恢复（重连成功，路由视图回归）', recovered1, {
+        channel: 'A', expected: 'screen-sessions/screen-chat 挂载', actual: recovered1 ? '已恢复' : '60s 内未恢复（见 r1-retry-console/view-snapshot 附件）',
+      })
+      // 列表收敛 + 历史收敛（恢复后路由回 chat；不在 chat 则已在列表）
+      const chat1 = await waitForTestidVisible(shell.page, 'chat-screen', { timeoutMs: 10_000 })
+      if (chat1) {
+        await shell.page.locator('[data-testid="chat-back"]').click()
+      }
+      const rowBack1 = await waitForSessionRow(shell.page, sid, { timeoutMs: 30_000 })
+      ev.assert('A: 恢复后列表收敛（会话行在）', rowBack1, {
+        channel: 'A', expected: `session-row-${sid} 可见`, actual: rowBack1 ? '可见' : '30s 内未回到列表',
+      })
+      await openSessionInShell(shell.page, sid, { timeoutMs: 20_000 })
+      const history1 = await waitForTextVisible(shell.page, ROUND_MARKERS[2], { timeoutMs: 30_000 })
+      ev.assert('A: 恢复后历史收敛（轮次文本在流）', history1, {
+        channel: 'A', expected: ROUND_MARKERS[2], actual: history1 ? '可见' : '30s 内未回归',
+      })
+      await ev.shot(shell.page, 'a10-r1-recovered')
     }
-    await ev.shot(shell.page, 'a10-disconnected')
 
-    // 恢复：断线条消失（ws-client 自动重连；supervisor 退避重启）→ 列表 + 历史收敛
-    const bannerGone = await waitForTestidGone(shell.page, 'shell-reconnecting-banner', { timeoutMs: 60_000 })
-    ev.assert('A: 重连成功（断线条消失）', bannerGone, {
-      channel: 'A', expected: '断线条 60s 内消失', actual: bannerGone ? '已消失' : '仍在（重连未成）',
-    })
-    // 路由保持在 chat（断线不换视图）；chat 态 BottomNav 结构性隐藏——popstate 回列表
-    await shell.page.locator('[data-testid="chat-back"]').click()
-    const rowBack = await waitForSessionRow(shell.page, sid, { timeoutMs: 30_000 })
-    ev.assert('A: 恢复后列表收敛（会话行在）', rowBack, {
-      channel: 'A', expected: `session-row-${sid} 可见`, actual: rowBack ? '可见' : '30s 内未回到列表',
-    })
-    await openSessionInShell(shell.page, sid, { timeoutMs: 20_000 })
-    const historyBack = await waitForTextVisible(shell.page, ROUND_MARKERS[2], { timeoutMs: 30_000 })
-    ev.assert('A: 恢复后历史收敛（轮次文本在流）', historyBack, {
-      channel: 'A', expected: ROUND_MARKERS[2], actual: historyBack ? '可见' : '30s 内未回归',
-    })
-    await ev.shot(shell.page, 'a10-recovered')
-
-    // ── 段 R2：SIGKILL 异常死亡（close 1006，无优雅 close 帧）→ 文案分流 reconnecting →
-    //    supervisor 崩溃重启恢复。与第一段（SIGTERM→1001→restarting）对照成 close code
-    //    分流双证：杀法差异唯一变量 = 退出是否走优雅链。
+    // ── 段 R2：SIGKILL 异常死亡（close 1006，无优雅 close 帧）→ failed 页 + 通用指引，
+    //    与 R1 成 close code 分流对照（杀法差异 = 退出是否走优雅链）。
     {
       const kill2 = readRuntimeInstance(ctx.dataDir)
       const alive2 = isAlive(kill2.pid)
       ev.step({ step: 'runtime.sigkill', channel: 'C', exitCode: alive2 ? 0 : 1, stats: { pid: kill2.pid, port: kill2.port } })
       if (!alive2) throw new Error(`SIGKILL 前置失败：runtime pid=${kill2.pid} 已不存活`)
       process.kill(kill2.pid, 'SIGKILL')
-      const banner2Shown = await waitForTestidVisible(shell.page, 'shell-reconnecting-banner', { timeoutMs: 20_000 })
-      const banner2Text = banner2Shown
-        ? await shell.page.locator('[data-testid="shell-reconnecting-banner"]').first().innerText()
-        : ''
-      ev.assert('A: SIGKILL（close 1006）断线条文案分流为 reconnecting「连接已断开，正在重连」', banner2Text.includes(BANNER_RECONNECTING_TEXT) && !banner2Text.includes(BANNER_RESTARTING_TEXT), {
+      const failed2 = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 30_000 })
+      const hint2Generic = failed2 ? await waitForTextVisible(shell.page, FAILED_GENERIC_HINT_TEXT, { timeoutMs: 5_000 }) : false
+      const hint2Restarting = failed2 ? await waitForTextVisible(shell.page, FAILED_RESTARTING_TEXT, { timeoutMs: 3_000 }) : false
+      ev.attach('a10-r2-hint', failed2 ? await shell.page.locator('[data-testid="shell-failed-hint"]').first().innerText().catch(() => '') : '(failed 未落地)')
+      ev.assert('A: SIGKILL（close 1006）→ failed 页 + 通用指引「请刷新页面重试」（非 1001 分流）', failed2 && hint2Generic && !hint2Restarting, {
         channel: 'A',
-        expected: `含「${BANNER_RECONNECTING_TEXT}」且不含「${BANNER_RESTARTING_TEXT}」`,
-        actual: `文案「${banner2Text.trim()}」`,
+        expected: `含「${FAILED_GENERIC_HINT_TEXT}」且不含「${FAILED_RESTARTING_TEXT}」`,
+        actual: failed2 ? `generic=${hint2Generic} restarting=${hint2Restarting}` : '30s 内未落 failed',
       })
-      await ev.shot(shell.page, 'a10-sigkill-banner')
+      await ev.shot(shell.page, 'a10-r2-failed-1006')
+      if (!failed2) throw new Error('R2 恢复链前置缺失：failed 页未落地')
+
+      // failed-retry 双面：① runtime 未回（无自动重启，ADR-0190）——SIGKILL 后壳落 failed
+      // 即点击 → 保持 failed（不假成功，可再点）；② 桌面 retry 让 runtime 回来（/health
+      // 就绪）后再点 → 恢复。
+      await shell.page.locator('[data-testid="shell-failed-retry"]').first().click()
+      const stillFailed = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 15_000 })
+      ev.assert('A: failed-retry 双面（runtime 未回）——点击后保持 failed（不假成功，可再点）', stillFailed, {
+        channel: 'A', expected: '重试后仍 failed（连接不可达如实呈现）', actual: stillFailed ? '保持 failed' : '离开 failed（观察意外）',
+      })
+      await retryRuntimeViaDesktop(ctx.instance, ev)
       const respawn2 = await waitForRuntimeRespawn(ctx.dataDir, kill2, { timeoutMs: 45_000 })
-      ev.step({ step: 'runtime.respawn.after-sigkill', channel: 'C', exitCode: respawn2 ? 0 : 1, stats: respawn2 ? { pid: respawn2.pid } : {} })
-      const banner2Gone = await waitForTestidGone(shell.page, 'shell-reconnecting-banner', { timeoutMs: 60_000 })
-      const hist2Back = await waitForTextVisible(shell.page, ROUND_MARKERS[2], { timeoutMs: 30_000 })
-      ev.assert('A: SIGKILL 后崩溃重启恢复（断线条消失 + 历史仍在流）', banner2Gone && hist2Back, {
-        channel: 'A', expected: '断线条消失 ∧ 轮次文本在流', actual: `bannerGone=${banner2Gone} hist=${hist2Back}`,
+      const ready2 = respawn2 ? await waitForRuntimeHttpReady(respawn2.port, { timeoutMs: 30_000 }) : false
+      ev.step({ step: 'runtime.respawn.r2', channel: 'C', exitCode: respawn2 && ready2 ? 0 : 1, stats: { pid: respawn2?.pid, httpReady: ready2 } })
+      if (!respawn2 || !ready2) throw new Error('R2 恢复链前置缺失：桌面 retry 后 runtime 未就绪')
+      await shell.page.locator('[data-testid="shell-failed-retry"]').first().click()
+      const recovered2 = await waitForShellConnected(shell.page, { timeoutMs: 60_000 })
+      ev.assert('A: runtime 就绪后 failed-retry 恢复', recovered2, {
+        channel: 'A', expected: '路由视图挂载', actual: recovered2 ? '已恢复' : '60s 内未恢复',
       })
+      await ev.shot(shell.page, 'a10-r2-recovered')
     }
 
     // ── 段 R3：token 轮换（auth 拒绝 close 1008）→ failed/token-input 双落点事实分支 →
@@ -430,13 +486,20 @@ export async function run(ctx) {
       fs.writeFileSync(raFile, `${JSON.stringify(rotated, null, 2)}\n`, { mode: 0o600 })
       ev.step({ step: 'remoteAccess.rotate', channel: 'C', exitCode: 0, stats: { file: raFile } })
       const kill3 = sigtermRuntime(ev, ctx.dataDir)
+      // 壳因 close 1001 先落 failed（无自动重连）；桌面 retry 让 runtime 带新 token 回来；
+      // 壳 failed 页点 shell-failed-retry → 携旧凭据连接 → auth 拒（close 1008）。落点 =
+      // 真机事实：failed（close 先于凭据重摄链）或 token-input（onTokenInputRequired 无条件落）。
+      const failedSoon = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 30_000 })
+      ev.step({ step: 'r3.shellFailedOnClose', channel: 'A', exitCode: failedSoon ? 0 : 1, stats: { failedSoon } })
+      await retryRuntimeViaDesktop(ctx.instance, ev)
       const respawn3 = await waitForRuntimeRespawn(ctx.dataDir, { pid: kill3.pid }, { timeoutMs: 45_000 })
-      ev.step({ step: 'runtime.respawn.after-rotate', channel: 'C', exitCode: respawn3 ? 0 : 1, stats: respawn3 ? { pid: respawn3.pid } : {} })
-      // 新 runtime 起来后壳自动重连携旧凭据 → auth 拒（close 1008）。落点 = 真机事实：
-      // failed（close 先于凭据重摄链）或 token-input（onTokenInputRequired 无条件落）。45s 窗
-      // = supervisor 退避 + 壳重连尝试 + auth 往返。
-      const failed3 = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 45_000 })
-      const tokenInput3 = failed3 ? false : await waitForTestidVisible(shell.page, 'token-input-view', { timeoutMs: 45_000 })
+      const ready3 = respawn3 ? await waitForRuntimeHttpReady(respawn3.port, { timeoutMs: 30_000 }) : false
+      ev.step({ step: 'runtime.respawn.after-rotate', channel: 'C', exitCode: respawn3 && ready3 ? 0 : 1, stats: { pid: respawn3?.pid, httpReady: ready3 } })
+      if (!respawn3 || !ready3) throw new Error('R3 前置缺失：桌面 retry 后 runtime 未就绪')
+      if (!failedSoon) throw new Error('R3 前置缺失：壳未随 close 1001 落 failed')
+      await shell.page.locator('[data-testid="shell-failed-retry"]').first().click()
+      const failed3 = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 30_000 })
+      const tokenInput3 = failed3 ? false : await waitForTestidVisible(shell.page, 'token-input-view', { timeoutMs: 30_000 })
       ev.step({
         step: 'authReject.landing',
         channel: 'A',
@@ -485,56 +548,6 @@ export async function run(ctx) {
       }
     }
 
-    // ── 第二段：预算耗尽（连杀耗尽 supervisor 重启配额 → 服务不再回来 → 60s 预算 →
-    //    failed 指引）。占端口方案在 macOS 原理性不可行（SO_REUSEADDR 双方重叠 bind
-    //    合法、连接归后绑者——两轮实测 supervisor 重启的 runtime 均绑回原端口），改走
-    //    产品机制：runtime-supervisor 崩溃自动重启上限 MAX_RESTARTS=5（restart-policy.ts，
-    //    退避 1/2/4/8/16s）——前面段落已消耗部分重启配额（SIGTERM/SIGKILL/轮换各一次），
-    //    连杀至「无新实例登记」（waitForRuntimeRespawn 超时 break）后不再重启，壳侧重连
-    //    预算（ws-client MAX_RECONNECT_DURATION_MS=60s 硬编码）耗尽落 failed。全程产品
-    //    机制，无夹具 hack。
-    const killTimeline = []
-    const KILLS_NEEDED = 6
-    let budgetInterrupted = false
-    let lastKilled = { pid: -1, startedAt: '' }
-    for (let i = 0; i < KILLS_NEEDED; i++) {
-      // 等上一个被杀 runtime 的新实例登记出现（最后一杀后无重启，不等待）
-      if (i > 0) {
-        const newSpawn = await waitForRuntimeRespawn(ctx.dataDir, lastKilled, { timeoutMs: 45_000 })
-        if (!newSpawn) {
-          // 无重启 = 配额已尽（提前达成）或 supervisor 未按预期重启——交给 failed 观察判定
-          killTimeline.push(`#${i + 1}: 无新实例登记（45s），停止连杀`)
-          budgetInterrupted = true
-          break
-        }
-      }
-      const kill = sigtermRuntime(ev, ctx.dataDir)
-      lastKilled = { pid: kill.pid, startedAt: readRuntimeStartedAt(ctx.dataDir) }
-      killTimeline.push(`#${i + 1}: pid=${kill.pid} port=${kill.port} @${new Date(kill.killedAt).toISOString().slice(11, 23)}`)
-      await new Promise((r) => setTimeout(r, 300))
-    }
-    ev.attach('budget-kill-timeline', killTimeline.join('\n'))
-    // failed 等待：最后一次死亡 + ws-client 60s 预算 + 余量
-    const failedShown = await waitForTestidVisible(shell.page, 'shell-failed-screen', { timeoutMs: 90_000 })
-    const connectShown = failedShown ? await waitForTestidVisible(shell.page, 'connect-screen', { timeoutMs: 10_000 }) : false
-    const failedText = failedShown ? await waitForTextVisible(shell.page, '连接失败', { timeoutMs: 5_000 }) : false
-    const hintShown = failedShown ? await waitForTextVisible(shell.page, '请刷新页面重试', { timeoutMs: 5_000 }) : false
-    ev.assert('A: 预算耗尽进连接页（shell-failed-screen）', failedShown, {
-      channel: 'A',
-      expected: '服务不再回来 >60s → shell-failed-screen 可见（60s 预算硬编码不可 env 化；以耗尽 supervisor 重启配额模拟「服务长期不在」）',
-      actual: failedShown ? `failed 出现（连杀 ${killTimeline.length} 次${budgetInterrupted ? '，配额提前耗尽' : ''}）` : `90s 内未落 failed（连杀 ${killTimeline.length} 次）`,
-    })
-    if (failedShown) {
-      ev.assert('A: failed 落连接页（connect-screen 路由）', connectShown, {
-        channel: 'A', expected: 'connect-screen 可见', actual: connectShown ? '可见' : '仍在聊天布局',
-      })
-      ev.assert('A: failed 指引文案（「连接失败」+「请刷新页面重试」）', failedText && hintShown, {
-        channel: 'A',
-        expected: 'shell-failed 文案 + 可行动 hint',
-        actual: `failed=${failedText} hint=${hintShown}`,
-      })
-      await ev.shot(shell.page, 'a10-budget-exhausted')
-    }
   } finally {
     if (shell) {
       if (shell.pageErrors.length > 0) ev.attach('page-errors-tail', shell.pageErrors.join('\n---\n'))

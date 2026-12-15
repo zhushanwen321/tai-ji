@@ -289,11 +289,19 @@ export async function waitForTestidVisible(page, testid, { timeoutMs = 15_000 } 
 }
 
 /**
- * 等壳 connected：bottom-nav 挂载 = 已验身成功且路由已离开 connect 页的稳定信号
- * （BottomNav 只在非 connect 路由渲染，App.vue；token 交接在先由 connection-profile 完成）。
+ * 等壳 connected：路由视图挂载 = 已验身成功且路由已离开 connect 页的稳定信号。
+ * [判据漂移修复 2026-12-15] 原判据 = bottom-nav 挂载，但壳布局重构后 BottomNav 组件已删
+ * （App.vue 直接渲染 screen-sessions / screen-chat 路由视图，全屏接管态
+ * connect/token-input/failed 下不渲染路由视图）——改等两路由锚点任一可见。
  */
 export async function waitForShellConnected(page, { timeoutMs = 30_000 } = {}) {
-  return waitForTestidVisible(page, 'bottom-nav', { timeoutMs })
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    for (const id of ['screen-sessions', 'screen-chat']) {
+      if (await waitForTestidVisible(page, id, { timeoutMs: 250 })) return true
+    }
+    if (Date.now() >= deadline) return false
+  }
 }
 
 /** 移动壳 Composer 输入区 locator（ComposerInput = contenteditable div；fill 不触发 input 逻辑）。 */

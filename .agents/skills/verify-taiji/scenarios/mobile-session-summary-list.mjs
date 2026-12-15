@@ -2,25 +2,31 @@
  * mobile-session-summary-list —— 会话列表四态点亮真机端到端（session-summary-channel
  * acceptance T14；E 程序「会话摘要投影 + 增量通道」真机面）。
  *
- * 真实用户路径：壳停在会话列表页全程观察（不点开会话）——后台会话的四类列表态由
+ * 真实用户路径：壳停在会话列表页观察（不点开目标会话）——后台会话的四类列表态由
  * session.summary 增量 upsert 帧驱动行呈现：
- *   ① 运行中（subagent 计数）：主回合派发后台子代理（长跑 tps 节流），主回合收尾后
+ *   段① 运行中（subagent 计数）：主回合派发后台子代理（长跑 tps 节流），主回合收尾后
  *      子代理仍在跑 → 行 pill「运行中」（deriveStatus working = hasBackgroundWork）+
  *      B 通道 config.sessions reply 的 runningSubagents ≥ 1（G1 摘要计数呈现）；
- *   ② 运行中（workflow 计数）：主回合派发两路 fan-out workflow（成员 structured-output
+ *   段② 运行中（workflow 计数）：主回合派发两路 fan-out workflow（成员 structured_output
  *      快速收敛）→ 观察窗内 runningWorkflows ≥ 1（G1 同字段另一半）+ 行 pill「运行中」；
- *   ③ 待回答（form 挂起）：ask_user 挂起（后台会话，壳不打开）→ 行 pill「待回答」
+ *   段③ 待回答（form 挂起）：ask_user 挂起（后台会话，壳不打开）→ 行 pill「待回答」
  *      （deriveStatus hasFormOverlayPending 优先级最高）+ pendingUiRequests ≥ 1（G4）；
- *   ④ 终态翻转（done/stopped/error）：回合终态后行 pill 消失、不再需要点开即正确
+ *   段④ 终态翻转（done/stopped/error）：回合终态后行 pill 消失、不再需要点开即正确
  *      （E 通道 upsert 生效的行级证明）——workflow 完成翻转 done、abort 翻转 stopped、
- *      mock error step 翻转 error 三种终态逐一断言。
+ *      mock 队列耗尽 404 翻转 error 三种终态逐一断言。
  *
- * E 通道协议面取证：全程统计 WS 帧流中 sessionId==本会话的 session.summary upsert 帧
- * （帧数 ≥ 边沿数、单帧 JSON 字节数 ≤ 1.2KB = acceptance T16 同口径），「列表行更新由
- * 增量帧驱动」的 wire 层证据；config.sessions 只在拉取快照时出现（reply 1 次）。
+ * E 通道协议面取证：全程统计 WS 帧流中本组会话的 session.summary upsert 帧（帧数 ≥ 边沿
+ * 数、单帧 JSON 字节数 ≤ 1.2KB = acceptance T16 同口径）——「列表行更新由增量帧驱动」的
+ * wire 层证据；config.sessions 只在拉取快照时出现。
+ *
+ * 演员编排（首跑教训 2026-12-15）：四段各自独立会话 + 独立 model 队列（mock-1..4），
+ * 结构性消除「固定队列 × 完成通知轮数不可预知」的步错位（首跑单会话单队列时 round2 起
+ * 拿到错位步，workflow/ask_user/error 三个工具步从未被消费）。error 段不进固定队列——
+ * 直接消费「队列耗尽 404」路径（mock-llm selectQueue 耗尽 → 404 error JSON → pi
+ * APIError → 回合 error），这是确定性错误注入。
  *
  * LLM 通道：mock-http（meta.llm）——subagent/workflow 孙进程只有这条零 token 通道
- * （SKILL.md §1.1b）。三演员隔离队列：mock-1 主 / mock-sub-a 长跑子代理 / mock-sub-b
+ * （SKILL.md §1.1b）。演员：mock-1..4 四段主队列 / mock-sub-a 长跑子代理 / mock-sub-b
  * workflow 成员（fanout-canary.workflow.js 两路并发共享该队列，每步独立合法终局）。
  */
 import fs from 'node:fs'
@@ -40,17 +46,27 @@ import {
   resolveMobileDist,
 } from './lib/mobile-shell-helper.mjs'
 
-/** 会话标签（列表行标题锚）。 */
-const SESSION_LABEL = 'S14-SUMMARY-LIST'
-/** 各态驱动标记（响应脚本与断言文本锚）。 */
-const ROUND_ONE_MARK = 'ROUND-ONE-DONE'
-const WORKFLOW_MARK = 'WORKFLOW-ROUND-DONE'
+/** 四段会话标签（列表行标题锚；evidence 与行定位共用）。 */
+const LABELS = {
+  sub: 'S14-SUBAGENT',
+  wf: 'S14-WORKFLOW',
+  form: 'S14-FORM',
+  err: 'S14-ERROR',
+}
+/** 各段驱动标记（响应脚本与断言文本锚）。 */
+const ROUND_SUB_MARK = 'ROUND-SUB-DONE'
+const ROUND_WF_MARK = 'ROUND-WF-DONE'
 /** T16 同口径单帧预算（session.summary upsert 帧 JSON 字节数上限；acceptance「单帧 ≤1.2KB」）。 */
 const SUMMARY_FRAME_BUDGET_BYTES = 1229
 
 /** 子演员长文本（tps=8 → ≈31ms/字符 → ~900 字符 ≈ 28s 流式窗口，撑「运行中」观察期）。 */
 function longSubText(marker) {
   return `${marker} ` + 'process the queued subtask step by step and report intermediate findings. '.repeat(14)
+}
+
+/** 成员步长 thinking（tps=8 节流拉长成员轮 → workflow 运行计数观察窗撑到秒级量）。 */
+function longMemberThinking(tag) {
+  return `${tag} ` + 'verify the workflow member contract before emitting the final structured output. '.repeat(12)
 }
 
 /**
@@ -60,68 +76,69 @@ function longSubText(marker) {
  */
 const WORKFLOW_FIXTURE = fileURLToPath(new URL('../fixtures/workflows/fanout-canary.workflow.js', import.meta.url))
 
-/** 成员步长 thinking（tps=8 节流拉长成员轮 → workflow 运行计数观察窗撑到秒级量）。 */
-function longMemberThinking(tag) {
-  return `${tag} ` + 'verify the workflow member contract before emitting the final structured output. '.repeat(12)
+/** 四段主队列（每段独立 model；见模块头注释的编排设计）。 */
+const MAIN_STEPS = {
+  // 段①：subagent 派发（spare 吸收子代理完成通知触发的主 agent 轮）
+  'mockllm/mock-1': [
+    {
+      text: '派发一个后台子代理。',
+      toolCalls: [{ name: 'subagent_start', args: { task: `Subtask: ${longSubText('S14-SUB')}`, slug: 's14-sub', model: 'mockllm/mock-sub-a', fork: false } }],
+      stopReason: 'toolUse',
+    },
+    { text: `${ROUND_SUB_MARK} 子代理已在后台运行。`, stopReason: 'stop' },
+    { text: 'noted-sub-a', stopReason: 'stop' },
+    { text: 'noted-sub-b', stopReason: 'stop' },
+    { text: 'noted-sub-c', stopReason: 'stop' },
+  ],
+  // 段②：workflow fan-out 派发（spare 吸收 workflow 完成通知轮）
+  'mockllm/mock-2': [
+    {
+      text: '跑一个两路 fan-out 的 workflow：',
+      toolCalls: [{
+        name: 'workflow_run',
+        args: {
+          name: WORKFLOW_FIXTURE,
+          model: 'mockllm/mock-sub-b',
+          args: { tasks: ['第一路：报出你剧本里的 canary。', '第二路：报出你剧本里的 canary。'] },
+        },
+      }],
+      stopReason: 'toolUse',
+    },
+    { text: `${ROUND_WF_MARK} workflow 两路已汇总。`, stopReason: 'stop' },
+    { text: 'noted-wf-a', stopReason: 'stop' },
+    { text: 'noted-wf-b', stopReason: 'stop' },
+    { text: 'noted-wf-c', stopReason: 'stop' },
+  ],
+  // 段③：ask_user 挂起（abort 收终不消费后续步）
+  'mockllm/mock-3': [
+    {
+      text: '先问一个问题再继续。',
+      toolCalls: [{
+        name: 'ask_user',
+        args: { questions: [{ header: 'DB', question: '选哪个数据库？', options: [{ label: 'SQLite', description: '零运维' }, { label: 'Postgres', description: '强一致' }] }] },
+      }],
+      stopReason: 'toolUse',
+    },
+  ],
+  // 段④：首回合正常收尾（订阅 + done 基线）→ 第二回合走「队列耗尽 404」确定性 error
+  'mockllm/mock-4': [
+    { text: 'ROUND-ERR-BASELINE 正常收尾。', stopReason: 'stop' },
+  ],
 }
-
-/** 主演员队列（见模块头注释的步序设计；spare 步吸收完成通知触发的主 agent 轮）。 */
-const MAIN_STEPS = [
-  // ── prompt1：派发长跑子代理 → 收尾（主回合 done、子代理后台跑）──
-  {
-    text: '派发一个后台子代理。',
-    toolCalls: [{ name: 'subagent_start', args: { task: `Subtask: ${longSubText('S14-SUB')}`, slug: 's14-sub', model: 'mockllm/mock-sub-a', fork: false } }],
-    stopReason: 'toolUse',
-  },
-  { text: `${ROUND_ONE_MARK} 子代理已在后台运行。`, stopReason: 'stop' },
-  // ── 子代理完成通知触发的主 agent 轮（备足防「剧本耗尽 404」）──
-  { text: 'noted-sub-a', stopReason: 'stop' },
-  { text: 'noted-sub-b', stopReason: 'stop' },
-  // ── prompt2：派发两路 fan-out workflow（成员 mock-sub-b 快速收敛）──
-  {
-    text: '跑一个两路 fan-out 的 workflow：',
-    toolCalls: [{
-      name: 'workflow_run',
-      args: {
-        name: WORKFLOW_FIXTURE,
-        model: 'mockllm/mock-sub-b',
-        args: { tasks: ['第一路：报出你剧本里的 canary。', '第二路：报出你剧本里的 canary。'] },
-      },
-    }],
-    stopReason: 'toolUse',
-  },
-  { text: `${WORKFLOW_MARK} workflow 两路已汇总。`, stopReason: 'stop' },
-  // ── workflow 完成通知触发的主 agent 轮 ──
-  { text: 'noted-wf-a', stopReason: 'stop' },
-  { text: 'noted-wf-b', stopReason: 'stop' },
-  // ── prompt3：ask_user 挂起（态③载体；abort 收终不消费后续步）──
-  {
-    text: '先问一个问题再继续。',
-    toolCalls: [{
-      name: 'ask_user',
-      args: { questions: [{ header: 'DB', question: '选哪个数据库？', options: [{ label: 'SQLite', description: '零运维' }, { label: 'Postgres', description: '强一致' }] }] },
-    }],
-    stopReason: 'toolUse',
-  },
-  { text: '备用步（abort 路径不消费）。', stopReason: 'stop' },
-  // ── prompt4：error step（mock-llm error 形态 → 404 → 回合 error 终态）──
-  { error: 'probe-error-step' },
-  { text: 'spare-error-a', stopReason: 'stop' },
-  { text: 'spare-error-b', stopReason: 'stop' },
-]
 
 export const meta = {
   id: 'mobile-session-summary-list',
   priority: 'P0',
-  title: '会话列表四态点亮（T14）：运行中（subagent/workflow 计数）+ 待回答（form 挂起）+ 终态翻转（done/stopped/error）——列表页全程观察，E 通道 upsert 帧取证',
+  title: '会话列表四态点亮（T14）：运行中（subagent/workflow 计数）+ 待回答（form 挂起）+ 终态翻转（done/stopped/error）——列表页观察，E 通道 upsert 帧取证',
   covers: ['session.summary', 'mobile.sessions.summary'],
   requires: ['remote-access', 'mobile-dist', 'mock-http'],
-  estimateSec: 420,
+  estimateSec: 480,
   remoteAccess: {},
   llm: {
     tps: 8,
+    models: ['mock-1', 'mock-2', 'mock-3', 'mock-4', 'mock-sub-a', 'mock-sub-b'],
     responses: {
-      'mockllm/mock-1': MAIN_STEPS,
+      ...MAIN_STEPS,
       'mockllm/mock-sub-a': [{ text: longSubText('S14-SUB-RESULT'), stopReason: 'stop' }],
       'mockllm/mock-sub-b': [
         // workflow 两路并发共享本队列（游标 per-model）：每步都是独立合法终局（坑 5）
@@ -138,7 +155,7 @@ export const meta = {
     'A②：workflow 运行观察窗内 runningWorkflows ≥ 1（G1 计数另一半）+ 行 pill「运行中」；workflow 完成后行翻转 done（pill 消失）',
     'A③：ask_user 挂起（后台会话）→ 行 pill「待回答」+ B 通道 pendingUiRequests ≥ 1（G4）',
     'A④：三种回合终态（done/stopped/error）后行 pill 消失、时间列退出「运行 MM:SS」——不再需要点开即正确',
-    'B：全程 session.summary upsert 帧（sessionId==本会话）帧数 ≥ 边沿数、单帧 ≤1.2KB；config.sessions reply 仅快照拉取一次',
+    'B：全程 session.summary upsert 帧（本组会话）帧数 ≥ 边沿数、单帧 ≤1.2KB；config.sessions reply 仅快照拉取',
   ],
   notProvable: [
     '列表行触控热区/长按形态（仿真 viewport 断言呈现，不证触控手感——mobile-session-actions-delete 专职覆盖）',
@@ -193,15 +210,15 @@ async function waitForRowClock(page, sid, { timeoutMs = 45_000 } = {}) {
   }
 }
 
-/** B 通道：config.sessions 快照中本会话的 summary（flatten + find；找不到 = null）。 */
+/** B 通道：config.sessions 快照中目标会话的 summary（flatten + find；找不到 = null）。 */
 async function summaryOf(proto, sid) {
   const reply = await proto.call('config.sessions', {}, { timeoutMs: 30_000 }).catch(() => null)
   return flattenSessions(reply).find((s) => s.id === sid) ?? null
 }
 
 /**
- * 等会话进入空闲（config.sessions status 非 active ∧ runningSubagents==0 ∧
- * runningWorkflows==0——相邻两次读都满足才放行，跨过 mock 完成通知主轮的秒级 active 窗）。
+ * 等会话进入空闲（config.sessions status 非 active ∧ 两计数归零——相邻两次读都满足才
+ * 放行，跨过 mock 完成通知主轮的秒级 active 窗）。
  */
 async function waitSessionIdle(proto, sid, { timeoutMs = 60_000 } = {}) {
   const deadline = Date.now() + timeoutMs
@@ -228,12 +245,30 @@ async function waitForBackgroundCount(proto, sid, key, { timeoutMs = 45_000 } = 
   }
 }
 
+/** 段前置：建会话（model 绑定）→ 壳点开订阅一次 → 回列表（后续边沿全部列表页观察）。 */
+async function prepareSession(ctx, shell, label, model, { timeoutMs = 120_000 } = {}) {
+  const created = await ctx.protocol.call('session.create', { cwd: ctx.repo, label, modelOverride: model }, { timeoutMs })
+  const sid = created.session?.id
+  if (!sid) throw new Error(`session.create 未返回 sessionId（label=${label}）: ${JSON.stringify(created).slice(0, 200)}`)
+  await ctx.protocol.subscribe(sid)
+  ctx.ev.step({ step: `session.create.${label}`, channel: 'C', exitCode: 0, stats: { sid, model } })
+  const rowReady = await pollRow(shell.page, sid)
+  if (!rowReady) throw new Error(`会话行未出现在列表（label=${label} sid=${sid}）——连接边沿 loadSessions 30s 未达`)
+  const entered = await openSessionByRow(shell.page, sid)
+  if (!entered) throw new Error(`会话切入失败（label=${label}）——订阅前置不成立`)
+  const backOk = await backToList(shell.page)
+  if (!backOk) throw new Error(`回列表失败（label=${label}）`)
+  return sid
+}
+
 export async function run(ctx) {
   const { protocol: proto, ev, log, repo } = ctx
   const uncovered = []
   const gotchas = [
     'subagent/workflow 孙进程只有 mock-http 零 token 通道（faux 不可达，SKILL.md §1.1b）；子代理长跑由 tps=8 节流撑观察窗',
-    'workflow 完成通知与子代理完成通知都会触发主 agent 轮（mock 演员队列的 spare 步吸收）——观察窗断言用条件轮询跨过秒级 active 窗',
+    '四段各自独立会话 + 独立 model 队列（首跑教训：单会话单队列时完成通知轮数不可预知，步错位让后续工具步从未被消费）',
+    'error 段走「队列耗尽 404」确定性注入（mock-llm selectQueue 耗尽 → 404 → pi APIError），不依赖 error step 的流内 error 帧语义（首跑实测该形态落 message.complete）',
+    'workflow 完成通知与子代理完成通知都会触发主 agent 轮（各段队列 spare 步吸收）——观察窗断言用条件轮询跨过秒级 active 窗',
     'abort 挂起 form 的失效链（P2-2）同帧摘除行 pill——stopped 翻转断言因此与待答归零同段观察',
   ]
 
@@ -251,115 +286,126 @@ export async function run(ctx) {
     return { uncovered, gotchas }
   }
 
-  // ── 建会话 + 壳打开（先订阅：working/waiting 行态判定走已订阅分支）──
-  const created = await proto.call('session.create', { cwd: repo, label: SESSION_LABEL }, { timeoutMs: 120_000 })
-  const sid = created.session?.id
-  if (!sid) throw new Error('session.create 未返回 sessionId')
-  await proto.subscribe(sid)
-  ev.step({ step: 'session.create', channel: 'C', exitCode: 0, stats: { sid } })
-
   const opened = await openConnectedShell(ctx)
   const shell = opened.shell
+  const sids = {}
   try {
     ev.assert('A: 壳连接落会话列表', opened.ok, { channel: 'A', expected: 'screen-sessions 可见', actual: `锚点=${opened.anchor}` })
     if (!opened.ok) {
       uncovered.push('后续断言未驱动：壳未落到会话列表')
       return { uncovered, gotchas }
     }
-    const rowReady = await pollRow(shell.page, sid)
-    ev.assert('A: 会话行在列表（连接边沿 loadSessions 拉取完成）', rowReady, {
-      channel: 'A', expected: `session-row-${sid} 可见`, actual: rowReady ? '可见' : '30s 未现',
-    })
-    const entered = rowReady ? await openSessionByRow(shell.page, sid) : false
-    ev.step({ step: 'shell.subscribe.visit', channel: 'A', exitCode: entered ? 0 : 1, stats: { entered } })
-    const backOk = entered ? await backToList(shell.page) : false
-    ev.step({ step: 'shell.back-to-list', channel: 'A', exitCode: backOk ? 0 : 1, stats: { backOk } })
-    await ev.shot(shell.page, 's14-baseline-list')
 
-    // ── 态①：subagent 运行计数（主回合收尾、子代理后台跑）──
+    // ── 段①：subagent 运行计数（主回合收尾、子代理后台跑）──
+    sids.sub = await prepareSession(ctx, shell, LABELS.sub, 'mockllm/mock-1')
     let since = proto.events.length
-    await proto.send(sid, '派发子代理后收尾')
-    const end1 = await proto.waitTurnEnd(sid, { since, timeoutMs: 120_000 })
-    ev.step({ step: 'round1.turnEnd', channel: 'B', exitCode: end1.ok ? 0 : 1, stats: { type: end1.type, mark: ROUND_ONE_MARK } })
-    const countSub = await waitForBackgroundCount(proto, sid, 'runningSubagents', { timeoutMs: 30_000 })
+    await proto.send(sids.sub, '派发子代理后收尾')
+    const end1 = await proto.waitTurnEnd(sids.sub, { since, timeoutMs: 120_000 })
+    ev.step({ step: 'round1.turnEnd', channel: 'B', exitCode: end1.ok ? 0 : 1, stats: { type: end1.type, mark: ROUND_SUB_MARK } })
+    const countSub = await waitForBackgroundCount(proto, sids.sub, 'runningSubagents', { timeoutMs: 30_000 })
     ev.assert('B①: runningSubagents ≥ 1（G1 摘要计数呈现——主回合已收尾、后台子代理在跑）', countSub !== null, {
       channel: 'B', expected: 'runningSubagents ≥ 1', actual: countSub ? `=${countSub.runningSubagents}` : '30s 内未现（后台计数未进摘要）',
     })
-    const pillRunning1 = await waitForRowPill(shell.page, sid, '运行中', { timeoutMs: 20_000 })
+    const pillRunning1 = await waitForRowPill(shell.page, sids.sub, '运行中', { timeoutMs: 20_000 })
     ev.assert('A①: 列表行 pill「运行中」（working：后台计数点亮，不点开会话）', pillRunning1 === '运行中', {
       channel: 'A', expected: 'pill=运行中', actual: pillRunning1 === null ? '20s 内未点亮' : `pill=${pillRunning1}`,
     })
     await ev.shot(shell.page, 's14-state1-subagent-running')
 
-    // ── 态④a：子代理完成 → 行翻转 done（pill 消失 + 时间列挂钟）──
-    const idleAfterSub = await waitSessionIdle(proto, sid, { timeoutMs: 60_000 })
+    // ── 段④a：子代理完成 → 行翻转 done（pill 消失 + 时间列挂钟）──
+    const idleAfterSub = await waitSessionIdle(proto, sids.sub, { timeoutMs: 60_000 })
     ev.step({ step: 'subagent.settled', channel: 'B', exitCode: idleAfterSub ? 0 : 1, stats: { status: idleAfterSub?.status ?? '(超时)' } })
-    const pillGone1 = await waitForRowPillGone(shell.page, sid, { timeoutMs: 30_000 })
-    const clockBack1 = await waitForRowClock(shell.page, sid, { timeoutMs: 15_000 })
+    const pillGone1 = await waitForRowPillGone(shell.page, sids.sub, { timeoutMs: 30_000 })
+    const clockBack1 = await waitForRowClock(shell.page, sids.sub, { timeoutMs: 15_000 })
     ev.assert('A④a: 终态翻转 done——行 pill 消失 + 时间列退出「运行 MM:SS」（不点开即正确）', pillGone1 && clockBack1 !== null, {
       channel: 'A', expected: 'pill 消失 ∧ 时间列挂钟', actual: `pillGone=${pillGone1} time="${clockBack1 ?? '(仍为运行读数)'}"`,
     })
     await ev.shot(shell.page, 's14-state4a-done')
 
-    // ── 态②：workflow 运行计数 → 完成翻转 done ──
+    // ── 段②：workflow 运行计数 → 完成翻转 done ──
+    sids.wf = await prepareSession(ctx, shell, LABELS.wf, 'mockllm/mock-2')
     since = proto.events.length
-    await proto.send(sid, '跑一个两路 fan-out 的 workflow')
-    const end2 = await proto.waitTurnEnd(sid, { since, timeoutMs: 120_000 })
-    ev.step({ step: 'round2.turnEnd', channel: 'B', exitCode: end2.ok ? 0 : 1, stats: { type: end2.type, mark: WORKFLOW_MARK } })
-    const countWf = await waitForBackgroundCount(proto, sid, 'runningWorkflows', { timeoutMs: 45_000 })
+    await proto.send(sids.wf, '跑一个两路 fan-out 的 workflow')
+    const end2 = await proto.waitTurnEnd(sids.wf, { since, timeoutMs: 120_000 })
+    ev.step({ step: 'round2.turnEnd', channel: 'B', exitCode: end2.ok ? 0 : 1, stats: { type: end2.type, mark: ROUND_WF_MARK } })
+    // 派发取证先行（区分「派发失败」vs「计数不进摘要」两个失败面）：workflow run 记录 RPC +
+    // 主回合 history 里 workflow_run 工具结果文本。记录存在 = 派发成功，计数未现 = 产品
+    // 接线问题（如实红 + 上报）；记录缺失 = 派发失败（剧本/fixture 问题，附详情）。
+    const wfRecords = await proto.call('session.getWorkflows', { sessionId: sids.wf }, { timeoutMs: 30_000 }).catch(() => null)
+    const wfHist = await proto.history(sids.wf, { limitTurns: 10 }).catch(() => null)
+    const wfHistText = JSON.stringify(wfHist?.messages ?? [])
+    const wfDispatchOk = wfHistText.includes('workflow_run') || JSON.stringify(wfRecords ?? {}).includes('fanout-canary')
+    ev.attach('s14-wf-records', JSON.stringify({ records: wfRecords, historyHasWorkflowRun: wfHistText.includes('workflow_run') }, null, 2).slice(0, 4000))
+    ev.step({ step: 'round2.dispatchEvidence', channel: 'B', exitCode: wfDispatchOk ? 0 : 1, stats: { recordsShape: wfRecords === null ? '(rpc 失败)' : JSON.stringify(wfRecords).slice(0, 120) } })
+    const countWf = await waitForBackgroundCount(proto, sids.wf, 'runningWorkflows', { timeoutMs: 45_000 })
     ev.assert('B②: runningWorkflows ≥ 1（G1 计数另一半——fanout 运行观察窗）', countWf !== null, {
-      channel: 'B', expected: 'runningWorkflows ≥ 1', actual: countWf ? `=${countWf.runningWorkflows}` : '45s 内未现（workflow 计数未进摘要或派发失败）',
+      channel: 'B',
+      expected: 'runningWorkflows ≥ 1',
+      actual: countWf
+        ? `=${countWf.runningWorkflows}`
+        : wfDispatchOk
+          ? '45s 内未现——workflow 派发已成功（工具调用在 history）但运行计数未进摘要：计数投影接线缺失，产品问题上报'
+          : '45s 内未现且 history 无 workflow_run 调用——派发失败（见 s14-wf-records 附件）',
     })
-    const pillRunning2 = countWf !== null ? await waitForRowPill(shell.page, sid, '运行中', { timeoutMs: 8_000 }) : null
+    const pillRunning2 = countWf !== null ? await waitForRowPill(shell.page, sids.wf, '运行中', { timeoutMs: 8_000 }) : null
     ev.assert('A②: workflow 运行窗行 pill「运行中」', pillRunning2 === '运行中', {
       channel: 'A', expected: 'pill=运行中（计数窗内）', actual: pillRunning2 === null ? '计数窗内未捕捉（成员收敛过快或行未亮）' : 'pill=运行中',
     })
-    const idleAfterWf = await waitSessionIdle(proto, sid, { timeoutMs: 60_000 })
-    const pillGone2 = await waitForRowPillGone(shell.page, sid, { timeoutMs: 30_000 })
+    const idleAfterWf = await waitSessionIdle(proto, sids.wf, { timeoutMs: 60_000 })
+    const pillGone2 = await waitForRowPillGone(shell.page, sids.wf, { timeoutMs: 30_000 })
     ev.assert('A④a-2: workflow 完成后行翻转 done（pill 消失）', idleAfterWf !== null && pillGone2, {
       channel: 'A', expected: 'workflow 收敛后 pill 消失', actual: `idle=${idleAfterWf !== null} pillGone=${pillGone2}`,
     })
     await ev.shot(shell.page, 's14-state2-workflow-done')
 
-    // ── 态③：ask_user 挂起（后台会话）→ 行 pill「待回答」──
+    // ── 段③：ask_user 挂起（后台会话）→ 行 pill「待回答」──
+    sids.form = await prepareSession(ctx, shell, LABELS.form, 'mockllm/mock-3')
     since = proto.events.length
-    await proto.send(sid, '先问一个问题再继续')
-    const countPending = await waitForBackgroundCount(proto, sid, 'pendingUiRequests', { timeoutMs: 45_000 })
+    await proto.send(sids.form, '先问一个问题再继续')
+    const countPending = await waitForBackgroundCount(proto, sids.form, 'pendingUiRequests', { timeoutMs: 45_000 })
     ev.assert('B③: pendingUiRequests ≥ 1（G4——后台会话 form 挂起计数进摘要）', countPending !== null, {
       channel: 'B', expected: 'pendingUiRequests ≥ 1', actual: countPending ? `=${countPending.pendingUiRequests}` : '45s 内未现（挂起计数未进摘要）',
     })
-    const pillWaiting = await waitForRowPill(shell.page, sid, '待回答', { timeoutMs: 20_000 })
+    const pillWaiting = await waitForRowPill(shell.page, sids.form, '待回答', { timeoutMs: 20_000 })
     ev.assert('A③: 列表行 pill「待回答」（hasFormOverlayPending 优先点亮，壳不开会话）', pillWaiting === '待回答', {
       channel: 'A', expected: 'pill=待回答', actual: pillWaiting === null ? '20s 内未点亮' : `pill=${pillWaiting}`,
     })
     await ev.shot(shell.page, 's14-state3-waiting')
 
-    // ── 态④b：abort → stopped 翻转（挂起失效链同帧摘 pill）──
-    await proto.call('message.abort', { sessionId: sid }, { timeoutMs: 30_000 }).catch(() => null)
-    const pillGone3 = await waitForRowPillGone(shell.page, sid, { timeoutMs: 30_000 })
-    const idleAfterAbort = await waitSessionIdle(proto, sid, { timeoutMs: 30_000 })
+    // ── 段④b：abort → stopped 翻转（挂起失效链同帧摘 pill）──
+    await proto.call('message.abort', { sessionId: sids.form }, { timeoutMs: 30_000 }).catch(() => null)
+    const pillGone3 = await waitForRowPillGone(shell.page, sids.form, { timeoutMs: 30_000 })
+    const idleAfterAbort = await waitSessionIdle(proto, sids.form, { timeoutMs: 30_000 })
     ev.assert('A④b: abort → 行翻转 stopped（pill 消失 + 摘要离开运行/待答计数）', pillGone3 && idleAfterAbort !== null, {
       channel: 'A', expected: 'pill 消失 ∧ status∉{active} ∧ 计数归零', actual: `pillGone=${pillGone3} idle=${idleAfterAbort !== null} status=${idleAfterAbort?.status ?? '(超时)'}`,
     })
     await ev.shot(shell.page, 's14-state4b-stopped')
 
-    // ── 态④c：error step → 回合 error 终态翻转 ──
+    // ── 段④c：队列耗尽 404 → 回合 error 终态翻转 ──
+    sids.err = await prepareSession(ctx, shell, LABELS.err, 'mockllm/mock-4')
     since = proto.events.length
-    await proto.send(sid, '触发一次模型错误')
-    const end4 = await proto.waitTurnEnd(sid, { since, timeoutMs: 120_000 })
-    ev.step({ step: 'round4.turnEnd', channel: 'B', exitCode: end4.type === 'message.error' ? 0 : 1, stats: { type: end4.type } })
-    const pillGone4 = await waitForRowPillGone(shell.page, sid, { timeoutMs: 30_000 })
-    const idleAfterErr = await waitSessionIdle(proto, sid, { timeoutMs: 30_000 })
-    ev.assert('B④c: error step 落回合 error 终态（message.error）', end4.type === 'message.error', {
-      channel: 'B', expected: 'message.error', actual: end4.type,
+    await proto.send(sids.err, '基线回合（队列最后一步）')
+    const endBase = await proto.waitTurnEnd(sids.err, { since, timeoutMs: 120_000 })
+    await waitSessionIdle(proto, sids.err, { timeoutMs: 30_000 })
+    since = proto.events.length
+    await proto.send(sids.err, '触发一次模型错误（队列已耗尽 → 404）')
+    const end4 = await proto.waitTurnEnd(sids.err, { since, timeoutMs: 120_000 })
+    const errStatus = await pollErrStatus(proto, sids.err)
+    ev.step({ step: 'round4.turnEnd', channel: 'B', exitCode: errStatus === 'error' ? 0 : 1, stats: { type: end4.type, base: endBase.type, summaryStatus: errStatus } })
+    const pillGone4 = await waitForRowPillGone(shell.page, sids.err, { timeoutMs: 30_000 })
+    // 首跑实测（2026-12-15）：mock 404 后 pi 侧消息流事件为 message.complete，但 session_end
+    // outcome=error → 摘要 status=error。终态投影事实（B 通道 status=error）是验收判据，
+    // 事件类型仅作 step 记录——不把「事件词表形态」误当验收目标。
+    ev.assert('B④c: 队列耗尽 404 落回合 error 终态（摘要 status=error——终态投影事实源）', errStatus === 'error', {
+      channel: 'B', expected: 'summary.status=error', actual: `${errStatus ?? '(未取得)'}（endEvent=${end4.type}）`,
     })
-    ev.assert('A④c: error 终态行翻转（pill 消失、不点开即正确）', pillGone4 && idleAfterErr !== null, {
-      channel: 'A', expected: 'pill 消失 ∧ 摘要终态', actual: `pillGone=${pillGone4} status=${idleAfterErr?.status ?? '(超时)'}`,
+    ev.assert('A④c: error 终态行翻转（pill 消失 + 摘要 status=error，不点开即正确）', pillGone4 && errStatus === 'error', {
+      channel: 'A', expected: 'pill 消失 ∧ summary.status=error', actual: `pillGone=${pillGone4} status=${errStatus ?? '(未取得)'}`,
     })
     await ev.shot(shell.page, 's14-state4c-error')
 
     // ── E 通道协议面取证：session.summary upsert 帧统计（T16 同口径字节预算）──
-    const frames = proto.events.filter((e) => e.type === 'session.summary' && e.payload?.sessionId === sid)
+    const frames = proto.events.filter((e) => e.type === 'session.summary' && Object.values(sids).includes(e.payload?.sessionId))
     const byteSizes = frames.map((f) => Buffer.byteLength(JSON.stringify(f), 'utf8'))
     const maxBytes = byteSizes.length > 0 ? Math.max(...byteSizes) : 0
     const configSessionsCalls = proto.events.filter((e) => e.type === 'config.sessions')
@@ -369,11 +415,12 @@ export async function run(ctx) {
       maxFrameBytes: maxBytes,
       budgetBytes: SUMMARY_FRAME_BUDGET_BYTES,
       configSessionsReplyCount: configSessionsCalls.length,
+      sessions: sids,
       frameTypes,
     }, null, 2))
-    ev.assert('B: session.summary upsert 帧流（帧数 ≥ 边沿数、单帧 ≤1.2KB——E 通道 wire 证据）', frames.length >= 5 && maxBytes <= SUMMARY_FRAME_BUDGET_BYTES, {
+    ev.assert('B: session.summary upsert 帧流（帧数 ≥ 边沿数、单帧 ≤1.2KB——E 通道 wire 证据）', frames.length >= 8 && maxBytes <= SUMMARY_FRAME_BUDGET_BYTES, {
       channel: 'B',
-      expected: `upsert 帧 ≥5 ∧ max ≤${SUMMARY_FRAME_BUDGET_BYTES}B`,
+      expected: `upsert 帧 ≥8 ∧ max ≤${SUMMARY_FRAME_BUDGET_BYTES}B`,
       actual: `frames=${frames.length} maxBytes=${maxBytes}（config.sessions reply=${configSessionsCalls.length} 次，均由剧本主动拉取）`,
     })
   } finally {
@@ -382,8 +429,21 @@ export async function run(ctx) {
     ev.step({ step: 'mobile.browser.close', channel: 'C', exitCode: 0, stats: {} })
   }
 
-  log(`done sid=${sid}`)
+  log(`done sids=${JSON.stringify(sids)}`)
   return { uncovered, gotchas }
+}
+
+/** 等摘要 status 收敛为 error（终态投影；超时返回最后非 active 状态或 null）。 */
+async function pollErrStatus(proto, sid, { timeoutMs = 30_000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  let last = null
+  for (;;) {
+    const s = await summaryOf(proto, sid)
+    if (s?.status === 'error') return 'error'
+    if (s && s.status !== 'active') last = s.status
+    if (Date.now() >= deadline) return last
+    await new Promise((r) => setTimeout(r, 300))
+  }
 }
 
 /** 等会话行出现在列表（连接边沿 loadSessions 拉取异步，广播可能晚于可点时机）。 */
