@@ -68,6 +68,14 @@ export async function run(ctx) {
     await ui.click('testid=drawer-toggle', { timeoutMs: 15_000 })
     await ui.expectVisible('testid=drawer-panel', { timeoutMs: 15_000 })
     const ws = await watchWsFrames(page)
+    // 前态在任何外部写入之前读：工作树干净 → pill 干净、变更集不含 tracked.txt
+    await page.waitForFunction((labels) => {
+      const panel = document.querySelector('[data-testid="drawer-panel"]')
+      const span = panel ? Array.from(panel.querySelectorAll('span')).find((el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto')) : null
+      return labels.includes(span?.textContent?.trim())
+    }, PILL.clean, { timeoutMs: 30_000 })
+    const badgeClean = await readBadge(page, 'tracked.txt')
+    ev.assert('A: 前态——tracked.txt 已提交未修改，变更集不含它（徽标空），pill 为干净', badgeClean === null && PILL.clean.includes(await readPill(page)), { channel: 'A', expected: 'null / 干净', actual: `${badgeClean} / ${await readPill(page)}` })
 
     // ① 排除目录写入 + 阳性对照
     const wsCursor1 = ws.cursor()
@@ -94,10 +102,14 @@ export async function run(ctx) {
     fs.unlinkSync(path.join(repo.cwd, 'real.txt'))
     await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'real.txt'), evtCursorReal)
     await ui.expectGone('testid=file-tree-file-real.txt', { timeoutMs: 30_000 })
+    // real.txt 退场的帧同样触发 git 面刷新 → 回到干净（事件驱动等待 pill 翻转）
+    await page.waitForFunction((labels) => {
+      const panel = document.querySelector('[data-testid="drawer-panel"]')
+      const span = panel ? Array.from(panel.querySelectorAll('span')).find((el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto')) : null
+      return labels.includes(span?.textContent?.trim())
+    }, PILL.clean, { timeoutMs: 30_000 })
 
     // ② 外部 git add 只写 .git/index
-    const badgeClean = await readBadge(page, 'tracked.txt')
-    ev.assert('A: 前态——tracked.txt 已提交未修改，变更集不含它（徽标空），pill 为干净', badgeClean === null && PILL.clean.includes(await readPill(page)), { channel: 'A', expected: 'null / 干净', actual: `${badgeClean} / ${await readPill(page)}` })
     // 先外部修改 tracked.txt（工作树写 → 帧 → git 面自动刷新出 M），再 git add（纯索引写 → 帧只含 .git/index）
     const wsCursor2 = ws.cursor()
     const evtCursor2 = protocol.events.length

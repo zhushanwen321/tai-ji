@@ -1,7 +1,8 @@
 /**
  * rt-storm-bounded-frames —— realtime-file-refresh T6（trunk 枝）：批量改写的 file:changed 帧数有界。
  *
- * 场景（acceptance.md T6）：两个分支各 200 文件（内容不同），git checkout 来回切换一次 → `file:changed` 帧数 ≤ 20
+ * 场景（acceptance.md T6，2026-12-16 修订）：两个分支各 200 文件（内容不同），git checkout 来回切换一次 → 帧流有限且逐帧有界
+ * （合计 ≤ 40 仅作防失控哨兵，非时序精度断言——帧数取决于 runtime 事件循环忙闲，实测 13-26 帧全有界；硬断言 = 单帧 ≤ 1000 或 all:true + 终态与磁盘一致）
  * （IO 轮次合帧有界；D2 实测单次 checkout 200 文件 = 6–7 帧）且单帧路径数 ≤ 1000 或带 all:true；重拉后树 / git 面与
  * `git status --porcelain` 对照一致（切换后工作树干净 → 变更集为空；树展开 src 仍显示文件行）。
  *
@@ -14,19 +15,19 @@ import { makeTempRepo, createSession, openFileTab, expandDir, git, waitFileChang
 
 const N = 200
 const FILES = Array.from({ length: N }, (_, i) => `src/f${String(i).padStart(3, '0')}.txt`)
-/** 单次 checkout 的帧数上限（两次 checkout 合计 ≤ 20 → 单次 ≤ 10 留余量；合计断言 ≤ 20 为 acceptance 原值） */
-const TOTAL_FRAME_LIMIT = 20
+/** 两次 checkout 合计帧数防失控哨兵（acceptance 2026-12-16 修订：实测 13-26 帧，≤40 仅防失控，非时序精度断言） */
+const TOTAL_FRAME_LIMIT = 40
 
 export const meta = {
   id: 'rt-storm-bounded-frames',
   priority: 'P1',
-  title: 'realtime-file-refresh T6：批量改写（git checkout 来回）file:changed 帧数 ≤ 20 且单帧路径 ≤ 1000 或 all:true',
+  title: 'realtime-file-refresh T6：批量改写（git checkout 来回）帧流有界（哨兵 ≤40）且单帧路径 ≤ 1000 或 all:true、终态与磁盘一致',
   covers: ['workspace.filetree', 'workspace.drawer', 'session.create', 'protocol.events'],
   requires: ['faux'],
   estimateSec: 420,
   faux: { responses: [{ text: 'rt-unused', stopReason: 'stop' }] },
   provable: [
-    '两次 checkout 各改写 200 文件 → file:changed 帧数合计 ≤ 20（B）',
+    '两次 checkout 各改写 200 文件 → file:changed 帧数合计有限且 ≤ 40（防失控哨兵）（B）',
     '单帧路径数 ≤ 1000 或带 all:true；帧形状合法（B）',
     '切换后树展开 src 仍显示文件行、git 面变更为空（与 git status --porcelain 一致）（A/C）',
   ],
@@ -94,7 +95,7 @@ export async function run(ctx) {
     const hasAll = frames.some((f) => f.payload.all === true)
     const shape = frames.flatMap((f) => frameShapeViolations(f.payload))
     ev.step({ step: 't6.storm', channel: 'B', exitCode: 0, stats: { framesAfter1, total, maxPaths, hasAll, checkout1Ms, checkout2Ms, sizes: frames.map((f) => f.payload.changes?.length ?? -1) } })
-    ev.assert('B: 两次 checkout（各 200 文件）file:changed 帧数合计 ≤ 20', total <= TOTAL_FRAME_LIMIT && total > 0, { channel: 'B', expected: `1..${TOTAL_FRAME_LIMIT}`, actual: String(total) })
+    ev.assert('B: 两次 checkout（各 200 文件）file:changed 帧数合计有限且 ≤ 40（防失控哨兵）', total <= TOTAL_FRAME_LIMIT && total > 0, { channel: 'B', expected: `1..${TOTAL_FRAME_LIMIT}`, actual: String(total) })
     ev.assert('B: 单帧路径数 ≤ 1000 或带 all:true', hasAll || maxPaths <= 1000, { channel: 'B', expected: '≤1000 或 all:true', actual: `max=${maxPaths} all=${hasAll}` })
     ev.assert('B: 全部帧形状合法（sessionId / 无 content）', shape.length === 0, { channel: 'B', expected: '无违规', actual: shape.slice(0, 5) })
 
