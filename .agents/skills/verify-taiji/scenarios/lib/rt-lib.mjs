@@ -238,9 +238,57 @@ export async function expectImageLoaded(page, timeoutMs = 30_000) {
   }
 }
 
-/** 触发 renderer 补偿边沿（E17 预览面切片的 window focus 监听；事件驱动同步点，非等待窗）。 */
+/** 触发 renderer 补偿边沿（E17 统一入口的 window focus 监听；事件驱动同步点，非等待窗）。 */
 export function dispatchWindowFocus(page) {
   return page.evaluate(() => window.dispatchEvent(new Event('focus')))
+}
+
+/** 触发失焦形态（C1：失焦期间外部改动 — 补偿监听只消费 focus / visibility，blur 仅作状态语义标记）。 */
+export function dispatchWindowBlur(page) {
+  return page.evaluate(() => window.dispatchEvent(new Event('blur')))
+}
+
+/** 侧栏切到「会话」tab 并按 label 选中 session（等 panel-session-label 文本 = label 确认切换落定）。 */
+export async function openSessionsTabAndSelect(ui, label) {
+  await ui.click('button[title="会话"]', { timeoutMs: 15_000 })
+  const rowSel = `.session-item[aria-label="${label}"]`
+  const expanded = await ui.attr('testid=default-project-anchor', 'aria-expanded').catch(() => null)
+  if (expanded !== null && expanded !== 'true') await ui.click('testid=default-project-anchor')
+  try {
+    await ui.expectVisible(rowSel, { timeoutMs: 8_000 })
+  } catch {
+    await ui.click('testid=session-mode-flat', { timeoutMs: 5_000 })
+    await ui.expectVisible(rowSel, { timeoutMs: 20_000 })
+  }
+  await ui.click(rowSel, { timeoutMs: 30_000 })
+  await ui.expectText('testid=panel-session-label', label, { timeoutMs: 30_000 })
+}
+
+/** 侧栏切到「文件」tab 并等文件树根可见（FileView 挂载 = 树面重新可见）。 */
+export async function openFileTabOnly(ui) {
+  await ui.click('button[title="文件"]', { timeoutMs: 30_000 })
+  await ui.expectVisible('testid=file-view-root', { timeoutMs: 30_000 })
+}
+
+/** 条件等待 WS 帧视图满足谓词（B 通道计数断言前的事件驱动收敛点；超时抛错带最近帧摘要）。 */
+export async function waitForWsFrames(ws, since, predicate, timeoutMs = 30_000, label = 'WS 帧条件') {
+  const deadline = Date.now() + timeoutMs
+  let view = ws.since(since)
+  for (;;) {
+    view = ws.since(since)
+    if (predicate(view)) return view
+    if (Date.now() >= deadline) {
+      throw new RtLibError(`${label} 未在 ${timeoutMs}ms 内满足`, {
+        evidence: { recent: view.frames.slice(-20).map((f) => `${f.dir}:${f.type}${f.payload?.sessionId ? `(${f.payload.sessionId})` : ''}`) },
+      })
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** 按 sessionId 过滤 renderer 发出的某类 RPC 帧（B 通道「某分区零重拉」计数）。 */
+export function sentFramesForSession(wsView, type, sessionId) {
+  return wsView.sentFrames(type).filter((f) => f.payload?.sessionId === sessionId)
 }
 
 /** 打开 composer 行首命令浮层并点击指定文本的候选项（slash / skill 路）。 */
