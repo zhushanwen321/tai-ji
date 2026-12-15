@@ -269,3 +269,166 @@ export async function waitFileReadSent(ws, since, predicate, timeoutMs = FRAME_W
 export function fileReadReplies(ws, since) {
   return ws.since(since).receivedFrames('file.read:result')
 }
+
+// ── gitpanel 枝（realtime-file-refresh G 系）共用原语 ──
+
+/** git 面板四态 pill 文案（zh / en 双语组；GitPanel pillLabel）。 */
+export const GIT_PILL = {
+  clean: ['干净', 'Clean'],
+  staged: ['已暂存', 'Staged'],
+  dirty: ['有改动', 'Dirty'],
+  conflict: ['冲突', 'Conflict'],
+}
+
+/** 读 git 面板四态 pill 当前文本（无 panel → null）。 */
+export function readGitPill(page) {
+  return page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="drawer-panel"]')
+    const span = panel
+      ? Array.from(panel.querySelectorAll('span')).find(
+          (el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto'),
+        )
+      : null
+    return span ? (span.textContent?.trim() ?? null) : null
+  })
+}
+
+/** 等 git 面板 pill 落入期望集合（labels: string[]，zh/en 双语组）。 */
+export async function waitGitPill(page, labels, timeoutMs = 30_000) {
+  await page.waitForFunction(
+    (l) => {
+      const panel = document.querySelector('[data-testid="drawer-panel"]')
+      const span = panel
+        ? Array.from(panel.querySelectorAll('span')).find(
+            (el) => el.className.includes('px-1.5') && el.className.includes('font-medium') && el.className.includes('ml-auto'),
+          )
+        : null
+      return l.includes(span?.textContent?.trim())
+    },
+    labels,
+    { timeoutMs },
+  )
+  return readGitPill(page)
+}
+
+/**
+ * 读 git 面板变更集行（[data-testid="git-file-scroll"] 内 li）：[{ badge, path }]。
+ * 行结构：li > span(statusBadge) + span(path) + Button(git-inject-file)；取 li 的直接子 span 前两个。
+ */
+export function readGitPanelRows(page) {
+  return page.evaluate(() => {
+    const scroller = document.querySelector('[data-testid="git-file-scroll"]')
+    if (!scroller) return []
+    return Array.from(scroller.querySelectorAll('li')).map((li) => {
+      const spans = li.querySelectorAll(':scope > span')
+      return { badge: spans[0]?.textContent?.trim() ?? '', path: spans[1]?.textContent?.trim() ?? '' }
+    })
+  })
+}
+
+/** git status --porcelain 逐条解析（不 trim 行首空白，保 XY 双列完整；GIT_OPTIONAL_LOCKS=0 防写 index）。 */
+export function porcelainEntries(cwd) {
+  const out = execFileSync('git', ['status', '--porcelain'], {
+    cwd,
+    encoding: 'utf-8',
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  })
+  return out
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => ({ xy: line.slice(0, 2), path: line.slice(3) }))
+}
+
+/**
+ * porcelain XY → Git 面板徽标字母（runtime git-status-parser xyToGitStatus + GitPanel statusBadge 同口径）。
+ * untracked → '?'（面板）/ added → 'A' / deleted → 'D' / renamed → 'R' / unmerged → 'U' / 其余 → 'M'。
+ */
+export function panelBadgeForXy(xy) {
+  const x = xy[0] ?? ' '
+  const y = xy[1] ?? ' '
+  if (x === 'U' || y === 'U' || (x === 'D' && y === 'D') || (x === 'A' && y === 'A')) return 'U'
+  if (x === '?' && y === '?') return '?'
+  if (x === 'A') return 'A'
+  if (x === 'D' || y === 'D') return 'D'
+  if (x === 'R' || x === 'C') return 'R'
+  return 'M'
+}
+
+/**
+ * porcelain XY → 文件树角标 { badge, className }（FileTreeRow gitBadge / gitBadgeClass 同口径；
+ * untracked 在树行显示为 A 绿底——与面板的 '?' 不同）。
+ */
+export function treeBadgeForXy(xy) {
+  const x = xy[0] ?? ' '
+  const y = xy[1] ?? ' '
+  if (x === 'U' || y === 'U' || (x === 'D' && y === 'D') || (x === 'A' && y === 'A')) {
+    return { badge: 'U', className: 'bg-danger-soft text-danger' }
+  }
+  if (x === '?' && y === '?') return { badge: 'A', className: 'bg-success-soft text-success' }
+  if (x === 'A') return { badge: 'A', className: 'bg-success-soft text-success' }
+  if (x === 'D' || y === 'D') return { badge: 'D', className: 'bg-danger-soft text-danger' }
+  if (x === 'R' || x === 'C') return { badge: 'R', className: 'bg-info-soft text-info' }
+  return { badge: 'M', className: 'bg-warn-soft text-warn' }
+}
+
+/** 等 git 面板行集合与期望一致（[{path, badge}]，顺序无关）。 */
+export async function waitGitPanelRows(page, expected, timeoutMs = 30_000) {
+  const norm = (rows) => rows.map((r) => `${r.path}:${r.badge}`).sort().join('|')
+  const want = norm(expected)
+  const deadline = Date.now() + timeoutMs
+  let last = []
+  for (;;) {
+    last = await readGitPanelRows(page)
+    if (norm(last) === want) return last
+    if (Date.now() >= deadline) {
+      throw new RtLibError(`git 面板行未在 ${timeoutMs}ms 内与期望一致`, {
+        hint: '核对 git.status reply 与渲染行 badge/path（徽标字母口径 = panelBadgeForXy）',
+        evidence: { expected: want, actual: norm(last), rows: last },
+      })
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** 读文件树某文件行的 git 角标（跳过文件名 span）：{ badge, className } | null。 */
+export function readTreeBadge(page, relPath) {
+  return page.evaluate((p) => {
+    const row = document.querySelector(`[data-testid="file-tree-file-${p}"]`)
+    if (!row) return null
+    const badge = Array.from(row.querySelectorAll('span')).find(
+      (el) => !el.classList.contains('fname') && /^[AMDU]$/.test((el.textContent ?? '').trim()),
+    )
+    if (!badge) return null
+    return { badge: (badge.textContent ?? '').trim(), className: String(badge.className ?? '') }
+  }, relPath)
+}
+
+/** 打开右抽屉并确保 git tab 激活（抽屉已开则不重复点 toggle；默认 activeTab='git'，显式点 drawer-tab-git 兜底）。 */
+export async function openDrawerGitTab(ui, page) {
+  const alreadyOpen = await page.locator('[data-testid="drawer-panel"]').isVisible().catch(() => false)
+  if (!alreadyOpen) await ui.click('testid=drawer-toggle', { timeoutMs: 15_000 })
+  await ui.expectVisible('testid=drawer-panel', { timeoutMs: 15_000 })
+  const gitTab = page.locator('[data-testid="drawer-tab-git"]')
+  if ((await gitTab.count()) > 0) {
+    await gitTab.first().click({ timeout: 5_000 }).catch(() => null)
+  }
+}
+
+/** 点击 git 面板操作按钮（stage=暂存 / unstage=取消暂存 / commit=提交；zh/en 文本正则）。 */
+export async function clickGitPanelButton(page, kind) {
+  const map = {
+    stage: /^(暂存|Stage)$/,
+    unstage: /^(取消暂存|Unstage)$/,
+    commit: /^(提交|Commit)$/,
+  }
+  const btn = page.locator('[data-testid="drawer-panel"] button').filter({ hasText: map[kind] })
+  await btn.first().waitFor({ state: 'visible', timeout: 15_000 })
+  await btn.first().click({ timeout: 15_000 })
+}
+
+/** 填 git 面板 commit message 输入框（[data-testid="drawer-panel"] input）。 */
+export async function fillGitCommitMessage(page, text) {
+  const input = page.locator('[data-testid="drawer-panel"] input').first()
+  await input.waitFor({ state: 'visible', timeout: 15_000 })
+  await input.fill(text, { timeout: 15_000 })
+}
