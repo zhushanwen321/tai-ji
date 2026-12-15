@@ -60,7 +60,7 @@ const strArg = (v) => (typeof v === "string" ? v.trim() : "");
 // WORKER_IIFE_HOST_DECLARED_NAMES）不含 branch——脚本作用域无此注入物，缺失即运行期
 // ReferenceError（2026-12-14 实证）。由本壳提供与 zcode 壳同款直通实现：声明拓扑
 // 零运行时事件，pi 无泳道概念，直通即等价。
-const branch = (label, fn) => fn();
+// branch 已由沙箱 8 形参声明直通注入（worker-script-builder WORKER_SANDBOX_HOST_NAMES），壳不再 shim
 {
   const raw = $ARGS || {};
   if (raw.base !== undefined) args.base = strArg(raw.base);

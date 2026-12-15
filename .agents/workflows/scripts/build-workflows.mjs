@@ -23,7 +23,7 @@
 // pi 管线（zcode 产物 = 壳 + 观测层 + shared 原文，零转换；pi 产物 = 壳 + 观测层 +
 // shared 原生翻译）：
 //   [原生翻译] 构建期 AST 切轨（E11）：.ask<T>( 全形态展开为恒信封 agent(opts) 派发点
-//   （persona 前置 + SCHEMA_BY_KEY 取表 + $MODEL 透传 + 失败回 { __invalidAsk }），
+//   （persona 前置 + SCHEMA_BY_KEY 取表 + $CTX?.model 透传 + 失败回 { __invalidAsk }），
 //   句柄解析按 AST 词法作用域树（互斥分支同名 const 合法；同块内 let 声明-赋值唯一
 //   配对；第二个 constructor 写点/动态句柄/未登记 schemaKey 构建 fail-fast，不退回
 //   运行时 shim）。branch(...) 调用原样透传（pi 沙箱第 8 形参承接）；产物零 .ask()/
@@ -220,10 +220,10 @@ export function extractSchemaKeys(piTpl) {
 
 // ── 原生 AST 翻译（E11；api.md §3 语义表的唯一实现）──
 // 展开语义：h.ask<T>(prompt) → 局部 IIFE——
-//   raw = await agent({ name, prompt: persona + "\n\n" + prompt, schema: SCHEMA_BY_KEY["T"], model: $MODEL })
+//   raw = await agent({ name, prompt: persona + "\n\n" + prompt, schema: SCHEMA_BY_KEY["T"], model: $CTX.model })
 //   raw.ok === true → raw.value；否则 { __invalidAsk: "<code>: <message>" }
-// persona 前置、model 透传（$MODEL = pi 引擎注入的 run 级模型 override，脚本不显式传时
-// 引擎 fallback 链自动补齐；未 override 时 undefined = 引擎默认继承主会话模型）、
+// persona 前置、model 透传（$CTX?.model = workflow2 沙箱 ctx 的 run 级模型 override，
+// 未 override 时 undefined = agent() 引擎 fallback 链自动补齐主会话模型）、
 // 每次独立派发（无 reuse）；基元类型/无泛型 ask 不带 schema。
 // 句柄解析：AST 词法作用域树（互斥分支块/兄弟函数同名声明是不同绑定；同块内 let 无
 // 初始化声明与唯一后续赋值配对）。任何静态不可判定形态 fail-fast，不退回运行时 shim。
@@ -376,7 +376,7 @@ export function translateNativeAsk(src, schemaKeys, name, opts = {}) {
 
       const replacement = `(async () => {\n  const __wfAskPromptArg = (${promptText});\n` +
         `  const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\\n") : __wfAskPromptArg;\n` +
-        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt${schemaSnippet}, model: $MODEL });\n` +
+        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt${schemaSnippet}, model: $CTX.model });\n` +
         `  return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };\n})()`;
       edits.push({ start: node.getStart(sf), end: node.getEnd(), text: replacement });
     }
@@ -723,12 +723,12 @@ for (const name of NAMES) {
   const zcOut = stitch(zcTpl, sharedFull);
   const piOut = stitch(piTpl, piShared);
 
-  // branch 双壳对账（裁决 ②）：登记面 workflow 的 zcode 壳与 pi 产物各恰一份
-  // (label, fn) => fn() 直通 shim——zcode 引擎原生注入 branch，pi 引擎不注入
-  // （worker-script-builder 注入物 { agent, parallel, pipeline, phase, log, $ARGS,
-  // $WORKSPACE, $BUDGET }），两壳各自补齐使 shared 零平台分支。[HISTORICAL] 本检查
-  // 曾断言「pi 产物顶层零本地 branch 声明（沙箱第 8 形参）」，假设与引擎实装不符，
-  // 2026-12-14 纠正（见 BRANCH_SHELL_SHIM 注释）。
+  // branch 双壳对账（裁决 ② → workflow2 终态修订）：两平台 branch 注入面已分叉——
+  // zcode 引擎不注入 branch，zcode 壳仍自带直通 shim（BRANCH_SHELL_SHIM 登记面）；
+  // pi 侧引擎已换代 workflow2 沙箱，branch 是 8 形参声明直通原语
+  // （worker-script-builder WORKER_SANDBOX_HOST_NAMES：$ARGS/$CTX/agent/phase/log/
+  // signal/require/branch），pi 壳自带 shim = 产物顶层撞宿主保留名 → 真机 SyntaxError
+  // （B15 实测「Identifier 'branch' has already been declared」），故 pi 壳恒禁 shim。
   const shimCount = zcOut.split(BRANCH_SHIM_LITERAL).length - 1;
   const shimWant = BRANCH_SHELL_SHIM.has(name) ? 1 : 0;
   if (shimCount !== shimWant) {
@@ -736,8 +736,8 @@ for (const name of NAMES) {
   }
   {
     const piShimCount = piOut.split(PI_BRANCH_SHIM_LITERAL).length - 1;
-    if (piShimCount !== shimWant) {
-      throw new Error(`${name}: pi 产物 branch 直通 shim 份数 ${piShimCount} ≠ 登记值 ${shimWant}（pi 引擎不注入 branch，登记面 workflow 的 pi 壳必须自带直通实现）`);
+    if (piShimCount !== 0) {
+      throw new Error(`${name}: pi 产物 branch shim 份数 ${piShimCount} ≠ 0（workflow2 沙箱第 8 形参原生注入 branch，pi 壳 shim = 顶层撞保留名 SyntaxError）`);
     }
   }
 
