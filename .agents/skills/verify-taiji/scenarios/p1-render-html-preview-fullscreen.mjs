@@ -191,12 +191,13 @@ export async function run(ctx) {
     // 宽度回归锁：DialogContent 基类 max-w-lg 曾把「全屏」限成 512px（twMerge 里 w 与 max-w
     // 不同组）——全屏宽度必须接近视口
     const dialogBox = await page.locator('[data-testid="html-preview-fullscreen-dialog"]').boundingBox()
-    const viewport = page.viewportSize()
-    const widthRatio = dialogBox && viewport ? dialogBox.width / viewport.width : 0
+    // page.viewportSize() 在 CDP 直连 Electron 时为 null，取真实窗口内宽
+    const viewportWidth = await page.evaluate(() => window.innerWidth)
+    const widthRatio = dialogBox && viewportWidth ? dialogBox.width / viewportWidth : 0
     ev.assert('A: 全屏 Dialog 宽度 ≥ 视口 90%', widthRatio >= 0.9, {
       channel: 'A',
-      expected: 'dialog.width / viewport.width ≥ 0.9',
-      actual: `ratio=${widthRatio.toFixed(3)} (${dialogBox?.width ?? '?'}px / ${viewport?.width ?? '?'}px)`,
+      expected: 'dialog.width / window.innerWidth ≥ 0.9',
+      actual: `ratio=${widthRatio.toFixed(3)} (${dialogBox?.width ?? '?'}px / ${viewportWidth}px)`,
     })
     await ev.shot(await instance.page(), 'html-preview-fullscreen')
 
@@ -217,7 +218,7 @@ export async function run(ctx) {
     await page.waitForFunction(
       () => {
         const btn = document.querySelector('[data-testid="html-preview-open-browser"]')
-        return !!btn && !(btn as HTMLButtonElement).disabled
+        return !!btn && !btn.disabled
       },
       null,
       { timeout: 15_000 },

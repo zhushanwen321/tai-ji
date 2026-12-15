@@ -224,8 +224,9 @@
 | `mobile-permission-sheet-attribution` | 36 | 无归属一等分支/拒绝在左/过期关 Sheet+错误条 | 修复 A7 后全绿 |
 | `mobile-model-switch-ui` | 26 | 思考档四段映射/chip 短词/回执一致 | 修复 A8 后全绿 |
 | `mobile-subagent-panel` | 27 | 两级 Sheet/停止/执行记录历史派生 | 修复 A9 后全绿 |
-| `mobile-disconnect-reconnect` | 22 | 断线条/视图草稿保持/预算耗尽落连接页 | |
+| `mobile-disconnect-reconnect` | 22+扩展段 | 断线条/视图草稿保持/预算耗尽落连接页 + T15 扩展段（2026-12-16 session-summary-channel 交付补登）：offline→online（setOffline 探测分流）/ SIGTERM 1001→restarting 文案 / SIGKILL 1006→reconnecting 文案 / token 轮换 1008→failed 页 failedHostClosed 文案或凭据重摄先行落 token-input（真机事实分支）+ shell-failed-retry 点击恢复 |
 | `mobile-preferences-session-exit` | 27 | 偏好持久化/已退出会话恢复链路 | A11 裁决后断言形态（2026-10-25 主 agent 裁决：点开 dead 即惰性恢复为产品机制，语义修订呈报 D5） |
+| `mobile-session-summary-list` | 实跑后回填 | 会话列表四态点亮（session-summary-channel T14）：subagent 运行计数 pill + workflow 运行计数 + form 挂起「待回答」pill + done/stopped/error 三种终态翻转（不再需要点开即正确）+ session.summary upsert 帧取证（帧数/字节 ≤1.2KB）；mock-http 三演员隔离队列（subagent/workflow 孙进程 faux 不可达） | E 程序「会话摘要投影 + 增量通道」真机面；e2e-map E2E-SESSUM-01 登记 |
 | `mobile-tool-detail-sheet` | 44 | 成员行→工具详情三段/复制回读（拒绝不进反馈态）/步进尾边界与兄弟序/查看差异同槽替换与归还/四状态翻转/数据形态（4KB marker、8KB 折叠、纯文本注入面）/撤回空态/路由离开关闭 | mobile-v3 P0 枝 2（2026-12-05 实跑 pass，--strict；「未收到结果」与 diff 内容两条 notProvable 登记） |
 | `mobile-tool-detail-a11y` | 40 | command 回归/键盘 Enter·Space+Tab 陷阱/读屏语义/preventScroll/遮罩与下拉关闭（96·97·快扫 60·15 四形态 CDP 触屏）/步进不改起点/链路三通道归还/popstate/起点隔离/中止行态/外部删除/clipboard 缺失页 | mobile-v3 P0 枝 2（2026-12-05 实跑 pass，--strict；下拉手势 = 合成 PointerEvent 直派发 grip zone，CDP 触屏 headless 下不产 pointer move/up——gotchas 登记） |
 | `mobile-diff-review-sheet` | 37 | 三入口（变更集卡文件行/整卡/Markdown 链接）/只读行号槽（injectable=false）/rail 徽标与行数同源/untracked A 徽标无行数/binary 切出切回/非 git 预览中性文案/路由离开与重进不重开/整卡入口+折叠 chevron/相对与绝对 href 白名单正反/裸 basename 直开/越界双 reject 错误态+footer 仅关闭/symlink file.read 兜底 | mobile-v3 P0 枝 3（2026-12-05 实跑 pass，--strict；四条 notProvable 登记：unmerged 不可达、stale 竞态单测承载、fold/rail/键盘归 T2b、.md-filepath 焦点归还落 body（A89 同族）、歧义浮层无生产者（.md-filepath 直开等价）、链接化帧序敏感——后三条见 docs/todo/mobile-changeset-card-history-reload.md 与剧本 notProvable） |
