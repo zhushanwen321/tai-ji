@@ -44,7 +44,7 @@ export function makeTempRepo(prefix, spec = {}) {
     fs.mkdirSync(path.dirname(path.join(cwd, rel)), { recursive: true })
     fs.writeFileSync(path.join(cwd, rel), content)
   }
-  git(cwd, ['init', '-q'])
+  git(cwd, ['init', '-q', '-b', 'main'])
   git(cwd, ['add', '-A'])
   git(cwd, ['-c', 'user.name=rt-verify', '-c', 'user.email=rt-verify@local', 'commit', '-qm', 'init'])
   return { cwd, cleanup: () => fs.rmSync(cwd, { recursive: true, force: true }) }

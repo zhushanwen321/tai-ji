@@ -4,7 +4,8 @@
  * 场景（acceptance.md T8，既有交互、不新增 testid）：
  * ① 展开中目录 A 被外部 rm -rf → A 自身重拉失败（not_found → error 态），其父目录（顶层根）重拉成功后 A 行从树中消失
  *    （A 的 error 占位是否短暂出现取决于与根重拉的先后，不作断言）。
- * ② 持久错误态用权限形态：另一展开中目录 B 先 touch 子项（产事件）再同刻 chmod 000 → 重拉失败 →
+ * ② 持久错误态用权限形态：另一展开中目录 B 先 touch 子项（供恢复后核对）再同刻 chmod 000 → 目录级 rename B
+ *    事件 → B 重拉失败（EACCES）→
  *    `file-tree-error-B` 占位行持久出现；点击占位行 = 折叠 B；再点击 B 目录行 = 重发 file.tree.expand（error → 重试
  *    分支，仍 000 → 失败保持折叠）；chmod 755 后再点击 B 目录行 → loaded 态显示子项（含 touch 的 trigger 文件）。
  * ③ 同帧内另一个目录 C 的新建文件照常出现（其他面照常）。
@@ -27,7 +28,7 @@ export const meta = {
     'chmod 755 后再点 B 目录行 → loaded 态显示子项（A/B）',
     '同帧内目录 C 的新建文件照常出现（A）',
   ],
-  notProvable: ['A 的 error 占位是否短暂出现（与根重拉先后有关，acceptance 明示不作断言）', 'chmod 本身是否产 fs 事件（用 touch 子项作确定性触发，chmod 同刻完成）'],
+  notProvable: ['A 的 error 占位是否短暂出现（与根重拉先后有关，acceptance 明示不作断言）', '子文件 B/trigger.ts 的独立事件（darwin 与 chmod 合并只报目录，acceptance 的「重拉失败」由目录级事件触发）'],
 }
 
 export async function run(ctx) {
@@ -69,7 +70,10 @@ export async function run(ctx) {
     fs.chmodSync(path.join(repo.cwd, 'B'), 0o000)
     writeFile(repo.cwd, 'C/new.txt', 'new\n')
     ev.step({ step: 't8.external-ops', channel: 'C', exitCode: 0, stats: { bMode: (fs.statSync(path.join(repo.cwd, 'B')).mode & 0o777).toString(8), cNew: fs.existsSync(path.join(repo.cwd, 'C/new.txt')) } })
-    await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'B/trigger.ts'), evtCursor2)
+    // darwin 实测：「建子文件 + 同刻 chmod 000」只报 rename B（子文件事件合并到目录）——等待目录级事件帧；
+    // 该帧经 E8「展开中目录自身也重拉」触发 B 的重拉（失败 → error 占位）
+    await waitFileChanged(protocol, sid, (p) => p.changes?.some((c) => c.path === 'B' || c.path === 'B/trigger.ts'), evtCursor2)
+    ev.attach('t8-frames', JSON.stringify(protocol.events.slice(evtCursor2).filter((e) => e.type === 'file:changed').map((e) => ({ at: e.receivedAt, changes: e.payload.changes, all: e.payload.all })), null, 1))
     // C 照常出现（其他面不受影响）
     await ui.expectVisible('testid=file-tree-file-C/new.txt', { timeoutMs: 30_000 })
     ev.assert('A: 同帧内目录 C 的新建文件照常出现（其他面照常）', true, { channel: 'A', expected: 'file-tree-file-C/new.txt 可见', actual: '可见' })
