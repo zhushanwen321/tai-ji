@@ -1934,15 +1934,17 @@ async function main(): Promise<Record<string, unknown>> {
     // 聚合裁决（reviewer 全部返回后、fixer 派发前；对齐 review-fix-loop 聚合层）：
     // 跨维度合并去重 / 证据裁决三档（只有 evidence 进修复队列）/ 跨轮身份对齐 / 修复分组
     /**
-     * 盘上聚合报告合成：解析 aggregated.md 的「问题表」（| ID | 严重度 | 来源维度 | 文件 | 证据 | 修复方向 |）
-     * 与「修复分组表」（| 组ID | 问题ID | 涉及文件 | 分组依据 |）。列数不符 / groups 未覆盖全部 issue id /
-     * 零表格 / 非 minor 严重度 → null（fail-closed 不变——must-fix 级不允许绕过正常校验通道）。
+     * 盘上聚合报告合成：解析 aggregated.md 的「问题表」与「修复分组表」两个 md 表格（聚合员自己的
+     * 序列化，非文本猜测）。形态容错（2026-12-16 三轮真实报告实证）：cell 内裸 "|"（代码 union）按
+     * 首列锚定 + 中段并回；表头/分隔行按去粗体归一跳过；文件分隔符 ; 与 ； 双支持；问题表允许含
+     * downgraded 披露行（不在分组表 → adjudication=downgraded 只披露不修，与下游过滤语义一致）。
+     * 结构性失败（列数不足 / 分组引用未知 id / 零表格 / 非 minor 严重度行）→ null，fail-closed 不变。
      */
     function synthesizeAggregationFromReport(path: string): Aggregation | null {
         try {
             const raw = require("fs").readFileSync(path, "utf8");
             if (!raw.includes("## 问题表") || !raw.includes("## 修复分组表")) return null;
-            // cell 内裸 "|"（如代码 union `A|B`）会撑裂列数——首列锚定 + 中段并回策略见各消费处
+            const normCell = (c: string) => c.replace(/\*/g, "").trim();
             const parseTable = (header: string, skipHeaderCell: string): string[][] => {
                 const seg = raw.split(header)[1] ?? "";
                 const rows: string[][] = [];
@@ -1952,9 +1954,9 @@ async function main(): Promise<Record<string, unknown>> {
                         if (rows.length > 0) break;
                         continue;
                     }
-                    const cells = t.split("|").slice(1, -1).map((c) => c.trim());
-                    if (cells[0] === skipHeaderCell) continue; // 列名行
+                    const cells = t.split("|").slice(1, -1).map(normCell);
                     if (cells.every((c) => /^-{2,}$/.test(c))) continue; // 分隔行
+                    if (cells[0].replace(/\s/g, "") === skipHeaderCell) continue; // 列名行（容粗体）
                     rows.push(cells);
                 }
                 return rows;
@@ -1976,17 +1978,16 @@ async function main(): Promise<Record<string, unknown>> {
                     id,
                     title: `（盘上合成）${evidence.slice(0, 60)}`,
                     severity: "minor",
-                    files: files.split(";").map((f) => f.trim()).filter(Boolean),
+                    files: files.split(/[;；]/).map((f) => f.trim()).filter(Boolean),
                     evidence,
                     guidance,
                     adjudication: "evidence",
-                    sourceDims: [sourceDim || "unknown"],
+                    sourceDims: sourceDim.split(/\s*\+\s*/).filter(Boolean),
                 });
             }
             if (issues.length === 0) return null;
             const groups: NonNullable<Aggregation["groups"]> = [];
             for (const rawCells of parseTable("## 修复分组表", "组ID")) {
-                // 前 3 列（gid/issueIds/files）不含裸 "|"，note 并回多余段
                 const cells =
                     rawCells.length === 4
                         ? rawCells
@@ -1998,16 +1999,24 @@ async function main(): Promise<Record<string, unknown>> {
                 if (!gid || !issueIds) return null;
                 groups.push({
                     id: gid,
-                    issueIds: issueIds.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
-                    files: (files ?? "").split(";").map((f) => f.trim()).filter(Boolean),
+                    issueIds: issueIds.split(/[,，、]/).map((x) => x.trim()).filter(Boolean),
+                    files: (files ?? "").split(/[;；]/).map((f) => f.trim()).filter(Boolean),
                     note: note ?? "",
                 });
             }
             if (groups.length === 0) return null;
             const allIds = new Set(issues.map((i) => i.id));
+            // 分组引用了表外 id = 解析错位，fail-closed
             if (!groups.every((g) => g.issueIds.every((x) => allIds.has(x)))) return null;
+            // 不在分组表的行 = 只披露不修（downgraded/unverified 家族），按 downgraded 合成——
+            // 下游对非 evidence 条目只记披露不进修复队列，语义安全
             const covered = new Set(groups.flatMap((g) => g.issueIds));
-            if (issues.some((i) => !covered.has(i.id!))) return null;
+            for (const i of issues) {
+                if (!covered.has(i.id!)) {
+                    i.adjudication = "downgraded";
+                    i.note = "（盘上合成：不在修复分组表，按披露条目处理）";
+                }
+            }
             return { reportFile: path, issues, groups };
         } catch {
             return null;
