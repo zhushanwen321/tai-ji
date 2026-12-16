@@ -46,6 +46,9 @@ usage: |
 // 两平台同一套报错）。_runId 是 pi 引擎注入的内部字段，不属于业务参数，不进 args。
 const fs = require("fs");
 const { spawn } = require("child_process");
+
+// $CTX 双引擎兼容 shim（同 dev-merge-gates 壳；ask 翻译 model 位依赖，旧沙箱无注入）
+var $CTX = typeof $CTX !== "undefined" && $CTX ? $CTX : { model: void 0, thinkingLevel: void 0 };
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
 const numArg = (v) =>
   typeof v === "number" && Number.isFinite(v)

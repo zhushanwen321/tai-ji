@@ -83,6 +83,8 @@ const EXPECTED_CONSTRUCTOR_SITES = { "dev-merge-gates": 9, "pr-lifecycle": 9, me
 const BRANCH_SHELL_SHIM = new Set(["dev-merge-gates"]);
 export const BRANCH_SHIM_LITERAL = "const branch = (label: string, fn: () => Promise<void> | void): Promise<void> | void => fn();";
 export const PI_BRANCH_SHIM_LITERAL = "const branch = (label, fn) => fn();";
+export const PI_BRANCH_VAR_SHIM_LITERAL = 'var branch = typeof branch !== "undefined" && branch ? branch : (label, fn) => fn();';
+export const PI_CTX_VAR_SHIM_LITERAL = 'var $CTX = typeof $CTX !== "undefined" && $CTX ? $CTX : { model: void 0, thinkingLevel: void 0 };';
 
 // ── 原生翻译原语（api.md §3 构建期翻译契约；库消费 = B15 探针 import）──
 
@@ -723,21 +725,40 @@ for (const name of NAMES) {
   const zcOut = stitch(zcTpl, sharedFull);
   const piOut = stitch(piTpl, piShared);
 
-  // branch 双壳对账（裁决 ② → workflow2 终态修订）：两平台 branch 注入面已分叉——
-  // zcode 引擎不注入 branch，zcode 壳仍自带直通 shim（BRANCH_SHELL_SHIM 登记面）；
-  // pi 侧引擎已换代 workflow2 沙箱，branch 是 8 形参声明直通原语
-  // （worker-script-builder WORKER_SANDBOX_HOST_NAMES：$ARGS/$CTX/agent/phase/log/
-  // signal/require/branch），pi 壳自带 shim = 产物顶层撞宿主保留名 → 真机 SyntaxError
-  // （B15 实测「Identifier 'branch' has already been declared」），故 pi 壳恒禁 shim。
+  // branch 双壳对账（裁决 ② → workflow2 终态修订 → 2026-12-16 双引擎兼容修订）：
+  // zcode 引擎不注入 branch，zcode 壳自带直通 shim（BRANCH_SHELL_SHIM 登记面）；
+  // pi 侧两代引擎注入面分叉：新 workflow2 沙箱形参注入 branch（顶层 const/let shim 撞
+  // 保留名 SyntaxError，B15），旧沙箱无注入（无声明运行期 ReferenceError，2026-12-16
+  // 实证 TaiJi 捆绑旧版 pi-subagent-workflow 跑 dev-merge-gates 报 branch is not
+  // defined）——pi 壳统一发 var 兼容形态（var 重声明形参合法 + typeof 探测落 shim），
+  // 旧 const 形态恒禁。
   const shimCount = zcOut.split(BRANCH_SHIM_LITERAL).length - 1;
   const shimWant = BRANCH_SHELL_SHIM.has(name) ? 1 : 0;
   if (shimCount !== shimWant) {
     throw new Error(`${name}: zcode 壳 branch 直通 shim 份数 ${shimCount} ≠ 登记值 ${shimWant}（BRANCH_SHELL_SHIM 登记面；双壳各只有一份直通实现）`);
   }
   {
+    // pi 产物 branch shim 双形态对账（2026-12-16 修订）：
+    // - 旧 const 直通形态（PI_BRANCH_SHIM_LITERAL）恒禁——新引擎同作用域重声明保留名 = SyntaxError（B15）
+    // - 新 var 兼容形态（PI_BRANCH_VAR_SHIM_LITERAL）对登记 BRANCH_SHELL_SHIM 的名恒要求恰一份——
+    //   var 重声明宿主形参合法（新引擎注入值保留），旧引擎无注入时 typeof 探测落 shim（两代同构）
     const piShimCount = piOut.split(PI_BRANCH_SHIM_LITERAL).length - 1;
     if (piShimCount !== 0) {
-      throw new Error(`${name}: pi 产物 branch shim 份数 ${piShimCount} ≠ 0（workflow2 沙箱第 8 形参原生注入 branch，pi 壳 shim = 顶层撞保留名 SyntaxError）`);
+      throw new Error(`${name}: pi 产物旧 const branch shim 份数 ${piShimCount} ≠ 0（新引擎同作用域重声明保留名 SyntaxError；用 PI_BRANCH_VAR_SHIM_LITERAL 的 var 形态）`);
+    }
+    if (BRANCH_SHELL_SHIM.has(name)) {
+      const piVarShimCount = piOut.split(PI_BRANCH_VAR_SHIM_LITERAL).length - 1;
+      if (piVarShimCount !== 1) {
+        throw new Error(`${name}: pi 产物 var branch 兼容 shim 份数 ${piVarShimCount} ≠ 1（双引擎兼容 shim 登记面；shared 用 branch() 的名必须带）`);
+      }
+    }
+    {
+      // $CTX 同款对账（全部 pi 产物恒一份）：ask 翻译在 model 位发 $CTX.model，旧沙箱无注入
+      // 即 ReferenceError——var shim 对新引擎（注入保留）与旧引擎（落默认 undefined）同构。
+      const piCtxShimCount = piOut.split(PI_CTX_VAR_SHIM_LITERAL).length - 1;
+      if (piCtxShimCount !== 1) {
+        throw new Error(`${name}: pi 产物 $CTX 兼容 shim 份数 ${piCtxShimCount} ≠ 1（全部 pi 产物恒一份；ask 翻译 model 位依赖）`);
+      }
     }
   }
 

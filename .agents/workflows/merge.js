@@ -60,6 +60,9 @@ usage: |
 // 不属于业务参数，不进 args。未知键同理交给公共体白名单报错。
 const fs = require("fs");
 const { spawn } = require("child_process");
+
+// $CTX 双引擎兼容 shim（同 dev-merge-gates 壳；ask 翻译 model 位依赖，旧沙箱无注入）
+var $CTX = typeof $CTX !== "undefined" && $CTX ? $CTX : { model: void 0, thinkingLevel: void 0 };
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
 const splitList = (v) =>
   Array.isArray(v)

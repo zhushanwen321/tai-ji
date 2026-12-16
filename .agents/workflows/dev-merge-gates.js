@@ -55,12 +55,17 @@ const fs = require("fs");
 const { spawn } = require("child_process");
 const strArg = (v) => (typeof v === "string" ? v.trim() : "");
 
-// ── branch 声明直通 shim（双平台对等；api.md §3 裁决 ②）──
-// shared 中的 branch(label, fn) 包裹原文保留；pi 引擎宿主预声明名单（script-syntax.ts
-// WORKER_IIFE_HOST_DECLARED_NAMES）不含 branch——脚本作用域无此注入物，缺失即运行期
-// ReferenceError（2026-12-14 实证）。由本壳提供与 zcode 壳同款直通实现：声明拓扑
-// 零运行时事件，pi 无泳道概念，直通即等价。
-// branch 已由沙箱 8 形参声明直通注入（worker-script-builder WORKER_SANDBOX_HOST_NAMES），壳不再 shim
+// ── branch 双引擎兼容 shim（var 形态）──
+// shared 中的 branch(label, fn) 包裹原文保留。两代引擎注入面分叉：
+// - 新 workflow2 沙箱以形参直通注入 branch（worker-script-builder WORKER_SANDBOX_HOST_NAMES）
+// - 旧沙箱（含 TaiJi 捆绑 pi-subagent-workflow 旧版）无注入，缺声明即运行期 ReferenceError
+//   （2026-12-16 实证：dev-merge-gates 真机跑报 branch is not defined）
+// var 重声明宿主形参合法（新引擎注入值原样保留），typeof 探测旧引擎安全落 shim——两代同构直通。
+// 禁改回 const/let 形态：新引擎同作用域重声明保留名即 SyntaxError（B15 实证）。
+var branch = typeof branch !== "undefined" && branch ? branch : (label, fn) => fn();
+// $CTX 同款双引擎兼容（新沙箱注入 { model, thinkingLevel, ... }；旧沙箱无注入——
+// agent({ model: undefined }) 即继承默认，语义等价）。全部 pi 产物通用，非 branch 登记面专属。
+var $CTX = typeof $CTX !== "undefined" && $CTX ? $CTX : { model: void 0, thinkingLevel: void 0 };
 {
   const raw = $ARGS || {};
   if (raw.base !== undefined) args.base = strArg(raw.base);
