@@ -1841,9 +1841,11 @@ async function main(): Promise<Record<string, unknown>> {
     function synthesizeVerdictFromReport(path: string, dimName: string): ReviewerVerdict | null {
         try {
             const raw = require("fs").readFileSync(path, "utf8");
-            const m = raw.match(/^---\nverdict:\s*(\w+)\nmust_fix:\s*(\d+)\n---/);
-            if (!m) return null;
-            if (m[1] !== "pass" || Number(m[2]) !== 0) return null;
+            const block = raw.match(/^---\n([\s\S]*?)\n---/);
+            if (!block) return null;
+            const verdict = block[1].match(/^verdict:\s*(\w+)\s*$/m);
+            const mustFix = block[1].match(/^must_fix:\s*(\d+)\s*$/m);
+            if (!verdict || !mustFix || verdict[1] !== "pass" || Number(mustFix[1]) !== 0) return null;
             return { reportFile: path, mustFix: 0, suggestion: 0, issues: [] };
         } catch {
             return null;

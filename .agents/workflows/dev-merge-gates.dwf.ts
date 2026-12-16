@@ -298,7 +298,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-3a12a022"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-b7c7f92d"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -2142,9 +2142,11 @@ async function main(): Promise<Record<string, unknown>> {
     function synthesizeVerdictFromReport(path: string, dimName: string): ReviewerVerdict | null {
         try {
             const raw = require("fs").readFileSync(path, "utf8");
-            const m = raw.match(/^---\nverdict:\s*(\w+)\nmust_fix:\s*(\d+)\n---/);
-            if (!m) return null;
-            if (m[1] !== "pass" || Number(m[2]) !== 0) return null;
+            const block = raw.match(/^---\n([\s\S]*?)\n---/);
+            if (!block) return null;
+            const verdict = block[1].match(/^verdict:\s*(\w+)\s*$/m);
+            const mustFix = block[1].match(/^must_fix:\s*(\d+)\s*$/m);
+            if (!verdict || !mustFix || verdict[1] !== "pass" || Number(mustFix[1]) !== 0) return null;
             return { reportFile: path, mustFix: 0, suggestion: 0, issues: [] };
         } catch {
             return null;
