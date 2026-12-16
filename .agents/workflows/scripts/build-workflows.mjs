@@ -378,7 +378,7 @@ export function translateNativeAsk(src, schemaKeys, name, opts = {}) {
 
       const replacement = `(async () => {\n  const __wfAskPromptArg = (${promptText});\n` +
         `  const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\\n") : __wfAskPromptArg;\n` +
-        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt${schemaSnippet}, model: $CTX.model });\n` +
+        `  const __wfAskRaw = await agent({ name: ${nameText}, prompt: ${personaText} + "\\n\\n" + __wfAskPrompt + "\\n\\n提交契约（无例外）：以 structured_output 工具调用提交最终 JSON；该调用必须是本回合最后一个动作——调用后立即结束回合，不再输出任何文字 / 总结 / 复述。"${schemaSnippet}, model: $CTX.model });\n` +
         `  return __wfAskRaw.ok === true ? __wfAskRaw.value : { __invalidAsk: (__wfAskRaw.error && typeof __wfAskRaw.error.code === "string" ? __wfAskRaw.error.code : "step_failed") + ": " + (__wfAskRaw.error && typeof __wfAskRaw.error.message === "string" ? __wfAskRaw.error.message : "step failed without an error message") };\n})()`;
       edits.push({ start: node.getStart(sf), end: node.getEnd(), text: replacement });
     }
