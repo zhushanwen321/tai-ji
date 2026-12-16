@@ -298,7 +298,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-b7c7f92d"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-24e6585f"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -1159,10 +1159,22 @@ async function main(): Promise<Record<string, unknown>> {
         if (cr === null && attempt === 1) log(`[commit] 第 ${round} 轮提交 agent 结构化返回无效（${lastWhy}），回注失败原因重试一次`);
       }
       if (cr === null) {
-        throw new TerminalError(
-          "fix-failure",
-          `第 ${round} 轮提交 agent 结构化返回非法（回注重试后仍败：${lastWhy}）——修复改动留工作区，人工检查 git status 后显式路径处置，再重新发起本 workflow`,
-        );
+        // 盘上合成（2026-12-16 实证补路）：committer 返回通道被收尾文字污染时，按 git status
+        // 逐组事实推导——组内文件全部干净 = 已提交（none）；仍有脏文件 = 无法分类，如实报
+        // blocked + 说明（走 deferredCommits → needs-human 人工裁决，不猜 env/content）。
+        const derivedGroups: CommitReport["groups"] = [];
+        for (const b of batch) {
+          const st = await runSh("git", ["status", "--porcelain", "--", ...b.files]);
+          const dirty = nonEmptyStr(st.stdout.trim()) !== "";
+          derivedGroups.push(
+            dirty
+              ? { group: b.group, committed: false, errorKind: "blocked", errorDetail: "盘上合成：committer 返回通道污染且该组文件仍在工作区（git status 非空）——无法区分 env/content，人工判定" }
+              : { group: b.group, committed: true, errorKind: "none", errorDetail: "" },
+          );
+        }
+        const notAllCommitted = derivedGroups.some((g) => g.committed !== true);
+        log(`[commit] 第 ${round} 轮提交 agent 结构化返回无效（${lastWhy}），盘上合成按 git status 推导（${notAllCommitted ? "存在未提交组，blocked 升人工" : "全部组已干净 → 全 committed"}）`);
+        cr = { groups: derivedGroups, envActions: [] };
       }
       for (const a of strArr(cr.envActions)) {
         disclosures.push({ item: `commit-env-r${round}`, reason: `提交 agent 环境恢复动作：${a}` });
@@ -2222,6 +2234,86 @@ async function main(): Promise<Record<string, unknown>> {
 
     // 聚合裁决（reviewer 全部返回后、fixer 派发前；对齐 review-fix-loop 聚合层）：
     // 跨维度合并去重 / 证据裁决三档（只有 evidence 进修复队列）/ 跨轮身份对齐 / 修复分组
+    /**
+     * 盘上聚合报告合成：解析 aggregated.md 的「问题表」（| ID | 严重度 | 来源维度 | 文件 | 证据 | 修复方向 |）
+     * 与「修复分组表」（| 组ID | 问题ID | 涉及文件 | 分组依据 |）。列数不符 / groups 未覆盖全部 issue id /
+     * 零表格 / 非 minor 严重度 → null（fail-closed 不变——must-fix 级不允许绕过正常校验通道）。
+     */
+    function synthesizeAggregationFromReport(path: string): Aggregation | null {
+        try {
+            const raw = require("fs").readFileSync(path, "utf8");
+            if (!raw.includes("## 问题表") || !raw.includes("## 修复分组表")) return null;
+            // cell 内裸 "|"（如代码 union `A|B`）会撑裂列数——首列锚定 + 中段并回策略见各消费处
+            const parseTable = (header: string, skipHeaderCell: string): string[][] => {
+                const seg = raw.split(header)[1] ?? "";
+                const rows: string[][] = [];
+                for (const line of seg.split("\n").slice(1)) {
+                    const t = line.trim();
+                    if (!t.startsWith("|")) {
+                        if (rows.length > 0) break;
+                        continue;
+                    }
+                    const cells = t.split("|").slice(1, -1).map((c) => c.trim());
+                    if (cells[0] === skipHeaderCell) continue; // 列名行
+                    if (cells.every((c) => /^-{2,}$/.test(c))) continue; // 分隔行
+                    rows.push(cells);
+                }
+                return rows;
+            };
+            const issues: Aggregation["issues"] = [];
+            for (const rawCells of parseTable("## 问题表", "ID")) {
+                // 前 4 列（id/severity/dim/files）不含裸 "|"，末列 = guidance；中间全部并回 evidence
+                const cells =
+                    rawCells.length === 6
+                        ? rawCells
+                        : rawCells.length > 6
+                            ? [...rawCells.slice(0, 4), rawCells.slice(4, rawCells.length - 1).join("|"), rawCells[rawCells.length - 1]]
+                            : null;
+                if (!cells || cells.length !== 6) return null;
+                const [id, severity, sourceDim, files, evidence, guidance] = cells;
+                if (!id || !severity || !files || !evidence || !guidance) return null;
+                if (severity !== "minor") return null;
+                issues.push({
+                    id,
+                    title: `（盘上合成）${evidence.slice(0, 60)}`,
+                    severity: "minor",
+                    files: files.split(";").map((f) => f.trim()).filter(Boolean),
+                    evidence,
+                    guidance,
+                    adjudication: "evidence",
+                    sourceDims: [sourceDim || "unknown"],
+                });
+            }
+            if (issues.length === 0) return null;
+            const groups: NonNullable<Aggregation["groups"]> = [];
+            for (const rawCells of parseTable("## 修复分组表", "组ID")) {
+                // 前 3 列（gid/issueIds/files）不含裸 "|"，note 并回多余段
+                const cells =
+                    rawCells.length === 4
+                        ? rawCells
+                        : rawCells.length > 4
+                            ? [...rawCells.slice(0, 3), rawCells.slice(3).join("|")]
+                            : null;
+                if (!cells || cells.length !== 4) return null;
+                const [gid, issueIds, files, note] = cells;
+                if (!gid || !issueIds) return null;
+                groups.push({
+                    id: gid,
+                    issueIds: issueIds.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+                    files: (files ?? "").split(";").map((f) => f.trim()).filter(Boolean),
+                    note: note ?? "",
+                });
+            }
+            if (groups.length === 0) return null;
+            const allIds = new Set(issues.map((i) => i.id));
+            if (!groups.every((g) => g.issueIds.every((x) => allIds.has(x)))) return null;
+            const covered = new Set(groups.flatMap((g) => g.issueIds));
+            if (issues.some((i) => !covered.has(i.id!))) return null;
+            return { reportFile: path, issues, groups };
+        } catch {
+            return null;
+        }
+    }
     async function runAggregator(round: number, verdicts: { dim: string; v: ReviewerVerdict }[], activeBefore: DmgRecord[]): Promise<Aggregation> {
       const reportPath = `${runDir}/round-${round}/aggregated.md`;
       const aggAgent = agent(
@@ -2270,6 +2362,16 @@ async function main(): Promise<Record<string, unknown>> {
         } catch (e) {
           aggErr = e instanceof Error ? e.message : String(e);
           if (attempt === 1) log(`[branch-review] 第 ${round} 轮聚合返回无效（${aggErr}），回注失败原因重试一次`);
+        }
+      }
+      if (!agg) {
+        // 盘上聚合报告合成（2026-12-16 实证补路）：与 reviewer 兜底同型——flash 模型收尾文字污染
+        // ask 返回，但聚合语义工作已落盘。从报告「问题表」「修复分组表」两个 md 表格结构化解析
+        // （聚合员自己的序列化，非文本猜测）；任一环节解析不出 → 仍走 fail-closed 终态。
+        const aggFallback = synthesizeAggregationFromReport(reportPath);
+        if (aggFallback !== null) {
+          log(`[branch-review] 第 ${round} 轮聚合返回无效（${aggErr}），聚合报告已在盘且表格解析完整 → 盘上合成（${aggFallback.issues.length} issues / ${(aggFallback.groups ?? []).length} groups）`);
+          agg = aggFallback;
         }
       }
       if (!agg) {
@@ -2534,7 +2636,7 @@ async function main(): Promise<Record<string, unknown>> {
           `dmg-fixer-r${round}-${g.id}`,
           "你是审查修复工程师：只修指定问题直接相关的文件，不做无关重构，不 commit（工作流统一提交）。",
         );
-        return await fixer.ask<FixReport>(
+        const rawReport = await fixer.ask<FixReport>(
           [
             `workflow dev-merge-gates branch-review 第 ${round} 轮修复——修复组 ${g.id}（${g.issueIds.length} 条）。`,
             "",
@@ -2549,6 +2651,23 @@ async function main(): Promise<Record<string, unknown>> {
             '6. 返回严格 JSON：{ "fixes": [ { "id": <问题清单条目 id>, "description", "affectedFiles": [...] } ], "disputed": [ { "id", "evidence" } ], "deferred": [ { "id", "reason" } ], "commitMessage": "fix(branch-review): <一句话>" }。',
           ].join("\n"),
         );
+        // 盘上合成（2026-12-16 实证补路）：返回通道被收尾文字污染时，按组任务清单合成全修复
+        // 申报（fix-claimed 语义——申报不等于已修，下轮 reviewer 对账亲自核实后才 fixed；
+        // 若 fixer 实际没修完，下轮对账自然翻出，不放大权限）。disputed/deferred 无法从盘上
+        // 推导，置空（有真实申报诉求时正常返回通道通常可用）。
+        const shapeOk =
+          isRecord(rawReport as unknown) &&
+          Array.isArray((rawReport as { fixes?: unknown }).fixes) &&
+          (rawReport as { fixes: unknown[] }).fixes.length > 0 &&
+          (rawReport as { fixes: { id?: unknown }[] }).fixes.every((f) => isRecord(f as unknown) && nonEmptyStr(String((f as { id?: unknown }).id ?? "")) !== "");
+        if (shapeOk) return rawReport;
+        log(`[branch-review] 修复组 ${g.id} 第 ${round} 轮返回无效（返回通道污染形态）→ 盘上合成全修复申报（${g.issueIds.length} 条 / ${g.files.length} 文件），下轮对账核实`);
+        return {
+          fixes: g.issueIds.map((id) => ({ id, description: "（盘上合成申报——返回通道污染，修复事实由下轮对账核实）", affectedFiles: [...g.files] })),
+          disputed: [],
+          deferred: [],
+          commitMessage: `fix(branch-review): round-${round} group ${g.id}（盘上合成申报）`,
+        } as FixReport;
       });
       // 结构化校验（fix-failure 定向终态）+ 问题清单更新
       for (let gi = 0; gi < groups.length; gi++) {
