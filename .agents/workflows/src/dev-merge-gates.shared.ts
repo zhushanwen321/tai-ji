@@ -1837,6 +1837,18 @@ async function main(): Promise<Record<string, unknown>> {
     // 全部活跃条目（open + fix-claimed）而非仅本维度——跨维度合并条目归属无歧义。
     // 结构化校验失败防御（对齐下方聚合器同款机制）：同一 agent 回注失败原因重试一次——
     // 该类失败最常见形态是报告已写好、JSON 尾部字段错（计数漂移），重试只需重出有效 JSON；
+    /** 报告 frontmatter 合成 verdict（旧沙箱收尾文字污染回退）：pass + must_fix=0 → 收敛候选；否则 null。 */
+    function synthesizeVerdictFromReport(path: string, dimName: string): ReviewerVerdict | null {
+        try {
+            const raw = require("fs").readFileSync(path, "utf8");
+            const m = raw.match(/^---\nverdict:\s*(\w+)\nmust_fix:\s*(\d+)\n---/);
+            if (!m) return null;
+            if (m[1] !== "pass" || Number(m[2]) !== 0) return null;
+            return { reportFile: path, mustFix: 0, suggestion: 0, issues: [] };
+        } catch {
+            return null;
+        }
+    }
     // 仍败才 review-failure 终态（无降级完成形态的 CR 门语义不变）
     async function dispatchReviewer(dim: string, round: number, activeAll: DmgRecord[]): Promise<ReviewerVerdict> {
       const agentPath = `${AGENT_DIR}/review-${dim}.md`;
@@ -1887,6 +1899,16 @@ async function main(): Promise<Record<string, unknown>> {
         if (v === null && attempt === 1) log(`[branch-review] 维度 ${dim} 第 ${round} 轮结构化返回无效（${lastWhy}），回注失败原因重试一次`);
       }
       if (v === null) {
+        // 旧沙箱回退（2026-12-16 实证）：flash 模型在 structured_output 提交后惯性输出收尾文字，
+        // 旧引擎 ask 收集最终 assistant 消息 → 返回值无 reportFile（两次模型同型失败，三次运行）。
+        // 报告文件才是审查的真实产物且聚合层只读盘上报告——frontmatter verdict=pass 且 must_fix=0
+        // 时从报告文件合成收敛 verdict（issues 置空，聚合层读报告补面；suggestion 不进修复队列，
+        // 随分支带走符合 SKILL 分级）；非 pass 或有 must_fix 仍 review-failure 交人工。
+        const fallback = synthesizeVerdictFromReport(reportPath, dim);
+        if (fallback !== null) {
+          log(`[branch-review] 维度 ${dim} 第 ${round} 轮结构化返回无效（${lastWhy}），报告已在盘且 frontmatter pass/0 → 合成收敛 verdict（旧沙箱最终消息污染回退）`);
+          return fallback;
+        }
         throw new TerminalError(
           "review-failure",
           `维度 ${dim} 第 ${round} 轮结构化返回非法（回注重试后仍败：${lastWhy}）——对齐 dev-merge SKILL 1.7 CR 门语义按失败处置，检查模型/环境后重新发起本 workflow（报告目录 ${runDir}）`,
