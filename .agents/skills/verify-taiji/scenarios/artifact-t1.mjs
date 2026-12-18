@@ -13,9 +13,6 @@ import path from 'node:path'
 
 import { activateSession } from './lib-chat-log-ui.mjs'
 
-const SIDES = { side: 'real' }
-void SIDES
-
 export const meta = {
   id: 'artifact-trunk',
   priority: 'P0',
@@ -28,13 +25,16 @@ export const meta = {
       // turn1（触发对账边沿）
       { text: 'trigger reconcile 1', toolCalls: [{ name: 'bash', args: { command: 'echo trigger-1' } }], stopReason: 'toolUse' },
       { text: 'turn1 done', stopReason: 'stop' },
-      // turn2（artifact_register）
+      // turn2（先 tool_search 激活 deferred 的 artifact 四工具，再 artifact_register）
+      { text: 'search tools', toolCalls: [{ name: 'tool_search', args: { query: 'artifact_register artifact_present artifact_comments_list artifact_comment_respond', limit: 10 } }], stopReason: 'toolUse' },
       { text: 'register', toolCalls: [{ name: 'artifact_register', args: { path: 'index.html', kind: 'html' } }], stopReason: 'toolUse' },
       { text: 'turn2 done', stopReason: 'stop' },
-      // turn3（artifact_present）
+      // turn3（tool_search 兜底激活 + artifact_present）
+      { text: 'search tools 2', toolCalls: [{ name: 'tool_search', args: { query: 'artifact_register artifact_present artifact_comments_list artifact_comment_respond', limit: 10 } }], stopReason: 'toolUse' },
       { text: 'present', toolCalls: [{ name: 'artifact_present', args: { key: { providerId: 'file', artifactId: 'index.html' } } }], stopReason: 'toolUse' },
       { text: 'turn3 done', stopReason: 'stop' },
-      // turn4（deliver 后：comment respond adopted）
+      // turn4（deliver 后：tool_search 兜底激活 + comment respond adopted）
+      { text: 'search tools 3', toolCalls: [{ name: 'tool_search', args: { query: 'artifact_register artifact_present artifact_comments_list artifact_comment_respond', limit: 10 } }], stopReason: 'toolUse' },
       { text: 'respond', toolCalls: [{ name: 'artifact_comment_respond', args: { verdict: 'adopted' } }], stopReason: 'toolUse' },
       { text: 'responded', stopReason: 'stop' },
       // turn5（改稿对账边沿）
@@ -146,8 +146,10 @@ export async function run(ctx) {
     if (thread) break
     await new Promise((r) => setTimeout(r, 250))
   }
-  ev.assert('提交后线程 open 且 baseRevision = 当前 revision', thread && thread.state === 'open' && thread.baseRevision === ref.revision, {
-    channel: 'B', expected: `open + baseRevision=${ref.revision}`, actual: JSON.stringify(thread),
+  const listedNow = await protocol.call('artifact.list', { sessionId: sid }, { timeoutMs: 30_000 })
+  const currentRef = listedNow.artifacts.find((a) => a.artifactId === `${sid}/index.html`)
+  ev.assert('提交后线程 open 且 baseRevision = 当前 revision', thread && thread.state === 'open' && thread.baseRevision === currentRef?.revision, {
+    channel: 'B', expected: `open + baseRevision=${currentRef?.revision}`, actual: JSON.stringify(thread),
   })
   if (!thread) throw new Error('comment thread missing')
 
@@ -198,8 +200,9 @@ export async function run(ctx) {
   })
   if (needsReview) {
     const deliveries = needsReview.t.deliveries ?? []
-    ev.assert('投递记录含 accepted 与 delivered', deliveries.some((d) => d.deliveryId === deliveryId && d.status === 'accepted') && deliveries.some((d) => d.deliveryId === deliveryId && d.status === 'delivered'), {
-      channel: 'B', expected: 'accepted + delivered', actual: JSON.stringify(deliveries),
+    const record = deliveries.find((d) => d.deliveryId === deliveryId)
+    ev.assert('投递记录单条且已转 delivered（accepted 已在受理步断言）', deliveries.length === 1 && record?.status === 'delivered', {
+      channel: 'B', expected: '1 record deliveryId status=delivered', actual: JSON.stringify(deliveries),
     })
   }
 
@@ -218,13 +221,14 @@ export async function run(ctx) {
   })
   // 锚点重算：面板徽标出现「基于旧版本」
   let outdatedOk = false
+  let outdatedBadge = ''
   for (let i = 0; i < 60; i += 1) {
-    const badge = await page.locator(`[data-testid="artifact-anchor-badge-${thread.threadId}"]`).innerText().catch(() => '')
-    if (badge.includes('基于旧版本')) { outdatedOk = true; break }
+    const badge = await page.locator(`[data-testid="artifact-anchor-badge-${thread.threadId}"]`).innerText({ timeout: 1000 }).catch(() => '')
+    if (badge.includes('基于旧版本')) { outdatedOk = true; outdatedBadge = badge; break }
     await new Promise((r) => setTimeout(r, 250))
   }
   ev.assert('改稿后锚点呈现「基于旧版本」（anchored + outdated）', outdatedOk, {
-    channel: 'A', expected: '基于旧版本', actual: 'no outdated badge',
+    channel: 'A', expected: '基于旧版本', actual: outdatedBadge || 'no outdated badge',
   })
 
   // ── 段 7：源码态不含桥标记（磁盘字节不变）──
