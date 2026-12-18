@@ -13,6 +13,7 @@ import {
 import {
   promptTurn,
   setupSession,
+  waitUntil,
   writeArtifact,
 } from './lib/artifact-registry-lib.mjs'
 
@@ -153,8 +154,14 @@ export async function run(ctx) {
     expectedBadge: '待发送',
   })
 
-  // 面板显示 agent 备注
-  const cardText = await page.locator(`[data-testid="artifact-thread-${threadId}"]`).innerText()
+  // 面板显示 agent 备注（comment.updated 广播后的异步 refresh 是 UI 收敛通道：等备注上屏，
+  // 不抢在 RPC 已回、renderer 分区尚未重拉完成的竞态窗口里读 innerText）
+  const threadCard = page.locator(`[data-testid="artifact-thread-${threadId}"]`)
+  await waitUntil(async () => {
+    const text = await threadCard.innerText()
+    return text.includes('不采纳：按钮颜色符合品牌规范') && !text.includes('agent 未响应') ? true : null
+  }, { timeoutMs: 15_000, intervalMs: 150, label: '面板显示 agent 备注（comment.updated refresh 后）' })
+  const cardText = await threadCard.innerText()
   ev.assert('面板显示 agent 备注（不采纳：按钮颜色符合品牌规范）', cardText.includes('不采纳：按钮颜色符合品牌规范'), {
     channel: 'A', expected: 'agent note in panel', actual: cardText.slice(0, 200),
   })
