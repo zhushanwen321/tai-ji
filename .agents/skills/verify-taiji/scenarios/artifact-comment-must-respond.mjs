@@ -78,7 +78,7 @@ export async function run(ctx) {
   const v = st.view
   ev.assert(
     "ThreadView = {badgeKey:'待响应', pendingResponse:true, turnEndedAfterDelivery:true, actions:[resend, resolve]}",
-    v?.badgeKey === '待响应' &&
+    v?.badgeKey === 'awaiting_response' &&
       v?.pendingResponse === true &&
       v?.turnEndedAfterDelivery === true &&
       Array.isArray(v?.actions) &&
@@ -91,7 +91,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'applying',
-    expectedBadge: '待响应',
+    expectedBadge: 'awaiting_response',
   })
 
   // 面板标「agent 未响应」
@@ -108,7 +108,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'resolved',
-    expectedBadge: '已解决',
+    expectedBadge: 'resolved',
   })
 
   console.log('ARTIFACT-CM5-OK')

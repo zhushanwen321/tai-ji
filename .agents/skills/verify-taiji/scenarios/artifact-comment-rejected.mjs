@@ -105,14 +105,14 @@ export async function run(ctx) {
   ev.assert('投递记录带原因且 activeDeliveryId 清空', typeof recD2?.reason === 'string' && recD2.reason.length > 0 && st.thread.activeDeliveryId === null, {
     channel: 'B', expected: 'reason non-empty + activeDeliveryId null', actual: JSON.stringify({ rec: recD2, active: st.thread.activeDeliveryId }),
   })
-  ev.assert('线程仍 open 且徽标显式「投递被拒」', st.thread.state === 'open' && st.view?.badgeKey === '投递被拒', {
+  ev.assert('线程仍 open 且徽标显式「投递被拒」', st.thread.state === 'open' && st.view?.badgeKey === 'delivery_rejected', {
     channel: 'B', expected: 'open + 投递被拒', actual: `state=${st.thread.state} badge=${st.view?.badgeKey}`,
   })
   assertConsistent(ev, '归档拒投后', {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'open',
-    expectedBadge: '投递被拒',
+    expectedBadge: 'delivery_rejected',
   })
 
   // unarchive 恢复 → 重新 present 打开评审台（新 pi 进程 faux 队列从队首开始）→ resend → accepted → delivered → applying
@@ -131,7 +131,7 @@ export async function run(ctx) {
     channel: 'B', expected: 'accepted new deliveryId', actual: JSON.stringify(d3),
   })
   st = await waitThread(protocol, sid, threadId, (s) => s.thread?.state === 'applying', { label: 'resend delivered → applying' })
-  ev.assert('resend 经 delivered 进入 applying', st.thread.state === 'applying' && st.view?.badgeKey === '待响应', {
+  ev.assert('resend 经 delivered 进入 applying', st.thread.state === 'applying' && st.view?.badgeKey === 'awaiting_response', {
     channel: 'B', expected: 'applying + 待响应', actual: JSON.stringify({ state: st.thread.state, badge: st.view?.badgeKey }),
   })
 
@@ -151,7 +151,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'open',
-    expectedBadge: '待发送',
+    expectedBadge: 'pending_send',
   })
 
   // 面板显示 agent 备注（comment.updated 广播后的异步 refresh 是 UI 收敛通道：等备注上屏，
@@ -173,7 +173,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'resolved',
-    expectedBadge: '已解决',
+    expectedBadge: 'resolved',
   })
 
   console.log('ARTIFACT-CM2-OK')

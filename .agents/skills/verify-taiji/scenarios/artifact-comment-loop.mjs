@@ -93,7 +93,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'open',
-    expectedBadge: '待发送',
+    expectedBadge: 'pending_send',
   })
 
   // deliver：accepted 两阶段（立即断言仍 open / activeDeliveryId / 投递中）
@@ -111,7 +111,7 @@ export async function run(ctx) {
     listState: stAccepted,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'open',
-    expectedBadge: '投递中',
+    expectedBadge: 'delivering',
   })
 
   // 等 delivered 回执 → applying
@@ -120,7 +120,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'applying',
-    expectedBadge: '待响应',
+    expectedBadge: 'awaiting_response',
   })
   const rec = st.thread.deliveries.find((d) => d.deliveryId === deliveryId)
   ev.assert('投递记录转为 delivered 且仅一条', st.thread.deliveries.length === 1 && rec?.status === 'delivered', {
@@ -145,7 +145,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'needs_review',
-    expectedBadge: '待复核',
+    expectedBadge: 'needs_review',
   })
 
   // 用户 action accept → resolved
@@ -155,7 +155,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'resolved',
-    expectedBadge: '已解决',
+    expectedBadge: 'resolved',
   })
 
   // 用户 action reopen → open
@@ -165,7 +165,7 @@ export async function run(ctx) {
     listState: st,
     fileState: commentsFileState(dataDir, sid, threadId),
     expectedState: 'open',
-    expectedBadge: '待发送',
+    expectedBadge: 'pending_send',
   })
 
   console.log('ARTIFACT-CM1-OK')

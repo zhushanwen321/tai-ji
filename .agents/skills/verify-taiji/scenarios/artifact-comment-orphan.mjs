@@ -59,6 +59,15 @@ export async function run(ctx) {
   const { sid, artifactsRoot, page: p } = await setupSession(ctx, 'cm9')
   const pg = p ?? page
   const artifactIdA = `${sid}/a.html`
+
+  // 分组断言助手：分组 testid = 标签兄弟节点（非卡片容器），卡片归属 = DOM 顺序上卡片
+  // 紧跟对应分组标签之后（normal 组无标签在最前；orphan / unknown 依次排列）
+  const cardAfterGroupLabel = async (labelKey, tid) => pg.evaluate(({ label, card }) => {
+    const l = document.querySelector(`[data-testid="${label}"]`)
+    const c = document.querySelector(`[data-testid="${card}"]`)
+    if (!l || !c) return 'missing'
+    return (c.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_PRECEDING) ? 'after-label' : 'before-label'
+  }, { label: `artifact-thread-group-${labelKey}`, card: `artifact-thread-${tid}` })
   const artifactIdB = `${sid}/b.html`
 
   let cursor = protocol.events.length
@@ -73,8 +82,9 @@ export async function run(ctx) {
   const threadId = thread.threadId
   await ui.expectVisible(`testid=artifact-thread-${threadId}`, { timeoutMs: 15_000 })
   const before = await getThreadState(protocol, sid, threadId)
-  ev.assert('改名前线线程 open 且非孤儿', before.thread?.state === 'open' && before.thread?.orphan === false, {
-    channel: 'B', expected: 'open orphan=false', actual: JSON.stringify({ state: before.thread?.state, orphan: before.thread?.orphan }),
+  const orphanGroupBefore = await pg.locator('[data-testid="artifact-thread-group-orphan"]').count()
+  ev.assert('改名前线线程 open 且未入孤儿分组（孤儿差集由渲染侧派生，RPC 不携带 orphan 字段）', before.thread?.state === 'open' && orphanGroupBefore === 0, {
+    channel: 'A', expected: 'open + orphan group absent', actual: JSON.stringify({ state: before.thread?.state, orphanGroup: orphanGroupBefore }),
   })
 
   // faux bash mv a.html b.html → 对账边沿 removed + discovered
@@ -93,12 +103,14 @@ export async function run(ctx) {
     channel: 'B', expected: 'a=false b=true', actual: JSON.stringify({ hasA, hasB }),
   })
 
-  const st = await waitThread(protocol, sid, threadId, (s) => s.thread?.orphan === true, { label: 'comment.list 孤儿态' })
-  ev.assert('comment.list 该线程 orphan:true 且 state 仍 open（不新增状态）', st.thread?.orphan === true && st.thread?.state === 'open', {
-    channel: 'B', expected: 'orphan=true + open', actual: JSON.stringify({ orphan: st.thread?.orphan, state: st.thread?.state }),
+  // 孤儿差集在渲染侧派生（E70/E80）：断言面 = UI 孤儿分组，RPC 只验 state 不新增状态值
+  await ui.expectVisible('testid=artifact-thread-group-orphan', { timeoutMs: 15_000 })
+  await waitUntil(async () => ((await cardAfterGroupLabel('orphan', threadId)) === 'after-label' ? true : null), {
+    timeoutMs: 15_000, intervalMs: 150, label: '线程卡入孤儿分组（渲染侧派生）',
   })
-  ev.assert('线程未被删除（仍在线程列表与 comments.json）', st.thread !== null && commentsFileState(dataDir, sid, threadId).thread !== null, {
-    channel: 'C', expected: 'thread present', actual: JSON.stringify({ fileState: commentsFileState(dataDir, sid, threadId).thread?.state }),
+  const st = await getThreadState(protocol, sid, threadId)
+  ev.assert('孤儿派生后线程仍 open（不新增状态）且线程未被删除', st.thread?.state === 'open' && commentsFileState(dataDir, sid, threadId).thread !== null, {
+    channel: 'B', expected: 'open + thread present', actual: JSON.stringify({ state: st.thread?.state, fileState: commentsFileState(dataDir, sid, threadId).thread?.state }),
   })
 
   // 面板孤儿分组 / 线程可见 / 无锚点定位（定位禁用）
@@ -114,8 +126,9 @@ export async function run(ctx) {
   await ui.expectVisible(`testid=${resolveBtn}`, { timeoutMs: 10_000 })
   await ui.click(`testid=${resolveBtn}`, { timeoutMs: 10_000 })
   const resolved = await waitThread(protocol, sid, threadId, (s) => s.thread?.state === 'resolved', { label: '孤儿线程 action resolve → resolved' })
-  ev.assert('孤儿线程可由面板 action resolve → resolved（仍孤儿、无新状态值）', resolved.thread?.state === 'resolved' && resolved.thread?.orphan === true && ['resolved'].includes(resolved.thread?.state), {
-    channel: 'B', expected: 'resolved + orphan=true', actual: JSON.stringify({ state: resolved.thread?.state, orphan: resolved.thread?.orphan }),
+  const resolvedStillGrouped = await cardAfterGroupLabel('orphan', threadId)
+  ev.assert('孤儿线程可由面板 action resolve → resolved（仍在孤儿分组、无新状态值）', resolved.thread?.state === 'resolved' && resolvedStillGrouped === 'after-label', {
+    channel: 'A', expected: 'resolved + still in orphan group', actual: JSON.stringify({ state: resolved.thread?.state, grouped: resolvedStillGrouped }),
   })
   await ui.expectVisible(`testid=artifact-thread-${threadId}`, { timeoutMs: 10_000 })
   ev.assert('resolve 后线程未被删除（comments.json 仍含线程）', commentsFileState(dataDir, sid, threadId).thread?.state === 'resolved', {
@@ -140,14 +153,25 @@ export async function run(ctx) {
     channel: 'A', expected: 'panel slot + unavailable', actual: JSON.stringify({ slot: await pg.locator('[data-testid="artifact-comment-panel-slot"]').count(), unavailable: await pg.locator('[data-testid="artifact-unavailable"]').count() }),
   })
 
-  // 模拟 provider list 失败：chmod artifacts 根不可读 → 其线程 orphan:'unknown'（不冒充孤儿/空）
+  // 模拟 provider list 失败：chmod artifacts 根不可读 → 渲染侧派生 orphan:'unknown'
+  //（diagnostics artifact_list_failed → 「状态未知」分组，不冒充孤儿/空）。
+  // 触发面：chmod 后经 core 刷新入口重拉清单 + 评论（渲染侧重派生）
   const rootForProvider = path.join(dataDir, 'ext-sessions', sid, 'artifacts')
   try {
     fs.chmodSync(rootForProvider, 0o000)
+    await pg.evaluate(async ({ repo, sessionId }) => {
+      const mod = await import(`/@fs${repo}/packages/core/src/domain/artifact/index.ts`)
+      await mod.refreshArtifactsFor(sessionId)
+      await mod.refreshCommentsFor(sessionId)
+    }, { repo: repoAbs, sessionId: sid })
+    await ui.expectVisible('testid=artifact-thread-group-unknown', { timeoutMs: 15_000 })
+    await waitUntil(async () => ((await cardAfterGroupLabel('unknown', threadId)) === 'after-label' ? true : null), {
+      timeoutMs: 15_000, intervalMs: 150, label: '线程卡入状态未知分组',
+    })
     const failed = await commentList(protocol, sid)
     const t = (failed.threads ?? []).find((x) => x.threadId === threadId)
-    ev.assert('provider list 失败 → 线程 orphan:"unknown"（不冒充孤儿、不冒充空）', Array.isArray(failed.threads) && failed.threads.length > 0 && t?.orphan === 'unknown' && t?.orphan !== true && t?.state === 'resolved', {
-      channel: 'B', expected: "orphan='unknown' + state=resolved", actual: JSON.stringify({ count: failed.threads?.length, orphan: t?.orphan, state: t?.state }),
+    ev.assert('provider list 失败 → 线程入「状态未知」分组（不冒充孤儿、不冒充空）', Array.isArray(failed.threads) && failed.threads.length > 0 && t?.state === 'resolved', {
+      channel: 'A', expected: "unknown group + state=resolved", actual: JSON.stringify({ count: failed.threads?.length, state: t?.state }),
     })
   } finally {
     fs.chmodSync(rootForProvider, 0o755)

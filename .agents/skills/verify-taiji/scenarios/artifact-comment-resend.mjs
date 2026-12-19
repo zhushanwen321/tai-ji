@@ -84,8 +84,8 @@ export async function run(ctx) {
   ev.assert('resend 后 activeDeliveryId=D2、deliveries 追加 D2 accepted 记录、线程仍 applying', st.thread?.activeDeliveryId === d2 && st.thread?.state === 'applying' && st.thread?.deliveries?.length === 2 && d2Rec?.status === 'accepted', {
     channel: 'B', expected: `applying + active=${d2} + D2 accepted record`, actual: JSON.stringify({ state: st.thread?.state, active: st.thread?.activeDeliveryId, deliveries: st.thread?.deliveries }),
   })
-  ev.assert('resend 后徽标指向 D2「投递中」', st.view?.badgeKey === '投递中', {
-    channel: 'B', expected: '投递中', actual: String(st.view?.badgeKey),
+  ev.assert('resend 后徽标指向 D2「投递中」', st.view?.badgeKey === 'delivering', {
+    channel: 'B', expected: 'delivering', actual: String(st.view?.badgeKey),
   })
 
   // 注入 D1 迟到旧回执（已 delivered 幂等）→ 状态不变、记录仍 2 条
@@ -113,7 +113,7 @@ export async function run(ctx) {
   ev.assert('resend 回合正常结束', resendEnd.ok, { channel: 'B', expected: 'turn end ok', actual: JSON.stringify({ ok: resendEnd.ok, type: resendEnd.type }) })
   await promptTurn(protocol, sid, 'respond to comment now')
   st = await waitThread(protocol, sid, t1.threadId, (s) => s.thread?.state === 'needs_review', { label: 'respond adopted → needs_review' })
-  ev.assert('respond adopted → needs_review（待复核）', st.thread?.state === 'needs_review' && st.view?.badgeKey === '待复核', {
+  ev.assert('respond adopted → needs_review（待复核）', st.thread?.state === 'needs_review' && st.view?.badgeKey === 'needs_review', {
     channel: 'B', expected: 'needs_review + 待复核', actual: JSON.stringify({ state: st.thread?.state, badge: st.view?.badgeKey }),
   })
 

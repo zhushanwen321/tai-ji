@@ -168,8 +168,8 @@ export async function run(ctx) {
   ev.assert('deliver 受理后线程仍 open 且 activeDeliveryId = deliveryId', tAfterDeliver?.state === 'open' && tAfterDeliver?.activeDeliveryId === deliveryId, {
     channel: 'B', expected: `open + active=${deliveryId}`, actual: JSON.stringify(tAfterDeliver),
   })
-  ev.assert('deliver 受理后徽标=投递中', clAfterDeliver.views?.[thread.threadId]?.badgeKey === '投递中', {
-    channel: 'B', expected: '投递中', actual: clAfterDeliver.views?.[thread.threadId]?.badgeKey,
+  ev.assert('deliver 受理后徽标=投递中', clAfterDeliver.views?.[thread.threadId]?.badgeKey === 'delivering', {
+    channel: 'B', expected: 'delivering', actual: clAfterDeliver.views?.[thread.threadId]?.badgeKey,
   })
 
   // 用户消息含评论块与 deliveryId
