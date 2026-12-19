@@ -1,6 +1,6 @@
 # P0 / P1 覆盖矩阵（v2 · 基于实测事实收敛）
 
-> 口径：按 [docs/FEATURE-PRIORITIES.md](../../docs/FEATURE-PRIORITIES.md) §2 P0（15 行）/ §3 P1（4 行）逐行，另加 2 行拆分补登（P0-16 provider-live-sync 包级 P0、P0-17 展示容器体系——权威源 :55 明写展示容器「不另立独立条目」，此处按 P0 链路一环拆出便于覆盖对账）。
+> 口径：按 [docs/FEATURE-PRIORITIES.md](../../docs/FEATURE-PRIORITIES.md) §2 P0（15 行）/ §3 P1（4 行）逐行，另加 2 行拆分补登（P0-16 provider-live-sync 包级 P0、P0-17 展示容器体系——权威源 :55 明写展示容器「不另立独立条目」，此处按 P0 链路一环拆出便于覆盖对账）+ P1 段尾的 model-tiers 行为 2026-12 功能交付补登（FEATURE-PRIORITIES §3 P1 表内同名行，交付同批登记）。
 >
 > **状态枚举只有四个**（不许出现第五态）：
 > - `scenario` = 有可执行剧本（`scenarios/*.mjs`，已实跑 exit 0）
@@ -39,7 +39,7 @@
 
 | 18 | 模型路由（provider 聚合，provider-aggregation 交付 2026-11-07） | `aggregation.saveRoute` `aggregation.getRouteView` `aggregation.deleteRoute` `model.list` `model.switch` `settings.provider` `subagent.model` | `agg-zero-config` `agg-time-window` `agg-view-orchestration` `agg-neighbor-surfaces` `agg-delete-lifecycle` `agg-extension-disabled` `agg-error-presentation` `agg-quota-condition` `agg-subagent-route` ✅实跑 | **`scenario`** | **实测覆盖**（430 断言全 pass，2026-11-07，mock-http/faux 双通道，verdict 证据 `~/.agents/skill-data/verify-taiji/feat-provider-routing/d3-dryrun/` 与 dev-flow 段 `provider-aggregation.verify/`）：零配置零痕迹零定时器（V8）；时间窗正反向/热生效/重开回放/simple 模式/特殊日期 include（V1/2/5/6/10/11）；路由卡序=选择器序=ctrl+p 循环序+截断警告+此刻预览（V9/V12）；邻居表面与隐式排除清单（V13）；运行中新建映射提示+删除行为链+resume 回落（V15/V14）；扩展禁用/启用往返含默认模型不悬空（V16）；凭据缺失结构化错误+恢复指引（V4）；额度耗尽自动切换（V3）；子会话路由与主会话行为一致（V7）。**未覆盖**：真实凭据冒烟（登记待验）、时间轴键盘/移动端涂抹（spec §13.2 待验证项）、各剧本 notProvable 明细见 inspect-summary/undecided.md |
 
-## 二、P1（5 行）
+## 二、P1（5 行 + 1 行 model-tiers 补登 = 6 行）
 
 | # | 功能面 | capability id | 剧本 | 状态 | 备注 |
 |---|---|---|---|---|---|
@@ -48,6 +48,7 @@
 | 3 | 权限审批闭环 | `interaction.permission` | `p1-permission-deny-flow` ✅实跑（deny 分支）· `p1-permission-approval`（fail 存档，待重写吸收 deny-flow 装配） | **`scenario`（部分）** | **deny-flow 实测覆盖**（19 断言，2026-10-24，chat-flow-consistency U9 交付）：strict 模式 bash 审批 companion-band 可见、等待期工具块已入流运行中（S1 撤案结论行为锁定）、侧栏 waiting 警示点（permission 判定键 → deriveStatus）、广播事件 permission:true、Deny（radio+確認两步）→ 展开回合 trace 失败块可见（`[pi-permission] deny: denied via rpc (source=user)`）、page.reload 重放展开后同位置、history isError tool_result。**装配解法（消解 2026-10-22 登记的两未知）**：strict 配置在 `run()` 开头、session.create 之前写（permission 扩展每次读时刷新，pi 按 session spawn——launch 前置写非必要）；侧栏激活条件轮询（偶发环境抖动重试即可，非产品缺陷）。**未覆盖**：approve 分支（approval 剧本待按 deny-flow 装配重写）、AI classifier（auto 模式）、插件权限审批（无 sandbox 夹具不可达）。**坑**：回合收尾后 trace 折叠 + 工具行收进 run-group 组行——deny 文本断言须经「重进会话行 → 点 turn-meta 展开 → 点 run-group-header」三层展开；approval 剧本当年 fail 的「Approve 后浮层不消失」疑似同因（radio 未提交確認） |
 | 4 | 消息撤回 | `chat.revoke` `session.history` | `p1-chat-revoke` ✅实跑 | **`scenario`（部分）** | **实测覆盖**（15 断言，2026-10-22，已送达支）：revokeMessage → `revoked:true` + content 原文（草稿回填数据）、history 回退（哨兵消失）、UI 气泡移除、二次撤回幂等（revoked:true 重返原文——实测形态，非 D8 错误码路径）、JSONL append-only 形态留档。**未覆盖**：在途通道 delivery.cancel、六错误码逐码、direct/steer 投递路径撤回差异、派生面板随树重建、上下文裁剪、定时任务不复活（FEATURE :63 后四项） |
 | 5 | Composer 生成指标（速度 / TTFT 分布矩阵） | `metrics.gen-stats`（本批补登） | `p1-genstats-distribution` ✅实跑 | **`scenario`（部分）** | **实测覆盖**（27 断言，2026-10-26，faux）：B 通道 `session.getGenStats` 回帧 `speed.day`/`ttft.day` 为 `{avg,p50,p99,max,min}` 五量对象且已有实测值；A 通道平铺态 TTFT 卡矩阵（列头 5 / 行头 3）+ 聚合页两卡矩阵（列头 10 / 行头 6）、本次值/今日 P50/速度今日均值三格均渲染实际数字；密度退化 760→560→460px 三档逐档验证，560/460 出现单图标聚合按钮且 6 列矩阵**零横向溢出**（在途态 `Emulation.setDeviceMetricsOverride` 生效于 CSS 视口）。**未覆盖**：数值与磁盘原始样本逐条一致性（分布算法由 `gen-stats-store` 单测断言）、平铺态速度卡矩阵（需单独 hover 速度触发器，本剧本只走 TTFT 触发器入口）、缓存卡（本次/今日加权单值，无分布口径） |
+| 6 | 派发模型档位（model-tiers，2026-12 功能交付补登；FEATURE-PRIORITIES §3 P1 同名行） | `tiers.table` `tiers.composer` `tiers.settings`（[model-tiers.md](model-tiers.md)，2026-12 补登） | `model-tiers-b10-composer-popover` `b11-inline-pickers` `b12-reset-override` `b13-settings-section` `b14-multi-view-sync` `b15-narrow-density` `b17-missing-model` 七剧本 ✅实跑（wave-2 交付时点 exit=0 verdict=pass + contains 齐）+ 真机探针族 T1-T4 / B1-B23（`scripts/model-tiers-probe/`，harness 自带 mock LLM；本枝入库实跑全绿） | **`scenario`** | **实测覆盖**（真机 faux 实例 + mock LLM 双面）：**B10-B17 ↔ 剧本逐条对账**——B10 composer 档位按钮位/popover 五件套/继承态首编复制落盘+flash（C：`ext-sessions/<sid>/model-tiers.json`）· B11 行内模型/思考下拉复用 + supportedLevels 钳制（C：`session.getModelTiers` 对账）· B12 恢复继承（覆盖文件删除 + 徽标回「继承全局默认」）· B13 设置页分区（nav/添加落盘/存储说明/非法名界面拒绝）· B14 多视图同步（`session.modelTiers` 广播 + 已开 popover 行刷新不重开）· B15 窄宽 fit=3 图标 only 不换行 · B17 目录外模型「模型不可用」展示（不阻塞行内编辑）；探针面（capability `tiers.table`）：注入段与顺序/派发展开/会话覆盖取代/run 级快照/四入口 tier_not_found/写侧九种非法拒入/空表 no_tiers/损坏 tier_table_invalid/子进程零派发件/静态扫描边界。**未覆盖**：档位与 provider-aggregation 路由同时配置时的交互语义（本域不含）、真实 LLM 对档位语义的利用质量、badge/徽标像素层（归 visual 基线族）、agentDir 覆盖形态分歧（已知风险 fail-visible）。登记面机器对账：e2e-map `E2E-TIERS-01` assets 全集 28 项 ↔ 磁盘双向对账由探针 `b23-e2e-map-registered.mjs` 承载（本枝 B23 exit 0） |
 
 ## 三、统计与待补剧本优先级
 
