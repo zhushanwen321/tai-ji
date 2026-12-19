@@ -130,7 +130,8 @@ export async function run(ctx) {
   const absX = path.join(dataDir, 'ext-sessions', sid, 'artifacts', 'x.html')
   if (!fs.existsSync(absX)) throw new Error(`x.html 不存在: ${absX}`)
   await protocol.send(sid, '```html-preview\n' + absX + '\n```')
-  await ui.expectVisible('testid=html-preview-inline', { timeoutMs: 20_000 })
+  // 30s：冷实例首帧 markdown 渲染链（shiki worker 起转 + vite 首编译）偶发超 20s（finish 轮实测两轮超时、独立复跑恒绿）——测试断言预算，非产品机制
+  await ui.expectVisible('testid=html-preview-inline', { timeoutMs: 30_000 })
   const openBench = page.locator('[data-testid="html-preview-open-bench"]').first()
   await openBench.waitFor({ state: 'visible', timeoutMs: 15_000 })
   await openBench.dispatchEvent('click')

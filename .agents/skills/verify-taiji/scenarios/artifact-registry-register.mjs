@@ -13,12 +13,12 @@ import {
 } from './lib/artifact-registry-lib.mjs'
 
 const BASH_WRITE =
-  'for d in "$TAIJI_AGENT_DATA_DIR"/ext-sessions/*; do mkdir -p "$d/artifacts" && printf "%s" \'<!doctype html><html><body><button id="cta">go</button></body></html>\' > "$d/artifacts/bash.html" && printf "# notes\\n" > "$d/artifacts/notes.md"; done'
+  'for d in "$TAIJI_AGENT_DATA_DIR"/ext-sessions/*; do mkdir -p "$d/artifacts" && printf "%s" \'<!doctype html><html><body><button id="cta">go</button></body></html>\' > "$d/artifacts/bash.html" && printf "# notes\\n" > "$d/artifacts/notes.md" && printf "%s" \'<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#eef"/><text x="10" y="25">logo</text></svg>\' > "$d/artifacts/logo.svg"; done'
 
 export const meta = {
   id: 'artifact-registry-register',
   priority: 'P0',
-  title: 'AR5：artifact_register（deck/html/phone/title）、越界拒绝、svg 无渲染器、损坏 sidecar 回退推断',
+  title: 'AR5：artifact_register（deck/html/phone/title）、越界拒绝、无渲染器 kind（plan-document）、svg media 渲染器、损坏 sidecar 回退推断',
   covers: ['artifact.list', 'artifact.updated', 'artifact.present', 'artifact-bridge'],
   requires: ['faux'],
   estimateSec: 240,
@@ -38,18 +38,24 @@ export const meta = {
       // turn4：两类越界拒绝 + 登记 notes.md 为 svg
       { text: 'register bad entry', toolCalls: [{ name: 'artifact_register', args: { path: '../x.html', kind: 'html' } }], stopReason: 'toolUse' },
       { text: 'register bad supporting', toolCalls: [{ name: 'artifact_register', args: { path: 'bash.html', kind: 'deck', supportingFiles: ['../x.css'] } }], stopReason: 'toolUse' },
-      { text: 'register notes svg', toolCalls: [{ name: 'artifact_register', args: { path: 'notes.md', kind: 'svg' } }], stopReason: 'toolUse' },
+      { text: 'register notes plan', toolCalls: [{ name: 'artifact_register', args: { path: 'notes.md', kind: 'plan-document' } }], stopReason: 'toolUse' },
       { text: 'turn4 done', stopReason: 'stop' },
-      // turn5：present notes.md → 无渲染器: kind=svg
+      // turn5：present notes.md → 无渲染器: kind=plan-document（F43 后 svg 已有渲染器，tombstone 探针改用无渲染器 kind）
       { text: 'present notes', toolCalls: [{ name: 'artifact_present', args: { key: { providerId: 'file', artifactId: 'notes.md' } } }], stopReason: 'toolUse' },
       { text: 'turn5 done', stopReason: 'stop' },
+      // turn6：登记 logo.svg（F43 media 渲染器）+ present → MediaArtifactRenderer img 展示
+      { text: 'register svg', toolCalls: [{ name: 'artifact_register', args: { path: 'logo.svg', kind: 'svg' } }], stopReason: 'toolUse' },
+      { text: 'turn6 done', stopReason: 'stop' },
+      { text: 'present svg', toolCalls: [{ name: 'artifact_present', args: { key: { providerId: 'file', artifactId: 'logo.svg' } } }], stopReason: 'toolUse' },
+      { text: 'turn7 done', stopReason: 'stop' },
     ],
   },
   provable: [
     'artifact_register {path:bash.html, kind:deck, format:html, target:phone, title:演示} → sidecar 落盘 → artifact.list kind=deck/format=html/target=phone',
     'artifact_present 简写 key → 浮层打开且 HTML 渲染器别名渲染（iframe 宽度 390）',
     'entry ../x.html → entry_out_of_scope 零写入；supportingFiles ../x.css → supporting_file_out_of_scope 零写入',
-    'notes.md kind=svg present → 面板「无渲染器：kind=svg」且评论面板槽保留',
+    'notes.md kind=plan-document present → 面板「无渲染器：kind=plan-document」且评论面板槽保留',
+    'logo.svg kind=svg present → MediaArtifactRenderer img 展示票据 URL 且评论面板槽保留',
     '非法 JSON sidecar → artifact.list 回退推断 kind=html 且不抛',
   ],
   notProvable: [],
@@ -121,17 +127,33 @@ export async function run(ctx) {
   })
   const listedSvg = await listArtifacts(protocol, sid)
   const notesRef = findArtifact(listedSvg, sid, 'notes.md')
-  ev.assert('notes.md 登记 kind=svg 生效', notesRef?.kind === 'svg', { channel: 'B', expected: 'kind=svg', actual: JSON.stringify(notesRef) })
+  ev.assert('notes.md 登记 kind=plan-document 生效', notesRef?.kind === 'plan-document', { channel: 'B', expected: 'kind=plan-document', actual: JSON.stringify(notesRef) })
 
-  // turn5：present notes.md → 无渲染器: kind=svg 且评论面板槽保留
+  // turn5：present notes.md → 无渲染器: kind=plan-document 且评论面板槽保留
   cursor = protocol.events.length
   await promptTurn(protocol, sid, 'present notes.md')
   await protocol.waitFor((e) => e.type === 'artifact.present' && e.payload?.key?.artifactId === notesId, { since: cursor, timeoutMs: 30_000 })
   await ui.expectVisible('testid=artifact-no-renderer', { timeoutMs: 20_000 })
   const noRendererText = await page.locator('[data-testid="artifact-no-renderer"]').innerText()
   const commentSlotCount = await page.locator('[data-testid="artifact-comment-panel-slot"]').count()
-  ev.assert('面板显式「无渲染器：kind=svg」且评论面板槽保留', noRendererText.includes('无渲染器：kind=svg') && commentSlotCount === 1, {
-    channel: 'A', expected: '无渲染器：kind=svg + comment slot', actual: `${noRendererText} / slots=${commentSlotCount}`,
+  ev.assert('面板显式「无渲染器：kind=plan-document」且评论面板槽保留', noRendererText.includes('无渲染器：kind=plan-document') && commentSlotCount === 1, {
+    channel: 'A', expected: '无渲染器：kind=plan-document + comment slot', actual: `${noRendererText} / slots=${commentSlotCount}`,
+  })
+
+  // turn6/7：logo.svg（kind=svg，F43 media 渲染器）→ MediaArtifactRenderer img 展示票据 URL
+  cursor = protocol.events.length
+  await promptTurn(protocol, sid, 'register logo.svg as svg')
+  const listedMedia = await listArtifacts(protocol, sid)
+  const logoRef = findArtifact(listedMedia, sid, 'logo.svg')
+  ev.assert('logo.svg 登记 kind=svg 生效', logoRef?.kind === 'svg', { channel: 'B', expected: 'kind=svg', actual: JSON.stringify(logoRef) })
+  cursor = protocol.events.length
+  await promptTurn(protocol, sid, 'present logo.svg')
+  await protocol.waitFor((e) => e.type === 'artifact.present' && e.payload?.key?.artifactId === `${sid}/logo.svg`, { since: cursor, timeoutMs: 30_000 })
+  await ui.expectVisible('testid=artifact-media-renderer-svg', { timeoutMs: 20_000 })
+  const mediaSrc = await page.locator('[data-testid="artifact-media-img"]').first().getAttribute('src')
+  const mediaSlotCount = await page.locator('[data-testid="artifact-comment-panel-slot"]').count()
+  ev.assert('svg 由 MediaArtifactRenderer 渲染（img 票据 URL）且评论面板槽保留', typeof mediaSrc === 'string' && mediaSrc.length > 0 && mediaSlotCount === 1, {
+    channel: 'A', expected: 'media img src + comment slot', actual: `src=${String(mediaSrc).slice(0, 60)} / slots=${mediaSlotCount}`,
   })
 
   // 剧本写非法 JSON 到 bash.html sidecar → artifact.list 回退推断 kind html 且不抛
