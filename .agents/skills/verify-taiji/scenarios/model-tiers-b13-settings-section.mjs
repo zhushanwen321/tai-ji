@@ -89,7 +89,7 @@ export async function run(ctx) {
   await ui.expectVisible('testid=model-tiers-add-input', { timeoutMs: 10_000 })
   await ui.fill('testid=model-tiers-add-input', TIER_ID)
   await ui.click('testid=model-tiers-add-confirm')
-  await ui.expectVisible(`testid=model-tiers-name-${TIER_ID}`, { timeoutMs: 20_000 })
+  await ui.expectVisible(`[data-testid="model-tier-row"][data-tier-id="${TIER_ID}"]`, { timeoutMs: 20_000 })
   ev.assert('A: 添加档位后行渲染', true, { channel: 'A', expected: TIER_ID, actual: '行 testid 在场' })
 
   // C：落盘核对（写链 reply + 广播读回终态后文件已原子写；条件轮询容忍 fs 可见延迟）
