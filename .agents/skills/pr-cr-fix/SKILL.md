@@ -18,9 +18,9 @@ description: >-
 - taiji git worktree 中，当前分支相对 main 有 commits（`git log "$PR_BASE"..HEAD` 非空）
 - 有 GitHub CLI（`gh`）认证
 - 全局安装 fallow（`npm i -g fallow`）——阶段 1.5 度量门禁依赖
-- pi 环境走路径 1（原生 workflow）：完整生命周期 = workflow 工具 `action:"run"` + `name=<repo 根>/.agents/workflows/pr-lifecycle.js 绝对路径>`（从 `<available_workflows>` 清单的 location 取路径；实体在 workspace 根共享，ADR-0074）+ args；只跑 review+fix 循环（不进门禁、不开 PR）时用内置 `review-fix-loop`
+- pi 环境走路径 1（内置 workflow）：完整生命周期 = `workflow_run` 工具，`name` = `<available_workflows>` 清单中 `pr-lifecycle` 对应项的 `<location>` 绝对路径（仓内内置产物），参数放 `args` 对象；只跑 review+fix 循环（不进门禁、不开 PR）时用内置 `review-fix-loop`（同样走 `workflow_run` + `args`）
 - zcode 环境走路径 2（原生 workflow）：完整生命周期 = `CreateWorkflow` 以 `path` 指向本仓自带的 `.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`（实体在 workspace 根共享，ADR-0074）+ args；只跑 review+fix 循环（不进门禁、不开 PR）时用全局 saved workflow `review-fix-loop`（`~/.zcode/workflows/`，无需额外安装）
-- 两平台 pr-lifecycle 产物均由单源生成（`<workspace 根>/.agents/workflows/src/pr-lifecycle.shared.ts` + 各平台壳模板，构建入口 `node <workspace 根>/.agents/workflows/scripts/build-workflows.mjs`，`--check` 校验产物未过期）；产物不得手工维护，改语义改共享源后重建。两平台均可选传观测参数 `taskId` + `executionId`（同给才启用阶段观测，缺省零行为差异；pi 侧为平铺字符串承载）
+- 两平台 pr-lifecycle 产物均由单源生成（单源在仓内 `packages/subagent-core/workflows/project-src/`，仓内构建入口 `node packages/subagent-core/scripts/build-project-workflows.mjs` 生成 pi 内置产物；`<workspace 根>/.agents/workflows/scripts/build-workflows.mjs` 薄壳可再同步 4 个 zcode `.dwf.ts`，`--check` 不写文件只校验）；产物不得手工维护，改语义改仓内共享源后重建。两平台均可选传观测参数 `taskId` + `executionId`（同给才启用阶段观测，缺省零行为差异；pi 侧在 `args` 对象内传字段）
 
 ## 调用约定
 
@@ -246,13 +246,13 @@ node scripts/select-constraints.mjs --base "$PR_BASE"
 
 **两版本 + 手工兜底**（完整 PR 生命周期 workflow 两平台产物由单源共享体生成，语义完全一致）：
 
-- **pi 主 agent** → 路径 1（pi 版 pr-lifecycle 单 workflow 全链，项目 `.agents/workflows/`）；只跑 review+fix 循环时用内置 `review-fix-loop`
+- **pi 主 agent** → 路径 1（仓内内置 pr-lifecycle 单 workflow 全链）；只跑 review+fix 循环时用内置 `review-fix-loop`
 - **zcode 主 agent** → 路径 2（zcode 版 pr-lifecycle 单 workflow 全链）；只跑 review+fix 循环时用全局 saved `review-fix-loop`
 - **无 workflow 能力环境** → 路径 3（手工编排，上限 2 轮）
 
-**review-fix-loop 宿主路由（循环本体）**：只跑 review+fix 循环（不进门禁、不开 PR）时按宿主路由——pi 主 agent 用 **pi 内置版** `review-fix-loop`（subagent-workflow extension 的 workflow 工具，`action:"run"`）；zcode 主 agent 用 **zcode 原生 saved workflow `review-fix-loop`**（全局注册 `~/.zcode/workflows/`，经 CreateWorkflow `saved: { name: "review-fix-loop", args: {...} }` 发起；`args.reviewers` = agent .md 绝对路径数组，等价 pi 版 `batch1`；`base` 等价 `target=main`；**`reviewers` 参数同名异义注意**：saved 版 = agent .md 绝对路径数组（必需），pr-lifecycle 版 = 路径子串白名单（可选，不传 = cr-fix 代码审查不派，见「审查维度集」节））。这两个「只跑循环」实体之间存在分叉（见下方差异登记表）；**完整 PR 生命周期的循环本体不分叉**——两版 pr-lifecycle 的 cr-fix 内联循环由同一份共享体单源生成（pi 产物 + zcode 产物天然同语义），与 zcode saved 版构成两份实现，改 saved 版或共享体的循环语义时须同步另一份。
+**review-fix-loop 宿主路由（循环本体）**：只跑 review+fix 循环（不进门禁、不开 PR）时按宿主路由——pi 主 agent 用 **pi 内置版** `review-fix-loop`（subagent-workflow extension 的 `workflow_run` 工具，`{"name":"<location>","args":{...}}`）；zcode 主 agent 用 **zcode 原生 saved workflow `review-fix-loop`**（全局注册 `~/.zcode/workflows/`，经 CreateWorkflow `saved: { name: "review-fix-loop", args: {...} }` 发起；`args.reviewers` = agent .md 绝对路径数组，等价 pi 版 `batch1`；`base` 等价 `target=main`；**`reviewers` 参数同名异义注意**：saved 版 = agent .md 绝对路径数组（必需），pr-lifecycle 版 = 路径子串白名单（可选，不传 = cr-fix 代码审查不派，见「审查维度集」节））。这两个「只跑循环」实体之间存在分叉（见下方差异登记表）；**完整 PR 生命周期的循环本体不分叉**——两版 pr-lifecycle 的 cr-fix 内联循环由同一份共享体单源生成（pi 产物 + zcode 产物天然同语义），与 zcode saved 版构成两份实现，改 saved 版或共享体的循环语义时须同步另一份。
 
-两版 **pr-lifecycle 全链 workflow 语义完全一致**（同一份共享体单源生成，一致性由构建 + 对账测试保证；9 step：preflight / static-gate(含条件 skill-yaml 校验) / pr-meta(changeset 复核，缺失时按 Gate-1a.5 原逻辑补起草兜底) / pr-submit / constraints / gate-suite / cr-fix(条件——默认不派，显式 reviewers 才派，见「审查维度集」节) / simplify / final-gates），仅宿主发起形态不同（pi = workflow 工具 action=run + 脚本绝对路径；zcode = CreateWorkflow path 发起）。共用的并行化与数据传递约定：review 阶段 **4 个一批分批并行**；聚合（独立 phase）去重合并各维度问题与修复指南（guidance）并按相关性与独立性**分组**；fix 阶段**按组并行派发（同时最多 3 组）**，commit 由循环统一显式路径执行（并行 fixer 不各自 commit）。数据传递 = **文件总线**：各角色产物全部落盘 run 目录（reviewer 报告 / aggregated.md / per-fixer 任务文档 `aggregate-4-fixer-<k>.md`，由循环从聚合分组数据确定性渲染——修复指南随文档直达 fixer），agent 之间不内联传递内容；结构化返回值只承载控制数据（计数/对账/分组 id）。
+两版 **pr-lifecycle 全链 workflow 语义完全一致**（同一份共享体单源生成，一致性由构建 + 对账测试保证；9 step：preflight / static-gate(含条件 skill-yaml 校验) / pr-meta(changeset 复核，缺失时按 Gate-1a.5 原逻辑补起草兜底) / pr-submit / constraints / gate-suite / cr-fix(条件——默认不派，显式 reviewers 才派，见「审查维度集」节) / simplify / final-gates），仅宿主发起形态不同（pi = `workflow_run`（`name` 传内置脚本 `<location>` 绝对路径、参数放 `args`）；zcode = CreateWorkflow path 发起）。共用的并行化与数据传递约定：review 阶段 **4 个一批分批并行**；聚合（独立 phase）去重合并各维度问题与修复指南（guidance）并按相关性与独立性**分组**；fix 阶段**按组并行派发（同时最多 3 组）**，commit 由循环统一显式路径执行（并行 fixer 不各自 commit）。数据传递 = **文件总线**：各角色产物全部落盘 run 目录（reviewer 报告 / aggregated.md / per-fixer 任务文档 `aggregate-4-fixer-<k>.md`，由循环从聚合分组数据确定性渲染——修复指南随文档直达 fixer），agent 之间不内联传递内容；结构化返回值只承载控制数据（计数/对账/分组 id）。
 
 **循环本体行为差异登记表**（作用域 = pi **内置通用** `review-fix-loop` ↔ zcode 循环镜像——只跑 review+fix 循环场景的两个实体间的已知语义分叉，改任一侧前先查此表。**完整 PR 生命周期的 cr-fix 内联循环不分叉**：两版 prl 内联由同一份共享体单源生成 + zcode saved 版为另一份实现，共同熔断与复活语义：fixAttempts = 修复失败次数（仅 regressed 申报时 +1）、needs-redesign 要求条目 regressed（修了又坏）、deferred 条目跨轮保留台账且唯一复活入口 = reviewer 对注入清单的结构化 escalate 申报）：
 
@@ -270,27 +270,34 @@ node scripts/select-constraints.mjs --base "$PR_BASE"
 
 #### 路径 1：pi 环境（pi 版 pr-lifecycle 单 workflow 全链）
 
-**适用条件**：当前主 agent 是 pi agent，且有 workflow 工具（subagent-workflow extension 提供）。workflow 按脚本**绝对路径**调起（`name` 参数收 `<available_workflows>` 清单的 location）；发现扫描按低→高优先序、last-writer-wins 后扫者胜（SSOT = `packages/subagent-core/src/shared/resource-discovery.ts`）：user-pi → user-agents → npm 全局 → 内置（core 包，注入于 npm 槽内末位，低于 npm-dev）→ npm-dev → extension paths → 项目 `.pi/workflows/` → 项目 `.agents/workflows/`（project-agents，最高优先）。
+**适用条件**：当前主 agent 是 pi agent，且有 `workflow_run` / `workflow_control` 工具（subagent-workflow extension 提供）。`workflow_run` 按脚本**绝对路径**调起（`name` 参数收 `<available_workflows>` 清单中内置 `pr-lifecycle` 的 `<location>`，即内置目录中的产物；不要再指向 `.agents/workflows/pr-lifecycle.js`，该旧路径已迁出）。发现扫描按低→高优先序、last-writer-wins 后扫者胜（SSOT = `packages/subagent-core/src/shared/resource-discovery.ts`）。
 
-> **[MANDATORY] 主 agent 直接派，禁止 subagent 封装**：workflow 工具 `action:"run"` 是异步后台运行 + notifyDone 自动注入结果，主 agent 直接拿 return 值。workflow 自己会派 review agent + fix agent，subagent 封装只是多一层中转，白耗 context。
+> **[MANDATORY] 主 agent 直接派，禁止 subagent 封装**：`workflow_run` 异步后台运行，立即返回含 `runId` 的运行视图；完成通知（`wf-done`）经 `collect_results` 批量收取（collect id = runId），不要轮询 `status` 等完成。workflow 自己会派 review agent + fix agent，subagent 封装只是多一层中转，白耗 context。
 
-**发起（workflow 工具，action:"run"）**：
+**发起（`workflow_run`）**：调用参数只有两个字段——`name`（必填，上述 `<location>` 绝对路径）与 `args`（参数对象；业务参数一律放 `args` 内，**禁止平铺到工具顶层**）：
 
-| 参数 | 说明 |
+```json
+{"name":"<available_workflows 中 pr-lifecycle 的 location>","args":{"base":"main","maxRounds":10,"simplifyMode":"apply"}}
+```
+
+`args` 内字段：
+
+| 字段（均在 `args` 内） | 说明 |
 |---|---|
-| `name` | 必填，脚本绝对路径 = `<repo 根>/.agents/workflows/pr-lifecycle.js`（从 `<available_workflows>` 清单的 location 取） |
 | `base` | 可选，门禁/审查基线 ref 名（默认 `main`） |
-| `maxRounds` | 可选，cr-fix 轮次上限（1-50，默认 10） |
-| `reviewers` | 可选，维度白名单（逗号分隔，对 review-*.md 按路径子串匹配裁剪；缺省不传 = cr-fix 代码审查默认不派（与分支无关）；显式传入 = 按白名单派发，见「审查维度集」节） |
+| `worktree` | 可选，feat worktree 绝对路径（会话 cwd 已在该 worktree 时可省） |
+| `maxRounds` | 可选，cr-fix 轮次上限（1-50，默认 10；按 JSON number 传） |
+| `reviewers` | 可选，维度白名单（逗号分隔字符串，对 review-*.md 按路径子串匹配裁剪；缺省不传 = cr-fix 代码审查默认不派；显式传入 = 按白名单派发） |
 | `simplifyMode` | 可选，`apply` \| `report`（默认 apply） |
-| `skipSteps` | 可选，人工接管逃生舱（逗号分隔 step id，合法值与语义同路径 2） |
+| `skipSteps` | 可选，人工接管逃生舱（逗号分隔字符串；参数校验在 meta JSON Schema，脚本内再转列表） |
+| `taskId` / `executionId` / `sampleType` | 可选，阶段观测参数（`taskId` 与 `executionId` 同给才启用） |
 
-- 与路径 2 的 args 语义一一对应，仅承载形态不同（pi = 对象字段 / zcode = CreateWorkflow args）；`reviewers`/`skipSteps` 为逗号分隔字符串
-- workflow 按 `base` 锁 commit hash 后编排全部 9 step，主 agent 一次发起，只做「等终态 → 披露 → 请求 push 授权」
+- `workflow_control` 动作词表：`status`（查单个 run 视图）、`list`（本会话全部 run，唯一不需 `runId` 的动作）、`stop`（中断运行中的 run，不收终、可恢复）、`discard`（把 running/interrupted run 结算为 cancelled）、`resume`（恢复非终态中断 run，须 `runId`）、`setModel`（切换后续 step 模型，须 `runId` + `model`，可选 `thinkingLevel`）。
+- workflow 按 `base` 锁 commit hash 后编排全部 9 step，主 agent 一次发起，只做「等完成通知 → 披露 → 请求 push 授权」
 
 **发起前披露义务 [MANDATORY]**（与路径 2 同款）：告知用户 simplifyMode 默认 **apply**——code-simplify 的「先报告、确认后改」确认断点已被该模式显式覆盖，**A 档（行为不变）高置信简化会在 push 授权之前自动改码并独立 commit**（`refactor: code-simplify — N 项`）；B 档（行为敏感）与低置信项只进报告不落地。用户不接受时传 `simplifyMode: "report"`。
 
-**终态与处置**：return 契约与处置动作与路径 2 完全一致（`status=awaiting-push` 含 `prUrl/terminated/simplify/gates/sweptFiles/skippedSteps/review/nextAction`；`status=failed` 含 `failedStep/error/recovery`，pr-submit 已成功时另含 `prUrl`）——按路径 2「终态映射表」执行：awaiting-push → 逐项披露 skippedSteps + sweptFiles + 请求 push 授权；failed → 按 failedStep/error 处置后重新发起（可带 skipSteps 接管已人工裁决的 step）。**断点恢复差异**：pi 无 ResumeWorkflowRun——run 被中断（用户停止/provider 故障/进程退出）与 failed 终态处置后**都重新发起**（cr-fix 重跑 = loop 整体重跑，fix commit 已进 git 历史，已修复问题不再报出，通常 1-2 轮收敛）。中断时若有 gate 子进程在跑（abort 只终止 workflow 线程，不杀 detached 的 gate 子树），重发起前先确认无残留（`pgrep -f "pr-pre-merge|coverage-gate|metrics-gate"`），避免孤儿 gate 与新 run 并发写 pr-review 产物目录读数。
+**终态与处置**：return 契约与处置动作与路径 2 完全一致（`status=awaiting-push` 含 `prUrl/terminated/simplify/gates/sweptFiles/skippedSteps/review/nextAction`；`status=failed` 含 `failedStep/error/recovery`，pr-submit 已成功时另含 `prUrl`）——按路径 2「终态映射表」执行：awaiting-push → 逐项披露 skippedSteps + sweptFiles + 请求 push 授权；failed → 按 failedStep/error 处置后重新发起（可带 skipSteps 接管已人工裁决的 step）。**断点恢复规则**：非终态中断 run（用户 `stop` 或进程退出等）可用 `workflow_control {action:"resume", runId}` 按冻结源码恢复；failed 等终态不可 `resume`（会拒绝且不写事件），处置后重新 `workflow_run` + `args.skipSteps`（cr-fix 重跑 = loop 整体重跑，fix commit 已进 git 历史，通常 1-2 轮收敛）。重发起前先确认无残留 gate 子进程（`pgrep -f "pr-pre-merge|coverage-gate|metrics-gate"`），避免与新 run 并发写产物目录。
 
 cr-fix 内联循环的熔断语义与路径 2 完全一致：某 agent `mustFix === 0 且 suggestion === 0` 判 clean（修复范围 = 全部等级）；连续 3 轮 must_fix 不降 → `terminated=stuck`；问题经 2 次修复均复发（regressed）→ `terminated=needs-redesign`（fixAttempts 计修复失败次数，not-fixed 由 stuck 防线承接；deferred 条目唯一复活入口 = reviewer 对注入清单的结构化 escalate 申报）；fixer 疑似误报走 `disputed` 申述（file:line 反证，格式非法即 ES3 违规；合法申述豁免 must-fix 记账并随 failed 终态 error 的申述清单带出）；cr-fix `stuck`/`max-rounds`/`needs-redesign`/`needs-human` 一律 failed 人工接管（不放行，语义同路径 2 门禁收紧条款）。
 
@@ -341,7 +348,7 @@ CreateWorkflow:
 
 #### 路径 3：无 workflow 能力环境（手工编排，上限 2 轮）
 
-**适用条件**：既非 pi 环境也非 zcode 环境（无 workflow 工具 / 无 CreateWorkflow 时的兜底）。
+**适用条件**：既非 pi 环境也非 zcode 环境（无 `workflow_run` 工具 / 无 CreateWorkflow 时的兜底）。
 
 ##### 派发前：按 diff 选维度（主 agent 自己跑）
 
@@ -540,15 +547,13 @@ push 了发布 tag（`v*`/`npm-*`）时必须等 CI 构建完成并验证产物�
 ├── scripts/              # metrics-gate.py / coverage-gate.py（含 --extra-packages）/ validate-skill-yaml.py
 └── workflows/
     └── pr-lifecycle.dwf.ts  # 路径 2（zcode）PR 全生命周期单 workflow 产物（/* zcode-workflow */ 块
-                            # 声明 args；CreateWorkflow path 调用）。生成物勿手工维护——由
-                            # <workspace 根>/.agents/workflows/scripts/build-workflows.mjs 从
-                            # src/pr-lifecycle.shared.ts + src/pr-lifecycle.zcode.tpl.ts 生成，
-                            # --check 可校验产物未过期
+                            # 声明 args；CreateWorkflow path 调用）。生成物勿手工维护——单源在仓内
+                            # packages/subagent-core/workflows/project-src/，由仓内构建器生成 zcode 产物，
+                            # 或跑 <workspace 根>/.agents/workflows/scripts/build-workflows.mjs 薄壳同步
 
-（路径 1 的 pi 版全链 workflow 产物位于 workspace 根 `.agents/workflows/pr-lifecycle.js`
-（pi workflow discovery 的 project-agents 源——workspace 根共享实体，各 worktree 经
-symlink 共享、即时生效，不入 git，ADR-0074），由同一共享体 + src/pr-lifecycle.pi.tpl.js
-生成；其 cr-fix 内联循环与 zcode 产物同源（同一份共享体），与全局 saved
+（路径 1 的 pi 版全链 workflow 已迁为仓内内置产物 packages/subagent-core/workflows/pr-lifecycle.js，
+由同一仓内共享体 + project-src/pr-lifecycle.pi.tpl.js 生成，经 <available_workflows> 的 <location>
+用 workflow_run 发起；其 cr-fix 内联循环与 zcode 产物同源（同一份共享体），与全局 saved
 review-fix-loop.dwf.ts 为两份实现，改 saved 版或共享体的循环语义时须同步另一份）
 ```
 

@@ -25,15 +25,17 @@ description: >-
 
 ## 执行路径
 
+**pi 环境首选（内置 merge workflow）**：调用 `workflow_run` 工具，`name` = `<available_workflows>` 清单中 `name=merge` 项的 `<location>` 绝对路径（仓内内置产物 `packages/subagent-core/workflows/merge.js`），业务参数全部放 `args` 对象内（如 `{"name":"<location>","args":{"worktree":"<feature worktree 绝对路径>","squashMode":"auto","maxRescueRounds":2}}`）。`worktree` 必传且不得为 `main`；可选 `prNumber` / `squashMode` / `maxRescueRounds` / `skipSteps`（逗号分隔字符串）及观测参数 `taskId`/`executionId`/`sampleType`（字段 schema 以该脚本 `@pi-meta` 为准，数字按 JSON number 传）。完成后经 `collect_results` 收 `wf-done` 通知；控制用 `workflow_control`。
+
 **zcode 环境首选路径 2（workflow）**：CreateWorkflow `path` 指向 `<workspace>/.agents/workflows/merge.dwf.ts`，`args.worktree` = feature worktree 绝对路径（必传，不得为 main）。workflow 承载阶段 0→7 的 Electron 发布主链（15 step 串行，全部命令经 `world.run` + worktree 包装执行，不依赖会话 bash）；可选参数 `prNumber`（缺省由 init.sh 取）、`squashMode`（auto|skip）、`maxRescueRounds`（默认 2）、`skipSteps`（人工接管逃生舱）。发布链建议同时传观测两参 `taskId=merge` + `executionId=v<目标版本>-<YYYYMMDD-HHmmss>`（字母数字开头，仅字母/数字/`-`/`.`）——15 个 step 的边界事件落 `~/.agents/skill-data/workflow-observability/merge/<executionId>.jsonl`，供事后发布审计对账（含 failed 事故回溯）；缺省不传零行为差异。
 
 - 异常处置三层：脚本内既有韧性 → `FAILURE_ROUTES` 机器分类路由（幂等网络类 retry、CI 等待超时 retry-extended、白名单 rescue、其余 escalate 停回）→ rescue 兜底 agent（仅阶段 1 本地验证 / 3.5 版本校验 / 4 bump commit 三个白名单场景，修复后由流程重跑原脚本判定，不信 agent 自报成功）
 - 阶段语义与本 SKILL 的差异（已裁决）：0.5 = agent 判定无需整理放行、需整理停回出计划（`needs-squash-approval`，主 agent 按阶段 0.5 人工段整理后重新发起 + skipSteps 含 squash-check）；3.7 = 只圈清单不跑真机（同本 SKILL 默认语义）；4N = 检测到 extensions 改动时主链继续、`npmHandoff` 移交主 agent 人工段；5 = agent 撰写双语 notes + `gh release edit`（即本 SKILL 阶段 5 建议的手写覆盖路径）；6.5.2 的「人工过目 git diff」= diff 记入终态报告披露
 - 终态：`released` / `failed` / `needs-squash-approval` / `needs-human`，含各 step 结果、rescue 记录、npmHandoff、skippedSteps 与恢复指引。`released` 后主 agent 承接：4N 人工段（若 npmHandoff.detected）、3.7 真机 e2e 定夺、三节合并总结
-- 恢复：run 被中断 → ResumeWorkflowRun（journal 重放，已成功步骤零重跑）；failed 处置后 → 重新发起 + `skipSteps` 跳过已完成 step（squash-check 之外被跳过的 step 会触发清理门禁 `needs-human`——环节未在流程内验证，禁止带病清理）
-- 单源维护：产物由 `.agents/workflows/src/merge.shared.ts` + 两壳经 `.agents/workflows/scripts/build-workflows.mjs` 生成，禁止手改产物；测试 = `.agents/workflows/tests/merge.test.mjs`
+- 恢复：zcode run 被中断 → ResumeWorkflowRun（journal 重放）；pi run 控制经 `workflow_control`（动作仅 `status`/`list`/`stop`/`discard`/`resume`/`setModel`，除 `list` 外须带 `runId`，`setModel` 另须 `model`）——非终态中断 run 用 `{"action":"resume","runId":"wf-..."}` 恢复，`stop` 中断运行且可恢复、`discard` 结算为 cancelled；failed 等终态不可 `resume`，处置后重新 `workflow_run` + `args.skipSteps` 跳过已完成 step（squash-check 之外被跳过的 step 会触发清理门禁 `needs-human`——环节未在流程内验证，禁止带病清理）
+- 单源维护：pi 与 zcode 产物统一由仓内 `packages/subagent-core/workflows/project-src/`（`merge.shared.ts` + 两壳）经 `node packages/subagent-core/scripts/build-project-workflows.mjs` 生成，禁止手改产物；`<workspace 根>/.agents/workflows/scripts/build-workflows.mjs` 薄壳额外同步 zcode `.dwf.ts`（绝不在 `.agents` 生成 pi `.js`）
 
-**路径 1（pi 环境 / 人工兜底）**：主 agent 按下方「9 阶段流程」逐阶段执行。
+**人工兜底路径（不走 workflow 时）**：主 agent 按下方「9 阶段流程」逐阶段执行。
 
 ## 9 阶段流程
 
