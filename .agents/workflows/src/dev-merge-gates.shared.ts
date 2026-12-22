@@ -548,7 +548,7 @@ function growthNeedsHumanError(detail: string): Error {
     [
       "test-growth 门 FAIL 且需人工裁决（needs-human）：",
       tailLines(detail, 20),
-      `首见包/零转非零类超限不由 gate fixer 自动处置（自动放宽基线 = 防劣化门失效）。首见包 = 执行 agent 正面登记基线（先确认该包测试耗时已正面收敛，明显浪费先优化再登记；建基线非放宽，2026-12-22 裁决不逐次问用户）后重新发起本 workflow；零收集转非零与既有包基线上调（真放宽）仍需用户裁决——校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头。`,
+      `首见包/零转非零类超限不由 gate fixer 自动处置（自动放宽基线 = 防劣化门失效）。首见包 = 执行 agent 正面登记基线（先确认该包测试耗时已正面收敛，明显浪费先优化再登记；建基线非放宽，2026-12-22 裁决不逐次问用户）后重新发起本 workflow；零收集转非零与既有包基线上调（真放宽）仍需用户裁决——确需上调基线走校准轮，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头。`,
     ].join("\n"),
   );
 }

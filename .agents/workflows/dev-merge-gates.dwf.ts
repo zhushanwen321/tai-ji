@@ -298,7 +298,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "dev-merge-gates-dceaae3f"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "dev-merge-gates-59f1f070"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // dev-merge-gates — zcode 原生动态工作流版（dev-merge 前置两步）
 // 循环机制与全局 saved review-fix-loop / pr-lifecycle cr-fix 内联循环同源（问题清单 /
@@ -420,7 +420,7 @@ const CHANGESET_SCRIPT = "scripts/changeset-check.mjs";
 const GROWTH_SNAPSHOT_REL = "scripts/test-growth-snapshot.json";
 const GROWTH_CALIBRATE_PREFIX = "chore(test): calibrate growth snapshot";
 // test-growth-gate.mjs 输出协议（单源 = 门脚本，经 quality-gates 门记录 detail 字段透传）：
-// FAIL 且 detail 含此前缀行 = 需人工裁决类（首见包/零转非零），短路不进 fixer
+// FAIL 且 detail 含此前缀行 = 非修复 agent 可解类（首见包 = 执行 agent 正面登记基线；零转非零 = 需人工裁决），短路不进 fixer
 const NEEDS_HUMAN_RE = /^needs-human: /;
 // run-unit-tests.mjs（CPU 预算判定 runner）环境态失败特征行（单源 = runner 输出协议，
 // 经 test-suite 门 detail 透传）。FAIL 门 detail 含任一特征 = 失败主体在 runner 层，
@@ -842,14 +842,14 @@ function growthGateRecord(json: GatesJsonResult | null): { status: string; detai
 function growthDetailNeedsHuman(detail: string): boolean {
   return detail.split("\n").some((l) => NEEDS_HUMAN_RE.test(l));
 }
-/** needs-human 短路文案：标记需人工裁决、不进修复子循环（首见包/零转非零类无基线可比，
+/** needs-human 短路文案：标记非修复 agent 可解、不进修复子循环（首见包/零转非零类无基线可比，
  *  自动修复唯一出路是放宽基线 = 防劣化门失效）。 */
 function growthNeedsHumanError(detail: string): Error {
   return new Error(
     [
       "test-growth 门 FAIL 且需人工裁决（needs-human）：",
       tailLines(detail, 20),
-      `首见包/零转非零类超限不由 gate fixer 自动处置（自动放宽基线 = 防劣化门失效）。人工裁决后重新发起本 workflow；确需上调基线走校准轮（用户裁决，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头）。`,
+      `首见包/零转非零类超限不由 gate fixer 自动处置（自动放宽基线 = 防劣化门失效）。首见包 = 执行 agent 正面登记基线（先确认该包测试耗时已正面收敛，明显浪费先优化再登记；建基线非放宽，2026-12-22 裁决不逐次问用户）后重新发起本 workflow；零收集转非零与既有包基线上调（真放宽）仍需用户裁决——确需上调基线走校准轮，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头。`,
     ].join("\n"),
   );
 }

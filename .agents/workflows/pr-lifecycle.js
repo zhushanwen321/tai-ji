@@ -589,7 +589,7 @@ async function obsCloseExecution(outcome) {
     await obsEmit("execution", null, "end", outcome);
 }
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-9d3e8e99"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-032b2b8f"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 本文件是共享源（.agents/workflows/src/pr-lifecycle.shared.ts），不直接发起；zcode 与
 // pi 两平台产物由 .agents/workflows/scripts/build-workflows.mjs 从本文件 + 各平台壳模板
@@ -1095,7 +1095,7 @@ async function gateFixLoop(stepId, gateName, runGate, onPass, extraFixContext, o
                 `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: gate ${stepId} round ${round}"。`,
                 "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
                 "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许执行 agent 按登记策略更新——首见包正面登记 / 校准轮 / 用户裁决放宽；触及快照的提交会被机械检查判 workflow 失败）。`,
                 "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
             ].join("\n") + ctxTxt);
             const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
@@ -2579,7 +2579,7 @@ function testBudgetFixContext(report) {
 // 记录，status 映射单源在 quality-gates.mjs runTestGrowthGate）。三点 diff 语义由 --base 承载
 // （pr 侧 = 目标 dev 分支，即本 workflow 的 base）。SKIP = 快照缺失/未校准等门未执行形态，
 // 不是 PASS——直接披露跳过并标注「门未执行」（不自动复跑）。FAIL 且 detail 含协议行
-// `needs-human: `（首见包/零转非零等需人工裁决类）→ 短路交人工，不进修复子循环。
+// `needs-human: `（非修复 agent 可解类：首见包 = 执行 agent 正面登记基线；零转非零 = 需人工裁决）→ 短路交执行 agent，不进修复子循环。
 // 机械防放宽（F5'.1）：修复 agent 的提交/工作区改动触及快照文件 = 放宽基线，workflow 直接
 // 失败；例外 = 校准提交（subject 以 GROWTH_CALIBRATE_PREFIX 开头，用户手动跑 --calibrate 的
 // 留痕形态）。工作区通道必须查：未提交的放宽不改门读数路径即生效（门按工作树文件读基线），
@@ -2630,7 +2630,7 @@ function growthNeedsHumanError(g) {
     return new Error([
         "test-growth 门 FAIL 且需人工裁决（needs-human）：",
         g.detail,
-        `首见包/零转非零类超限不由修复 agent 自动处置（自动放宽基线 = 防劣化门失效）。人工裁决后重新发起本 workflow；确需上调基线走校准轮（用户裁决，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头）。`,
+        `首见包/零转非零类超限不由修复 agent 自动处置（自动放宽基线 = 防劣化门失效）。首见包 = 执行 agent 正面登记基线（先确认该包测试耗时已正面收敛，明显浪费先优化再登记；建基线非放宽，2026-12-22 裁决不逐次问用户）后重新发起本 workflow；零收集转非零与既有包基线上调（真放宽）仍需用户裁决——确需上调基线走校准轮，校准提交 subject 以「${GROWTH_CALIBRATE_PREFIX}」开头。`,
     ].join("\n"));
 }
 /** FAIL 轮的修复任务书段：超限明细 + 正面修法 + 放宽禁令。 */
@@ -2640,7 +2640,7 @@ function growthGateFixContext(g) {
         g.detail,
         "要求（正面修法，与耗时预算门禁同向）：",
         "1. 让测试本身变快：mock 重组件子树使 import 变轻 / 拆套件 / 消除 setup 泄漏 / 去掉每用例重复装载；不改测试语义。",
-        `2. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的修复提交会被机械检查判 workflow 失败）。`,
+        `2. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许执行 agent 按登记策略更新——首见包正面登记 / 校准轮 / 用户裁决放宽；触及快照的修复提交会被机械检查判 workflow 失败）。`,
     ].join("\n");
 }
 async function headShaNow() {
@@ -2804,7 +2804,7 @@ await step("gate-suite", async () => {
                 `2. 修完自行 commit：git add <显式路径> && git commit -m "fix: gate-suite round ${round}"。`,
                 "3. 禁止 git add -A / git add .（会把工作区无关改动一起提交）。",
                 "4. 修不完的部分在回复中明确说明，不要静默跳过。",
-                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许校准轮经用户裁决更新；触及快照的提交会被机械检查判 workflow 失败）。`,
+                `5. 禁止执行 test-growth 门的 --accept / --calibrate 参数，禁止修改 ${GROWTH_SNAPSHOT_REL}（快照基线只许执行 agent 按登记策略更新——首见包正面登记 / 校准轮 / 用户裁决放宽；触及快照的提交会被机械检查判 workflow 失败）。`,
                 "6. 集成门控用例红（coverage-gate 测量运行带 TAIJI_TEST_INTEGRATION=1，集成红与单测红同轨暴露）与单测红同轨同责：禁止以 skip / 改门控 / 删断言方式消除失败——正面修法 = 修实现或把断言对齐现行契约（2026-12-04 用户裁决 H）。",
             ].join("\n"));
             const __wfAskPrompt = Array.isArray(__wfAskPromptArg) ? __wfAskPromptArg.join("\n") : __wfAskPromptArg;
