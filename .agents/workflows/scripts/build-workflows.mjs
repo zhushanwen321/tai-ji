@@ -6,7 +6,8 @@
 //   packages/subagent-core/scripts/build-project-workflows.mjs
 //
 // 行为：
-//   默认：先跑仓内构建器生成 4 个仓内 pi 产物（packages/subagent-core/workflows/<name>.js），
+//   默认：先跑仓内构建器生成 4 个 pi 产物（merge/pr-lifecycle/dev-merge-gates → scripts/workflows/<name>.js；
+//         wait-until → packages/subagent-core/workflows/wait-until.js），
 //         再把内存重生的 4 个 zcode .dwf.ts 同步到 zcode 既有加载位置。
 //   --check：不写任何文件——校验仓内 4 个 pi 产物未过期 + 4 个 zcode .dwf.ts 与重生成结果一致。
 //
@@ -77,7 +78,7 @@ const built = spawnSync(process.execPath, check ? [repoBuilder, "--check"] : [re
 });
 if (built.status !== 0) process.exit(built.status ?? 1);
 
-const { buildProjectWorkflows } = await import(pathToFileURL(repoBuilder).href);
+const { buildProjectWorkflows, piProductPath } = await import(pathToFileURL(repoBuilder).href);
 const { zcode } = buildProjectWorkflows();
 let dirty = 0;
 for (const name of NAMES) {
@@ -94,5 +95,5 @@ for (const name of NAMES) {
     console.log(`已同步 zcode ${target}`);
   }
 }
-console.log(`pi 产物位置：${join(repoRoot, "packages", "subagent-core", "workflows")}（内置 .js，不在 .agents 生成）`);
+console.log(`pi 产物位置（不在 .agents 生成）：\n  ${NAMES.map((n) => `${n}: ${piProductPath(n)}`).join("\n  ")}`);
 if (dirty > 0) process.exit(1);

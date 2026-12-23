@@ -18,9 +18,9 @@ description: >-
 - taiji git worktree 中，当前分支相对 main 有 commits（`git log "$PR_BASE"..HEAD` 非空）
 - 有 GitHub CLI（`gh`）认证
 - 全局安装 fallow（`npm i -g fallow`）——阶段 1.5 度量门禁依赖
-- pi 环境走路径 1（内置 workflow）：完整生命周期 = `workflow_run` 工具，`name` = `<available_workflows>` 清单中 `pr-lifecycle` 对应项的 `<location>` 绝对路径（仓内内置产物），参数放 `args` 对象；只跑 review+fix 循环（不进门禁、不开 PR）时用内置 `review-fix-loop`（同样走 `workflow_run` + `args`）
+- pi 环境走路径 1（pr-lifecycle 仓内流程脚本）：完整生命周期 = `workflow_run` 工具，`name` = 当前 taiji worktree 根下 `scripts/workflows/pr-lifecycle.js` 的**绝对路径**（本流程私有脚本，不进 `<available_workflows>`，勿在清单中查找），参数放 `args` 对象；只跑 review+fix 循环（不进门禁、不开 PR）时用内置 `review-fix-loop`（`review-fix-loop` 仍在 `<available_workflows>` 清单内，同样走 `workflow_run` + `args`）
 - zcode 环境走路径 2（原生 workflow）：完整生命周期 = `CreateWorkflow` 以 `path` 指向本仓自带的 `.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`（实体在 workspace 根共享，ADR-0074）+ args；只跑 review+fix 循环（不进门禁、不开 PR）时用全局 saved workflow `review-fix-loop`（`~/.zcode/workflows/`，无需额外安装）
-- 两平台 pr-lifecycle 产物均由单源生成（单源在仓内 `packages/subagent-core/workflows/project-src/`，仓内构建入口 `node packages/subagent-core/scripts/build-project-workflows.mjs` 生成 pi 内置产物；`<workspace 根>/.agents/workflows/scripts/build-workflows.mjs` 薄壳可再同步 4 个 zcode `.dwf.ts`，`--check` 不写文件只校验）；产物不得手工维护，改语义改仓内共享源后重建。两平台均可选传观测参数 `taskId` + `executionId`（同给才启用阶段观测，缺省零行为差异；pi 侧在 `args` 对象内传字段）
+- 两平台 pr-lifecycle 产物均由单源生成（单源在仓内 `packages/subagent-core/workflows/project-src/`，仓内构建入口 `node packages/subagent-core/scripts/build-project-workflows.mjs` 生成 pi 产物（`pr-lifecycle`/`merge`/`dev-merge-gates` 落 `scripts/workflows/`，`wait-until` 落包 `workflows/`）；`<workspace 根>/.agents/workflows/scripts/build-workflows.mjs` 薄壳可再同步 4 个 zcode `.dwf.ts`，`--check` 不写文件只校验）；产物不得手工维护，改语义改仓内共享源后重建。两平台均可选传观测参数 `taskId` + `executionId`（同给才启用阶段观测，缺省零行为差异；pi 侧在 `args` 对象内传字段）
 
 ## 调用约定
 
@@ -270,14 +270,14 @@ node scripts/select-constraints.mjs --base "$PR_BASE"
 
 #### 路径 1：pi 环境（pi 版 pr-lifecycle 单 workflow 全链）
 
-**适用条件**：当前主 agent 是 pi agent，且有 `workflow_run` / `workflow_control` 工具（subagent-workflow extension 提供）。`workflow_run` 按脚本**绝对路径**调起（`name` 参数收 `<available_workflows>` 清单中内置 `pr-lifecycle` 的 `<location>`，即内置目录中的产物；不要再指向 `.agents/workflows/pr-lifecycle.js`，该旧路径已迁出）。发现扫描按低→高优先序、last-writer-wins 后扫者胜（SSOT = `packages/subagent-core/src/shared/resource-discovery.ts`）。
+**适用条件**：当前主 agent 是 pi agent，且有 `workflow_run` / `workflow_control` 工具（subagent-workflow extension 提供）。`workflow_run` 按脚本**绝对路径**调起：`name` 参数传当前 taiji worktree 根下 `scripts/workflows/pr-lifecycle.js` 绝对路径（`git rev-parse --show-toplevel` 取根；该私有脚本不随 npm 包分发、不进 `<available_workflows>`，也不指向 `.agents/workflows/`）。若该路径文件不存在（如分支未含此产物），先在当前 worktree 执行 `node packages/subagent-core/scripts/build-project-workflows.mjs` 生成。
 
 > **[MANDATORY] 主 agent 直接派，禁止 subagent 封装**：`workflow_run` 异步后台运行，立即返回含 `runId` 的运行视图；完成通知（`wf-done`）经 `collect_results` 批量收取（collect id = runId），不要轮询 `status` 等完成。workflow 自己会派 review agent + fix agent，subagent 封装只是多一层中转，白耗 context。
 
-**发起（`workflow_run`）**：调用参数只有两个字段——`name`（必填，上述 `<location>` 绝对路径）与 `args`（参数对象；业务参数一律放 `args` 内，**禁止平铺到工具顶层**）：
+**发起（`workflow_run`）**：调用参数只有两个字段——`name`（必填，上述 `<worktree 根>/scripts/workflows/pr-lifecycle.js` 绝对路径）与 `args`（参数对象；业务参数一律放 `args` 内，**禁止平铺到工具顶层**）：
 
 ```json
-{"name":"<available_workflows 中 pr-lifecycle 的 location>","args":{"base":"main","maxRounds":10,"simplifyMode":"apply"}}
+{"name":"<当前 taiji worktree 根>/scripts/workflows/pr-lifecycle.js","args":{"base":"main","maxRounds":10,"simplifyMode":"apply"}}
 ```
 
 `args` 内字段：
@@ -551,9 +551,10 @@ push 了发布 tag（`v*`/`npm-*`）时必须等 CI 构建完成并验证产物�
                             # packages/subagent-core/workflows/project-src/，由仓内构建器生成 zcode 产物，
                             # 或跑 <workspace 根>/.agents/workflows/scripts/build-workflows.mjs 薄壳同步
 
-（路径 1 的 pi 版全链 workflow 已迁为仓内内置产物 packages/subagent-core/workflows/pr-lifecycle.js，
-由同一仓内共享体 + project-src/pr-lifecycle.pi.tpl.js 生成，经 <available_workflows> 的 <location>
-用 workflow_run 发起；其 cr-fix 内联循环与 zcode 产物同源（同一份共享体），与全局 saved
+（路径 1 的 pi 版全链 workflow 产物在本仓 scripts/workflows/pr-lifecycle.js（taiji 私有脚本，
+不进 npm 包也不进 <available_workflows>），由同一仓内共享体 project-src/pr-lifecycle.shared.ts
++ project-src/pr-lifecycle.pi.tpl.js 生成，skill 以绝对路径用 workflow_run 发起；其 cr-fix
+内联循环与 zcode 产物同源（同一份共享体），与全局 saved
 review-fix-loop.dwf.ts 为两份实现，改 saved 版或共享体的循环语义时须同步另一份）
 ```
 
