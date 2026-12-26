@@ -278,7 +278,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "merge-39b4d0a2"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "merge-be191807"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // merge.shared.ts — merge skill 九阶段合并发布流程的单 workflow 公共体（zcode+pi 双平台单源）
 // 单源在 packages/subagent-core/workflows/project-src/，经 packages/subagent-core/scripts/build-project-workflows.mjs 拼接生成：
 //   zcode = .agents/workflows/merge.dwf.ts（薄壳同步）；pi = 本仓 scripts/workflows/merge.js（勿手工维护产物，不进 npm 包与 <available_workflows>）。
@@ -505,6 +505,19 @@ const runLogDir = `${wsRoot}/.tmp/merge-workflow`;
 }
 log(`环境：workspace=${wsRoot}；feature=${branchName}`);
 
+// 仓库标识从 main worktree 的 github remote 推导（单一来源；脚本内不写死 slug 字面量——
+// 仓库改名/迁移时漏改勾子会静默指向旧仓库，scripts/__tests__/check-repo-literal.test.mjs 护栏）。
+function parseGithubRepoSlug(remoteUrl: string): string {
+  const m = /github\.com[/:]([^/\s]+\/[^/\s]+)/.exec(remoteUrl.trim());
+  if (m === null) return "";
+  return m[1].replace(/\.git$/, "").replace(/\/+$/, "");
+}
+const repoRemote = await runAt(mainWt, "git", ["remote", "get-url", "github"], 30_000);
+const repoSlug = parseGithubRepoSlug(repoRemote.stdout);
+if (repoSlug === "") {
+  await failObs("setup-failure", `无法从 main worktree 的 github remote 推导仓库标识（exit ${repoRemote.exitCode}：${(repoRemote.stderr || repoRemote.stdout).trim() || "（空）"}）。恢复：核对 main worktree 的 github remote 配置后重新发起`);
+}
+
 // ── 全局状态 ──
 interface Failure {
   step: string;
@@ -536,7 +549,7 @@ interface NpmHandoff {
   detail: string;
 }
 let npmHandoff: NpmHandoff = { detected: false, detail: "（未执行）" };
-const prUrl = (): string => (prNumber > 0 ? `https://github.com/zhushanwen321/tai-ji/pull/${prNumber}` : "");
+const prUrl = (): string => (prNumber > 0 ? `https://github.com/${repoSlug}/pull/${prNumber}` : "");
 
 // ── 统一执行层 ──
 interface ExecResult {
@@ -651,12 +664,69 @@ interface RoutedSpec extends CmdSpec {
 
 class Escalation extends Error {}
 
+/** rescue 路由一轮：obsEmit 配对包裹 rescueOnce，回执记入 rescueLog / rescueNotes。 */
+async function runRescueRound(
+  spec: RoutedSpec,
+  round: number,
+  failedText: string,
+  rescueNotes: string[],
+): Promise<RescueReport> {
+  log(`[${spec.routeKey}] 失败路由=rescue（第 ${round}/${maxRescueRounds} 轮兜底修复）`);
+  // 直发事件（不占打开槽——withStage(step) 的 openStep 不被嵌套打断）；
+  // finally 补 end——rescueOnce 两次无效返回抛出时 JSONL 事件仍配对完整
+  await obsEmit("fix", round, "start", null);
+  let report: RescueReport;
+  try {
+    report = await rescueOnce(spec.rescueStage as RescueStage, round, failedText, spec.rerunHint);
+  } finally {
+    await obsEmit("fix", round, "end", null);
+  }
+  rescueLog.push({ step: spec.routeKey, round, action: report.action, summary: report.summary, filesChanged: report.filesChanged, residualRisk: report.residualRisk });
+  rescueNotes.push(`r${round}: ${report.summary}`);
+  return report;
+}
+
+/** 失败路由终局：组装带 hint / rescue 历轮 / 失败输出尾部 / 恢复指引的 Escalation。 */
+function routedFailureError(
+  spec: RoutedSpec,
+  failed: ExecResult,
+  action: RouteAction,
+  route: FailureRoute | null,
+  hint: string,
+  rescueNotes: string[],
+): Escalation {
+  const rescueNote = rescueNotes.length > 0 ? `\nrescue 历轮：${rescueNotes.join("；")}` : "";
+  return new Escalation(
+    `[${spec.routeKey}] 失败（路由=${action}${route === null ? "，未命中分类表按默认" : ""}）${hint !== "" ? `：${hint}` : ""}\n退出码=${failed.exitCode}${rescueNote}\n失败输出尾部：\n${tailLines(failed.text, 50)}\n恢复：${spec.rerunHint}`,
+  );
+}
+
+type RouteDecision =
+  | { kind: "retry"; hint: string }
+  | { kind: "retry-extended"; hint: string }
+  | { kind: "rescue" }
+  | { kind: "fail"; action: RouteAction; route: FailureRoute | null; hint: string };
+
+/** 失败输出 → 本轮路由动作（retry 次数上限 / retry-extended 一次性 / rescue 轮次上限已在此判掉）。 */
+function decideRoute(
+  spec: RoutedSpec,
+  failedText: string,
+  table: { routes: FailureRoute[]; defaultAction: RouteAction },
+  state: { retries: number; maxRetries: number; extendedUsed: boolean; rescueRound: number },
+): RouteDecision {
+  const route = table.routes.find((x) => failedText.includes(x.match)) ?? null;
+  const action = route?.action ?? table.defaultAction;
+  const hint = route?.hint ?? "";
+  if (action === "retry" && state.retries < state.maxRetries) return { kind: "retry", hint };
+  if (action === "retry-extended" && !state.extendedUsed && spec.extended !== undefined) return { kind: "retry-extended", hint };
+  if (action === "rescue" && spec.rescueStage !== undefined && state.rescueRound < maxRescueRounds) return { kind: "rescue" };
+  return { kind: "fail", action, route, hint };
+}
+
 async function runRouted(spec: RoutedSpec): Promise<ExecResult> {
   const table = FAILURE_ROUTES[spec.routeKey];
   const maxRetries = spec.maxRetries ?? 2;
-  let retries = 0;
-  let extendedUsed = false;
-  let rescueRound = 0;
+  const state = { retries: 0, maxRetries, extendedUsed: false, rescueRound: 0 };
   let current: CmdSpec = spec;
   const rescueNotes: string[] = [];
   for (;;) {
@@ -665,43 +735,28 @@ async function runRouted(spec: RoutedSpec): Promise<ExecResult> {
       if (spec.passCheck !== undefined) await spec.passCheck(r);
       return r;
     }
-    const route = table.routes.find((x) => r.text.includes(x.match)) ?? null;
-    const action = route?.action ?? table.defaultAction;
-    const hint = route?.hint ?? "";
-    if (action === "retry" && retries < maxRetries) {
-      retries++;
-      log(`[${spec.routeKey}] 失败路由=retry（第 ${retries}/${maxRetries} 次重跑，幂等）：${hint || "网络/工具错误类"}`);
+    const decision = decideRoute(spec, r.text, table, state);
+    if (decision.kind === "retry") {
+      state.retries++;
+      log(`[${spec.routeKey}] 失败路由=retry（第 ${state.retries}/${maxRetries} 次重跑，幂等）：${decision.hint || "网络/工具错误类"}`);
       continue;
     }
-    if (action === "retry-extended" && !extendedUsed && spec.extended !== undefined) {
-      extendedUsed = true;
-      current = { ...current, argv: spec.extended.argv ?? current.argv, rawScript: spec.extended.rawScript ?? current.rawScript, timeoutMs: spec.extended.timeoutMs };
-      log(`[${spec.routeKey}] 失败路由=retry-extended（加时/重跑一次）：${hint}`);
+    if (decision.kind === "retry-extended") {
+      state.extendedUsed = true;
+      const ext = spec.extended as { argv?: string[]; rawScript?: string; timeoutMs: number };
+      current = { ...current, argv: ext.argv ?? current.argv, rawScript: ext.rawScript ?? current.rawScript, timeoutMs: ext.timeoutMs };
+      log(`[${spec.routeKey}] 失败路由=retry-extended（加时/重跑一次）：${decision.hint}`);
       continue;
     }
-    if (action === "rescue" && spec.rescueStage !== undefined && rescueRound < maxRescueRounds) {
-      rescueRound++;
-      log(`[${spec.routeKey}] 失败路由=rescue（第 ${rescueRound}/${maxRescueRounds} 轮兜底修复）`);
-      // 直发事件（不占打开槽——withStage(step) 的 openStep 不被嵌套打断）；
-      // finally 补 end——rescueOnce 两次无效返回抛出时 JSONL 事件仍配对完整
-      await obsEmit("fix", rescueRound, "start", null);
-      let report: RescueReport;
-      try {
-        report = await rescueOnce(spec.rescueStage, rescueRound, r.text, spec.rerunHint);
-      } finally {
-        await obsEmit("fix", rescueRound, "end", null);
-      }
-      rescueLog.push({ step: spec.routeKey, round: rescueRound, action: report.action, summary: report.summary, filesChanged: report.filesChanged, residualRisk: report.residualRisk });
-      rescueNotes.push(`r${rescueRound}: ${report.summary}`);
+    if (decision.kind === "rescue") {
+      state.rescueRound++;
+      const report = await runRescueRound(spec, state.rescueRound, r.text, rescueNotes);
       if (report.action === "escalate") {
         throw new Escalation(`[${spec.routeKey}] rescue agent 判定不可自动修复：${report.summary}\n失败输出尾部：\n${tailLines(r.text, 40)}\n恢复：${spec.rerunHint}`);
       }
       continue; // 修复后由本流程重跑原脚本判定（不信 agent 自报成功）
     }
-    const rescueNote = rescueNotes.length > 0 ? `\nrescue 历轮：${rescueNotes.join("；")}` : "";
-    throw new Escalation(
-      `[${spec.routeKey}] 失败（路由=${action}${route === null ? "，未命中分类表按默认" : ""}）${hint !== "" ? `：${hint}` : ""}\n退出码=${r.exitCode}${rescueNote}\n失败输出尾部：\n${tailLines(r.text, 50)}\n恢复：${spec.rerunHint}`,
-    );
+    throw routedFailureError(spec, r, decision.action, decision.route, decision.hint, rescueNotes);
   }
 }
 
@@ -735,7 +790,7 @@ ${tailLines(failureText, 60)}
     return `${head}
 场景：阶段 3.5 版本校验（check-version-bump.sh）报「版本不匹配」。工作目录 = ${mainWt}。
 允许动作仅限非破坏恢复：
-- 若此前被手动 bump 过版本：cd ${mainWt} && pnpm version <最新正式 release 版本号> --no-git-tag-version 回退（最新正式 release 用 gh release view --repo zhushanwen321/tai-ji --json tagName 查询；两个 package.json 都需回退时另一个在 apps/electron 下同样执行）。
+- 若此前被手动 bump 过版本：cd ${mainWt} && pnpm version <最新正式 release 版本号> --no-git-tag-version 回退（最新正式 release 用 gh release view --repo ${repoSlug} --json tagName 查询；两个 package.json 都需回退时另一个在 apps/electron 下同样执行）。
 - prerelease（-beta.N）占用目标版本号、pre-release 测试未还原等其余情形：不得自行处置，返回 escalate 并写明现象。
 失败输出尾部：
 ${tailLines(failureText, 40)}
@@ -1016,9 +1071,9 @@ await step("post-merge-ci", async () => {
       // 正常 CI 通过路径不做额外查询）：独立 gh 复核——真无 run 仅披露放行；查到 run
       // = 放行判定与事实不符（CI 可能晚于 30s 轮询窗口触发），停回人工判定 run 结论
       if (!r.text.includes("未检测到 CI workflow")) return;
-      const runs = await execCmd({ cwd: "main", argv: ["gh", "run", "list", "--commit", mergeSha, "--repo", "zhushanwen321/tai-ji", "--limit", "10", "--json", "databaseId,status,conclusion"], timeoutMs: 60_000 });
+      const runs = await execCmd({ cwd: "main", argv: ["gh", "run", "list", "--commit", mergeSha, "--repo", repoSlug, "--limit", "10", "--json", "databaseId,status,conclusion"], timeoutMs: 60_000 });
       if (runs.exitCode !== 0) {
-        throw new Escalation(`wait-for-ci 以「未检测到 CI」放行，但补验的 gh run list 查询失败（网络/限流/登录态）——无法确认放行成立：${tailLines(runs.text, 10)}\n恢复：人工 gh run list --commit ${mergeSha} --repo zhushanwen321/tai-ji 核查后重跑本 step`);
+        throw new Escalation(`wait-for-ci 以「未检测到 CI」放行，但补验的 gh run list 查询失败（网络/限流/登录态）——无法确认放行成立：${tailLines(runs.text, 10)}\n恢复：人工 gh run list --commit ${mergeSha} --repo ${repoSlug} 核查后重跑本 step`);
       }
       const trimmed = runs.text.trim();
       if (trimmed !== "[]" && trimmed !== "") {
@@ -1066,46 +1121,56 @@ await step("bump-release", async () => {
     throw new Escalation(`幂等预检：远端 tag 查询失败（git ls-remote），无法判定 bump+push 是否已完成：\n${tailLines(remoteTag.text, 10)}\n恢复：网络恢复后重跑本 step（自查：cd ${mainWt} && git ls-remote github refs/tags/${anchorTag}）`);
   }
   const tagExists = remoteTag.text.trim() !== "";
-  if (!tagExists) {
-    if (targetVersion !== "") {
-      // double-bump 前置拦截：main 已等于目标版本而远端无目标 tag = 上次 bump 到一半
-      // （commit 未 push / tag 未打）——再 patch 会跳到目标+1 污染历史，交人工判定
-      if (v0 === targetVersion) {
-        throw new Escalation(`版本中间态：main 当前版本已等于目标版本 ${targetVersion}，但远端无 ${targetTag} tag——上次 bump 可能 commit 未 push / tag 未打。禁止再 bump（会产生 double-bump 污染）。恢复：cd ${mainWt} && git log --oneline -3 && git status，人工判定补推或还原后重新发起`);
-      }
-    } else {
-      // 历史形态中间态检查（非 dev 命名回退路径保持原语义）；「release not found」=
-      // 仓库尚无任何正式 release（首次发布场景），属正常无基线——与 check-version-bump.sh
-      // 的同类语义一致
-      const latest = await execCmd({ cwd: "main", argv: ["gh", "release", "view", "--repo", "zhushanwen321/tai-ji", "--json", "tagName", "-q", ".tagName"], timeoutMs: 60_000 });
-      if (latest.exitCode !== 0 && !latest.text.includes("release not found")) {
-        throw new Escalation(`幂等预检：最新 release 基线查询失败（gh，网络/限流/登录态），无法判定版本中间态：\n${tailLines(latest.text, 10)}\n恢复：gh 恢复后重跑本 step（自查：cd ${mainWt} && gh release view --repo zhushanwen321/tai-ji --json tagName -q .tagName）`);
-      }
-      const latestTag = latest.exitCode === 0 ? latest.text.trim() : "";
-      if (latestTag !== "" && latestTag !== `v${v0}`) {
-        throw new Escalation(`版本中间态：main 当前版本 ${v0} ≠ 最新正式 release ${latestTag}，且远端无 v${v0} tag——可能是上次 bump 到一半（commit 未 push / tag 未打）。禁止盲目续跑（apply/bump 非幂等）。恢复：cd ${mainWt} && git log --oneline -3 && git status，人工判定续跑或还原后重新发起`);
-      }
+  /** 目标版本中间态拦截（main 已等于目标版本而远端无目标 tag = 上次 bump 到一半）。 */
+  function assertTargetVersionNotMidway(): void {
+    // double-bump 前置拦截：main 已等于目标版本而远端无目标 tag = 上次 bump 到一半
+    // （commit 未 push / tag 未打）——再 patch 会跳到目标+1 污染历史，交人工判定
+    if (v0 === targetVersion) {
+      throw new Escalation(`版本中间态：main 当前版本已等于目标版本 ${targetVersion}，但远端无 ${targetTag} tag——上次 bump 可能 commit 未 push / tag 未打。禁止再 bump（会产生 double-bump 污染）。恢复：cd ${mainWt} && git log --oneline -3 && git status，人工判定补推或还原后重新发起`);
     }
+  }
+  /** 历史形态中间态检查（非 dev 命名回退路径保持原语义）。 */
+  async function assertNoLatestReleaseMidway(): Promise<void> {
+    // 历史形态中间态检查（非 dev 命名回退路径保持原语义）；「release not found」=
+    // 仓库尚无任何正式 release（首次发布场景），属正常无基线——与 check-version-bump.sh
+    // 的同类语义一致
+    const latest = await execCmd({ cwd: "main", argv: ["gh", "release", "view", "--repo", repoSlug, "--json", "tagName", "-q", ".tagName"], timeoutMs: 60_000 });
+    if (latest.exitCode !== 0 && !latest.text.includes("release not found")) {
+      throw new Escalation(`幂等预检：最新 release 基线查询失败（gh，网络/限流/登录态），无法判定版本中间态：\n${tailLines(latest.text, 10)}\n恢复：gh 恢复后重跑本 step（自查：cd ${mainWt} && gh release view --repo ${repoSlug} --json tagName -q .tagName）`);
+    }
+    const latestTag = latest.exitCode === 0 ? latest.text.trim() : "";
+    if (latestTag !== "" && latestTag !== `v${v0}`) {
+      throw new Escalation(`版本中间态：main 当前版本 ${v0} ≠ 最新正式 release ${latestTag}，且远端无 v${v0} tag——可能是上次 bump 到一半（commit 未 push / tag 未打）。禁止盲目续跑（apply/bump 非幂等）。恢复：cd ${mainWt} && git log --oneline -3 && git status，人工判定续跑或还原后重新发起`);
+    }
+  }
+  /** main worktree 必须在 main 分支（不在则 checkout main）。 */
+  async function ensureMainBranch(): Promise<void> {
     const br = await execCmd({ cwd: "main", argv: ["git", "branch", "--show-current"], timeoutMs: 60_000 });
-    if (br.text.trim() !== "main") {
-      // SKILL 阶段 4 批准恢复：main worktree 必须在 main 分支
-      const co = await execCmd({ cwd: "main", argv: ["git", "checkout", "main"], timeoutMs: 120_000 });
-      if (co.exitCode !== 0) throw new Escalation(`main worktree 不在 main 分支且 checkout 失败：${tailLines(co.text, 10)}`);
-    }
+    if (br.text.trim() === "main") return;
+    // SKILL 阶段 4 批准恢复：main worktree 必须在 main 分支
+    const co = await execCmd({ cwd: "main", argv: ["git", "checkout", "main"], timeoutMs: 120_000 });
+    if (co.exitCode !== 0) throw new Escalation(`main worktree 不在 main 分支且 checkout 失败：${tailLines(co.text, 10)}`);
+  }
+  /** 根包 + apps/electron patch bump 与结果版本核对（返 bump 后版本）。 */
+  async function bumpVersionFiles(): Promise<string> {
     const bumpRoot = await execCmd({ cwd: "main", rawScript: "pnpm version patch --no-git-tag-version", logName: "bump-root", timeoutMs: 300_000 });
     if (bumpRoot.exitCode !== 0) throw new Escalation(`根包版本 bump 失败：\n${tailLines(bumpRoot.text, 20)}`);
     const bumpApp = await execCmd({ cwd: "main", rawScript: "cd apps/electron && pnpm version patch --no-git-tag-version", logName: "bump-app", timeoutMs: 300_000 });
     if (bumpApp.exitCode !== 0) throw new Escalation(`apps/electron 版本 bump 失败：\n${tailLines(bumpApp.text, 20)}`);
     const version = await readVersion();
-    if (targetVersion !== "") {
-      // bump 结果必须精确等于目标版本（=分支名推导）：不等 = double-bump / 手动改版本等
-      // 中间态，tag/release 一旦锚错版本整条发布链污染——commit/tag/push 前 fail-fast
-      if (version !== targetVersion) {
-        throw new Escalation(`bump 结果 ≠ 目标版本：main ${v0} → bump 后 ${version}，期望 ${targetVersion}（分支名 dev-${targetVersion} 推导）。禁止 commit/tag/push（防 double-bump 污染）。恢复：cd ${mainWt} && git checkout -- package.json apps/electron/package.json && git status 核对后重新发起`);
-      }
-    } else {
+    if (targetVersion === "") {
       if (version === v0) throw new Escalation(`版本 bump 未生效（仍 ${v0}）——人工核查 pnpm version 输出`);
+      return version;
     }
+    // bump 结果必须精确等于目标版本（=分支名推导）：不等 = double-bump / 手动改版本等
+    // 中间态，tag/release 一旦锚错版本整条发布链污染——commit/tag/push 前 fail-fast
+    if (version !== targetVersion) {
+      throw new Escalation(`bump 结果 ≠ 目标版本：main ${v0} → bump 后 ${version}，期望 ${targetVersion}（分支名 dev-${targetVersion} 推导）。禁止 commit/tag/push（防 double-bump 污染）。恢复：cd ${mainWt} && git checkout -- package.json apps/electron/package.json && git status 核对后重新发起`);
+    }
+    return version;
+  }
+  /** 原子提交（两 package.json 同一 commit）+ 打 tag + tag 指向核对 + push main/tag。 */
+  async function commitTagPush(version: string): Promise<void> {
     // 原子提交：两个 package.json 同一 commit（--no-git-tag-version 的意义所在）
     const add = await execCmd({ cwd: "main", rawScript: "git add package.json apps/electron/package.json", timeoutMs: 60_000 });
     if (add.exitCode !== 0) throw new Escalation(`git add 失败：${tailLines(add.text, 10)}`);
@@ -1132,9 +1197,16 @@ await step("bump-release", async () => {
       rerunHint: `cd ${mainWt} && git push github ${releaseTag}（日志 ${runLogDir}/push-tag.log）`,
     });
     log(`bump+push 完成：${releaseTag}`);
-  } else {
+  }
+  if (tagExists) {
     releaseTag = anchorTag;
     log(`[bump-release] 幂等预检命中：远端已存在 ${releaseTag}${targetVersion !== "" ? `（目标版本=分支名 dev-${targetVersion}）` : ""}——bump+push 已完成，直接进 verify`);
+  } else {
+    if (targetVersion !== "") assertTargetVersionNotMidway();
+    else await assertNoLatestReleaseMidway();
+    await ensureMainBranch();
+    const version = await bumpVersionFiles();
+    await commitTagPush(version);
   }
   await runRouted({
     routeKey: "verify-release", cwd: "main",
@@ -1150,7 +1222,7 @@ phase("npm 发布检测");
 await step("npm-detect", async () => {
   // 4N 移交检测（辅助披露步——失败降级为 unknown 并在终态醒目披露，不阻塞主链；
   // 检测遗漏的代价 = 主 agent 人工核查，不是发布错误）
-  const mc = await execCmd({ cwd: "main", argv: ["gh", "pr", "view", String(prNumber), "--repo", "zhushanwen321/tai-ji", "--json", "mergeCommit", "-q", ".mergeCommit.oid"], timeoutMs: 60_000 });
+  const mc = await execCmd({ cwd: "main", argv: ["gh", "pr", "view", String(prNumber), "--repo", repoSlug, "--json", "mergeCommit", "-q", ".mergeCommit.oid"], timeoutMs: 60_000 });
   const mergeCommit = mc.exitCode === 0 ? mc.text.trim() : "";
   if (mergeCommit === "") {
     npmHandoff = { detected: false, detail: `PR merge commit 查询失败——extensions 改动检测未完成，主 agent 必须人工核查是否需要 4N（gh pr view ${prNumber} --json mergeCommit）` };
@@ -1211,48 +1283,41 @@ ${commits}
 
 完成后返回 NotesDraft：filePath=写入的文件绝对路径（必须为 ${notesFile}）；summary=一句内容摘要。`;
   const a = agent("notes-draft", "merge 发布流程的 Release Notes 撰写 agent，严格按两级规范写中英双语 notes。");
+  /** 单次产出机器校验（返回 "" = 通过，否则为回喂原因）。 */
+  async function validateNotesDraft(draft: NotesDraft): Promise<string> {
+    const draftInv = invalidAskNote(draft);
+    if (draftInv !== "") return draftInv;
+    if (draft.filePath !== notesFile) return `filePath 不符（${draft.filePath}）`;
+    const body = await readFileViaNode(notesFile);
+    if (body === "") return "notes 文件为空或不存在";
+    const missing: string[] = [];
+    if (!body.includes("<!-- LANG:en -->")) missing.push("<!-- LANG:en -->");
+    if (!body.includes("<!-- LANG:zh -->")) missing.push("<!-- LANG:zh -->");
+    if (missing.length > 0) return `缺少双语标记：${missing.join("、")}`;
+    // emoji 门禁（与 release.sh 写入前同一实现，fail-closed：检测执行失败同样拦截）
+    const emoji = await execCmd({ cwd: "main", argv: ["python3", ".githooks/check_doc_emoji.py", notesFile], timeoutMs: 60_000 });
+    if (emoji.exitCode !== 0) return `emoji 校验未通过（exit ${emoji.exitCode}）：${tailLines(emoji.text, 10)}`;
+    return "";
+  }
   let lastErr = "";
   let drafted = false;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const draft = await a.ask<NotesDraft>(attempt === 1 ? prompt : `${prompt}\n\n上一次产出未通过机器校验（原因：${lastErr}）。修正后重写同一文件并返回。`);
-    const draftInv = invalidAskNote(draft);
-    if (draftInv !== "") {
-      lastErr = draftInv;
-      continue;
+    const err = await validateNotesDraft(draft);
+    if (err === "") {
+      drafted = true;
+      break;
     }
-    if (draft.filePath !== notesFile) {
-      lastErr = `filePath 不符（${draft.filePath}）`;
-      continue;
-    }
-    const body = await readFileViaNode(notesFile);
-    if (body === "") {
-      lastErr = "notes 文件为空或不存在";
-      continue;
-    }
-    const missing: string[] = [];
-    if (!body.includes("<!-- LANG:en -->")) missing.push("<!-- LANG:en -->");
-    if (!body.includes("<!-- LANG:zh -->")) missing.push("<!-- LANG:zh -->");
-    if (missing.length > 0) {
-      lastErr = `缺少双语标记：${missing.join("、")}`;
-      continue;
-    }
-    // emoji 门禁（与 release.sh 写入前同一实现，fail-closed：检测执行失败同样拦截）
-    const emoji = await execCmd({ cwd: "main", argv: ["python3", ".githooks/check_doc_emoji.py", notesFile], timeoutMs: 60_000 });
-    if (emoji.exitCode !== 0) {
-      lastErr = `emoji 校验未通过（exit ${emoji.exitCode}）：${tailLines(emoji.text, 10)}`;
-      continue;
-    }
-    drafted = true;
-    break;
+    lastErr = err;
   }
   if (!drafted) {
     throw new Escalation(`Release Notes 三次产出均未通过机器校验：${lastErr}\n恢复：主 agent 按两级规范手写双语 notes 后 gh release edit ${tag} --notes-file <文件>，然后重新发起 + skipSteps 含 notes`);
   }
-  const edit = await execCmd({ cwd: "main", argv: ["gh", "release", "edit", tag, "--repo", "zhushanwen321/tai-ji", "--notes-file", notesFile], timeoutMs: 120_000 });
+  const edit = await execCmd({ cwd: "main", argv: ["gh", "release", "edit", tag, "--repo", repoSlug, "--notes-file", notesFile], timeoutMs: 120_000 });
   if (edit.exitCode !== 0) {
     throw new Escalation(`gh release edit 失败：${tailLines(edit.text, 15)}\n恢复：cd ${mainWt} && gh release edit ${tag} --notes-file ${notesFile}`);
   }
-  const url = await execCmd({ cwd: "main", argv: ["gh", "release", "view", tag, "--repo", "zhushanwen321/tai-ji", "--json", "url", "-q", ".url"], timeoutMs: 60_000 });
+  const url = await execCmd({ cwd: "main", argv: ["gh", "release", "view", tag, "--repo", repoSlug, "--json", "url", "-q", ".url"], timeoutMs: 60_000 });
   releaseUrl = url.exitCode === 0 ? url.text.trim() : "";
   log(`Release Notes 已写入（双语标记 + emoji 校验通过）：${releaseUrl || tag}`);
 });
