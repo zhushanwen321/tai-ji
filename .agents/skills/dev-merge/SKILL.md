@@ -18,10 +18,10 @@ description: >-
 - 目标 dev 分支名（必填，同时是目录名，如 `dev-0.13.20`）。无参数时列出 `../dev-*` 让用户选，不猜。
 - 档位（可选）：`lite`（**缺省**）或 `pro`。用户说「pro」「pro 档」「走完整审查」时用 `pro`；说「lite」「只跑机器门」或没指定时用 `lite`。
 
-| 档位 | 机器门（两档完全同一脚本） | reviewer 审查 | 合并与清理 |
+| 档位 | 机器门（同一脚本 `machine-gates.mjs`，子集随 `--tier` 分支） | reviewer 审查 | 合并与清理 |
 |---|---|---|---|
-| `lite` | `machine-gates.mjs`（一次跑全） | **不跑** | 传播硬检查 → `dev-merge.sh merge` → `cleanup` |
-| `pro` | `machine-gates.mjs`（一次跑全） | `review-fix-loop` 承载 3 恒派 + 触发维度审查循环 | 同 lite |
+| `lite` | 默认档测试优先：全仓默认档 `pnpm test`（`unit-default`）+ typecheck×5 + 守卫族 + test-growth + 静态/冒烟门；**不跑 coverage 整包插桩 / metrics** | **不跑** | 传播硬检查 → `dev-merge.sh merge` → `cleanup` |
+| `pro` | 全量机器门：`unit-default`（全仓默认档单测）+ `quality-gates` 全套五组（含 coverage 增量/单文件门、blindspot、metrics）+ `test-budget` | `review-fix-loop` 承载 3 恒派 + 触发维度审查循环 | 同 lite |
 
 **硬边界**：
 - 只做本地集成合并，**不 push**（push 须用户明确授权）；合并到 main 发布走 `merge` skill；建/删 worktree 的其它操作走 `worktree-manipulate`。
@@ -33,7 +33,7 @@ description: >-
 | 步骤 | lite | pro |
 |---|---|---|
 | ① 工作区与 commit 整理 | 跑 | 跑 |
-| ② 机器门（两档共用唯一脚本） | 跑 | 跑 |
+| ② 机器门（同一脚本，子集随 `--tier` 分支） | 跑（无 coverage/metrics 插桩） | 跑（全量含 coverage/metrics） |
 | ③ 横切审查（reviewer） | 跳过 | 跑（仅改测试/文档时可按 §5 跳过） |
 | ④ 传播检查 | 跑（硬门 block，软提示汇报） | 跑 |
 | ⑤ 合并与清理 | 跑 | 跑 |
@@ -47,40 +47,48 @@ description: >-
 2. 进入第 ② 步前 `git status --short` 必须为空（`.review/` 已在仓库 `.gitignore` 忽略，门禁产物落这里不会弄脏工作区；`machine-gates.mjs` 内建 precheck 也会拦截脏工作区）。
 3. **commit 粒度**：`git log --oneline $(git merge-base github/main HEAD)..HEAD` 只有少量逻辑批次 commit 时直接跳过；有大量 `wip`/`fixup`/自动小散笔时，先按 merge skill 阶段 0.5 的粒度清单在源 worktree 整理（禁动非本次会话改动）。
 
-## 4. 第 ② 步：机器门（两档共用，只跑这一套）
+## 4. 第 ② 步：机器门（两档共用脚本，子集随 `--tier` 分支）
 
-命令（cwd = 源 feat worktree）：
+命令（cwd = 源 feat worktree；`--tier` 按本次档位显式传 `lite` 或 `pro`，不传缺省为 `lite`）：
 
 ```bash
-node "$(git rev-parse --show-toplevel)/.agents/skills/dev-merge/scripts/machine-gates.mjs" --base <dev-branch>
+node "$(git rev-parse --show-toplevel)/.agents/skills/dev-merge/scripts/machine-gates.mjs" --base <dev-branch> --tier <lite|pro>
 ```
+
+**档位分工原则（测试主门 = 默认档纯 mock 单测，插桩覆盖率与集成池测试归 pro 与 CI）**：
+- **两档共通跑 `unit-default`**：全仓 `pnpm test`（`scripts/run-unit-tests.mjs`）——只跑默认档 mock 单测，默认排除 `integration-fs-pool.json` 真文件系统池与 `@real-impl` 真测文件，内建负载无关的 `CPU_BUDGET_SECONDS` CPU 预算门。它最先给测试反馈，也是默认档全量单测的硬门。
+- **`lite` 不跑 `coverage` 整包插桩与 `metrics`**：`coverage-gate.py` 测量覆盖率时会带 `TAIJI_TEST_INTEGRATION=1` 对改动包整包跑（含 `fs.watch` 等 OS 文件事件集成测试），插桩叠加 OS 事件超时会让未改动的集成用例连坐否决合并。因此增量覆盖率、单文件覆盖率与 CRAP/metrics 门由 `pro` 档与 CI/PR 门禁承担；`lite` 专注默认档单测 + 类型 + 静态卫生 + 冒烟 + 默认档 test-growth。
+- **pro 档同样先跑 `unit-default`**：保证全仓默认档单测全绿后再进 coverage/metrics 全量门。
 
 - 结果判定：退出码 `0` = 无 FAIL 门；`1` = 有 FAIL 门；`2` = 参数/runner 错误。
   **权威终态读 `<cwd>/.review/machine-gates.json`** 的 `verdict`（`pass` / `pass-with-warn` / `fail`）与 `gates[].status`（`PASS`/`WARN`/`SKIP`/`FAIL`），不要只凭 stdout 人读行文判断。每个门的完整子进程日志在 `.review/machine-gates-logs/<id>.log`。
+- `--only` 定向复跑时，`machine-gates.json` 只在 **同 `base` + 同 `headCommit` + 同 `tier`** 下合并历史门记录（旧无 `tier` 字段产物视同 `pro`）；跨档或换 commit 不并缓存。`--qg-only` 显式指定子组时覆盖档位默认子组（两档均可定向复跑 `coverage` 等指定组）。
 - 子进程**不设墙钟强杀**（遵守 ADR-0190），按固定顺序串行执行（防 quality-gates 锁冲突与 junit 互覆）。
 
-### 机器门清单（含本次优化新增项）
+### 机器门清单
 
 | id | 内容 | FAIL 处置要点 |
 |---|---|---|
 | `precheck` | 非 main/dev 分支、非 detached、无 MERGE_HEAD、tracked+untracked 干净 | 按清单 commit 自己的改动或询问用户；禁 `git add -A` 盲提交 |
+| `unit-default` | 全仓默认档 `pnpm test`（`scripts/run-unit-tests.mjs`：纯 mock 单测，默认排除 fs 池与 `@real-impl` 真测，内建 CPU 预算门；两档恒跑、紧随 precheck 最先执行） | 正面修失败测试或代码；禁改 `run-unit-tests.mjs` 的 `CPU_BUDGET_SECONDS` 抬预算（调预算须用户裁决），禁删测试规避 |
 | `changeset` | `scripts/changeset-check.mjs --base <dev> --json`：private/ignore 声明 FAIL；缺 changeset 判 WARN 不阻塞 | WARN 由主 agent 分类：实质对外改动起草 `.changeset/*.md`（**只声明 `@zhushanwen/*` 可发布包，禁写 `@taiji/*` private 包**），纯内部/测试/注释改动跳过并写明理由。无效声明删 changeset 或移除对应包行 |
 | `test-hygiene`（新增） | skill 内置增量 AST 检查（三点 diff 对 `merge-base..HEAD`）：①被改动的 `it/test` 块全弱断言（`toBeDefined`/`toBeTruthy`/`toBeFalsy`/无参 `toHaveBeenCalled` 等，DOM `.exists()` 与具体值断言豁免）；②同 describe 路径下重名 `it` 标题；③新增未挂门控的 `exec`/`execSync` 子进程调用。另有 `*ForTest`/`__*` 新增导出 WARN | 换具体值/结构断言、区分或合并重名用例、子进程挂 `TAIJI_TEST_INTEGRATION` 门控（或按 TEST-STRATEGY 合法豁免）。WARN 项披露即可 |
 | `stale-ctx`（新增） | `scripts/check-stale-ctx-audit-coverage.mjs`（原孤儿守卫，防新扩展绕过 stale 语义审计，原只在没人调的 `extensions:lint` 里） | 按报错补登普查表或修包清单；脚本不存在时记 SKIP 并披露 |
 | `smoke` | skill 内 `pi-extension-smoke.mjs`：真实 pi 加载本 worktree 全部扩展入口（零 LLM） | 按失败入口修 `package.json#main` 或加载期崩溃；`skip`（pi 不可用）不阻塞但必须披露 |
-| `quality-gates` | `quality-gates.mjs --side dev-merge --base <dev> --json`：typecheck×5、coverage（包 ≥80% / 新增文件级 ≥60%）、coverage-blindspot、metrics、4 个守卫测试族（taste-lint / resources-plugins / builtin-ext-bundle / scripts-guards 72 文件）、test-growth | 见下方「quality-gates FAIL 分型」 |
-| `test-budget`（补齐） | 单独跑 `check-slow-tests.mjs --budgets`（它**不在** `quality-gates.mjs` 内——旧版 skill 文档误写）：用 `coverage.json` 的 `timing` 与 junit 按 `--tier coverage` 对账 CPU 预算 | 只做正面优化（mock 重组件/拆套件/消 setup 泄漏），**禁止改 `test-budgets.json` 抬高数字**；无标定前提时门自身判 SKIP，如实披露不阻塞 |
+| `quality-gates` | `quality-gates.mjs --side dev-merge --base <dev> --json`：`lite` 固定加 `--only typecheck,test,test-growth`（typecheck×5、4 守卫测试族 taste-lint/resources-plugins/builtin-ext-bundle/scripts-guards、无插桩默认档 test-growth 文件数与 CPU 棘轮）；`pro` 不加 `--only` 跑全套五组（另含 coverage 包 ≥80% / 单文件 ≥60%、coverage-blindspot、metrics）；传 `--qg-only` 时两档都按指定组跑 | 见下方「quality-gates FAIL 分型」 |
+| `test-budget` | `pro` 档跑 `check-slow-tests.mjs --budgets`（用 `coverage.json` 的 `timing` 与 junit 按 `--tier coverage` 对账）；**`lite` 档固定非阻塞 SKIP**，理由写入 `disclosures`（coverage 未跑，默认档全量 CPU 预算已由 `unit-default` 承担） | 只做正面优化（mock 重组件/拆套件/消 setup 泄漏），**禁止改 `test-budgets.json` 抬高数字**；无标定前提时门自身判 SKIP，如实披露不阻塞 |
 
 ### quality-gates FAIL 分型与定向复跑
 
 1. **`needsBaseline: true`（首见包 `test-growth`）**：按根 `AGENTS.md` 2026-12-22 standing policy，**主 agent 直接登记基线，不逐次问用户、不派 fixer 改快照**：
    - 主 agent 先确认该包测试耗时已正面收敛（有明显浪费先优化），再跑结果 JSON `detail` 里给出的 `node scripts/test-growth-gate.mjs --base <dev> --accept --reason "<正面收敛说明>" --accept-keys "<包目录逗号>"`，显式路径单独 commit `scripts/test-growth-snapshot.json`（禁同时提交其它改动）。
-   - 然后定向复跑 `machine-gates.mjs --base <dev-branch> --only quality-gates`。
-2. **`kind: "tool-error"` 或 exit 2（锁冲突/环境/工具错误）**：不派盲改代码的 fixer。锁冲突先查是否有别的会话在跑 quality-gates（等其结束或人工协调后重跑，**不要并发重跑**）；环境问题按报错恢复后重跑 `--only quality-gates`。
+   - 然后定向复跑 `machine-gates.mjs --base <dev-branch> --tier <lite|pro> --only quality-gates`（`--tier` 必须与本次合并档位一致，`pro` 不传 `--tier` 会退成 lite 子组、丢掉 coverage 分母）。
+2. **`kind: "tool-error"` 或 exit 2（锁冲突/环境/工具错误）**：不派盲改代码的 fixer。锁冲突先查是否有别的会话在跑 quality-gates（等其结束或人工协调后重跑，**不要并发重跑**）；环境问题按报错恢复后带 `--tier` 重跑 `--only quality-gates`。
 3. **普通质量门 FAIL**：主 agent 直接修，或派 coder 子 agent 修（任务书写明：只修本次失败直接相关的门项，显式路径 commit，禁 `--no-verify`，禁改 `test-growth-snapshot.json`、禁 `--accept`）。
-   - 修完 commit 后优先**定向复跑**失败门：`machine-gates.mjs --base <dev-branch> --only quality-gates`（也可传 `--qg-only typecheck,test` 等组缩小范围，复跑通过后再跑一次不带 `--qg-only` 的 `--only quality-gates` 补齐分母）。若同时改了代码外的 changeset/测试卫生，可不带 `--only` 跑全套。
+   - 修完 commit 后优先**定向复跑**失败门：`machine-gates.mjs --base <dev-branch> --tier <lite|pro> --only quality-gates`（也可传 `--qg-only typecheck,test` 等组缩小范围；`pro` 复跑 coverage 用 `--qg-only coverage`）。
+   - **pro 档 coverage 门测试失败的额外归因要求**：pro 的 `coverage` 子组带 `TAIJI_TEST_INTEGRATION=1` 整包跑，若红因是未改动 `src/` 的 OS 集成测试（如 `fs.watch` 超时）而非改动代码或覆盖率不达标，先单独无插桩复跑该失败测试文件并记录归因，不得直接放宽覆盖率阈值或给快照 `accept`；仅覆盖率数值不达标按补测试/豁免裁决正常流程处理。
    - 每个失败门最多 2 轮修复；仍红停下呈报用户失败详情，**不进第 ④/⑤ 步合并**。
-   - 其它门定向复跑用 `--only test-hygiene`（或 `changeset` / `stale-ctx` / `smoke` / `test-budget` 组合），不必每次重跑全套 coverage。
+   - 其它门定向复跑用 `--only test-hygiene`（或 `unit-default` / `changeset` / `stale-ctx` / `smoke` / `test-budget` 组合，复跑时同样带 `--tier`），不必每次重跑全套。
 
 ## 5. 第 ③ 步：横切审查（仅 pro 档）
 

@@ -1,6 +1,18 @@
 #!/usr/bin/env node
 /**
- * machine-gates.mjs —— dev-merge 唯一机器门入口（lite 与 pro 两档共用，代码路径完全一致）。
+ * machine-gates.mjs —— dev-merge 机器门统一入口（lite / pro 两档同脚本，子集随 --tier 分支）。
+ *
+ * 两档测试策略（测试主门 = 默认档纯 mock 单测，插桩覆盖率与集成池测试归 pro / CI）：
+ * - 两档共通：unit-default 门（根目录 `pnpm test` = scripts/run-unit-tests.mjs 全仓默认档单测，
+ *   默认档内建排除 fs 池与 @real-impl 真测，自带负载无关 CPU_BUDGET_SECONDS 预算门）+ changeset /
+ *   test-hygiene / stale-ctx / smoke。
+ * - lite（缺省）：quality-gates 只跑 --only typecheck,test,test-growth（typecheck×5、4 守卫测试族、
+ *   无插桩默认档 test-growth 文件数/CPU 棘轮）；不跑 coverage 整包插桩与 metrics 门，test-budget
+ *   （依赖 coverage.json timing 对账）记非阻塞 SKIP 并写入 disclosures。
+ * - pro：unit-default 照常跑；quality-gates 跑全套五组（另含 coverage 增量/单文件门 +
+ *   coverage-blindspot + metrics——coverage 测量按 coverage-gate.py 内建口径带
+ *   TAIJI_TEST_INTEGRATION=1 / TAIJI_SKIP_REAL_PI=1 整包插桩）；test-budget 按 coverage 口径对账。
+ * - --qg-only 显式指定子组时覆盖档位默认子组（两档均可定向复跑任意组，如 --qg-only coverage）。
  *
  * 设计原则：
  * - 零 LLM、零 reviewer：纯机器判定，lite 跑完本脚本即完成门禁（pro 在通过后另起审查）。
@@ -15,8 +27,8 @@
  *   quality-gates` 复跑，不进代码 fixer 循环。
  *
  * 用法（cwd = 待合并 feat worktree 根）：
- *   node <skill>/scripts/machine-gates.mjs --base <dev-branch>
- *     [--only changeset,test-hygiene,quality-gates,...] [--qg-only typecheck,test,...]
+ *   node <skill>/scripts/machine-gates.mjs --base <dev-branch> [--tier lite|pro]
+ *     [--only unit-default,changeset,test-hygiene,quality-gates,...] [--qg-only typecheck,test,...]
  *     [--allow-dirty]
  *
  * 终态文件：`<repoRoot>/.review/machine-gates.json`（原子写，schemaVersion=1）。
@@ -27,14 +39,20 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const SKILL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const GATE_IDS = ['changeset', 'test-hygiene', 'stale-ctx', 'smoke', 'quality-gates', 'test-budget']
+const GATE_IDS = ['unit-default', 'changeset', 'test-hygiene', 'stale-ctx', 'smoke', 'quality-gates', 'test-budget']
+const LITE_QG_GROUPS = 'typecheck,test,test-growth'
+const TIER_IDS = ['lite', 'pro']
 const MAX_STDOUT_BUFFER = 8 * 1024 * 1024
 
 function parseArgs(argv) {
-  const out = { base: null, only: null, qgOnly: null, allowDirty: false }
+  const out = { base: null, tier: 'lite', only: null, qgOnly: null, allowDirty: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--base') out.base = argv[++i]
+    else if (a === '--tier') {
+      out.tier = argv[++i] ?? ''
+      if (!TIER_IDS.includes(out.tier)) throw new Error(`--tier 只接受 ${TIER_IDS.join(' / ')}，收到: ${out.tier}`)
+    }
     else if (a === '--only') {
       out.only = (argv[++i] ?? '').split(',').map((s) => s.trim()).filter(Boolean)
       const bad = out.only.filter((g) => !GATE_IDS.includes(g))
@@ -144,7 +162,7 @@ async function main() {
   try {
     opts = parseArgs(process.argv.slice(2))
   } catch (err) {
-    console.error(`[machine-gates] 参数错误: ${err.message}\n用法: node machine-gates.mjs --base <dev-branch> [--only ${GATE_IDS.join(',')}] [--qg-only <groups>] [--allow-dirty]`)
+    console.error(`[machine-gates] 参数错误: ${err.message}\n用法: node machine-gates.mjs --base <dev-branch> [--tier ${TIER_IDS.join('|')}] [--only ${GATE_IDS.join(',')}] [--qg-only <groups>] [--allow-dirty]`)
     process.exit(2)
   }
 
@@ -154,11 +172,12 @@ async function main() {
   mkdirSync(logDir, { recursive: true })
   const resultFile = join(cwd, '.review', 'machine-gates.json')
   const headCommit = gitTrim(cwd, ['rev-parse', 'HEAD'])
-  // --only 定向复跑时：同 base + 同 headCommit 下保留此前已通过的其它门记录，避免结果 JSON 只剩子集
+  // --only 定向复跑时：同 base + 同 headCommit + 同 tier 下保留此前其它门记录（防 lite 并走 pro 的 coverage 门缓存）；
+  // 旧产物无 tier 字段来自全量含 coverage 的运行，视同 pro 档处理，绝不并入 lite 结果。
   const priorGates = new Map()
   try {
     const prior = JSON.parse(readFileSync(resultFile, 'utf8'))
-    if (prior.base === opts.base && prior.headCommit === headCommit) {
+    if (prior.base === opts.base && prior.headCommit === headCommit && (prior.tier ?? 'pro') === opts.tier) {
       for (const g of prior.gates ?? []) priorGates.set(g.id, g)
     }
   } catch { /* 首次运行或旧文件不可读：不合并历史 */ }
@@ -184,6 +203,7 @@ async function main() {
     console.log(`[machine-gates] ${colorMark} ${id} (${entry.durationSeconds}s)${detail ? ' — ' + firstLine(detail) : ''}`)
     writeJsonAtomic(resultFile, {
       schemaVersion: 1,
+      tier: opts.tier,
       verdict: merged.some((r) => r.status === 'FAIL') ? 'fail' : (allWarnings.length > 0 ? 'pass-with-warn' : 'pass'),
       base: opts.base,
       headCommit,
@@ -201,7 +221,7 @@ async function main() {
   const pre = runPrecheck(cwd, opts.allowDirty)
   record('precheck', pre.ok ? 'PASS' : 'FAIL', 0, pre.ok ? `branch=${pre.branch} clean` : pre.detail)
   if (!pre.ok) {
-    finalize(cwd, startedAt, results, warnings, disclosures, opts.base)
+    finalize(cwd, startedAt, results, warnings, disclosures, opts.base, headCommit, opts.tier)
     process.exit(1)
   }
 
@@ -210,7 +230,21 @@ async function main() {
     return r
   }
 
-  // 2. changeset（--base = 目标 dev 分支，与 PR Gate-1a.5 同口径）
+  // 2. unit-default（测试主门：全仓默认档 pnpm test，纯 mock 单测 + 内建 CPU 预算，两档恒跑）
+  if (selected('unit-default')) {
+    const t0 = Date.now()
+    const r = await runLog('unit-default', 'pnpm', ['test'])
+    const cpuLine = (r.output.match(/\[unit\][^\n]*CPU 核算[^\n]*/g) ?? []).pop() ?? ''
+    if (r.status === 0) {
+      record('unit-default', 'PASS', Date.now() - t0,
+        `全仓默认档单测通过（pnpm test，纯 mock 单测，默认档已排除 fs 池与 @real-impl 真测）${cpuLine ? `；${cpuLine}` : ''}`)
+    } else {
+      record('unit-default', 'FAIL', Date.now() - t0,
+        `全仓默认档单测失败（pnpm test，exit=${r.status}）${cpuLine ? `\n${cpuLine}` : ''}：\n${tail(r.output, 40)}\n处置：正面修失败测试或代码，禁改 scripts/run-unit-tests.mjs 的 CPU_BUDGET_SECONDS 抬预算（调预算须用户裁决）。`)
+    }
+  }
+
+  // 3. changeset（--base = 目标 dev 分支，与 PR Gate-1a.5 同口径）
   if (selected('changeset')) {
     const t0 = Date.now()
     if (!existsSync(join(cwd, 'scripts/changeset-check.mjs'))) {
@@ -229,7 +263,7 @@ async function main() {
     }
   }
 
-  // 3. test-hygiene（skill 内置增量测试质量检查）
+  // 4. test-hygiene（skill 内置增量测试质量检查）
   if (selected('test-hygiene')) {
     const t0 = Date.now()
     const script = join(SKILL_DIR, 'scripts', 'diff-test-hygiene.mjs')
@@ -247,7 +281,7 @@ async function main() {
     }
   }
 
-  // 4. stale-ctx 包清单普查（原孤儿守卫，防新扩展绕过 stale 语义审计）
+  // 5. stale-ctx 包清单普查（原孤儿守卫，防新扩展绕过 stale 语义审计）
   if (selected('stale-ctx')) {
     const t0 = Date.now()
     if (!existsSync(join(cwd, 'scripts/check-stale-ctx-audit-coverage.mjs'))) {
@@ -258,7 +292,7 @@ async function main() {
     }
   }
 
-  // 5. pi-extension-smoke（真实 pi 加载扩展入口，零 LLM）
+  // 6. pi-extension-smoke（真实 pi 加载扩展入口，零 LLM）
   if (selected('smoke')) {
     const t0 = Date.now()
     const script = join(SKILL_DIR, 'scripts', 'pi-extension-smoke.mjs')
@@ -278,26 +312,27 @@ async function main() {
     }
   }
 
-  // 6. quality-gates（typecheck×5 / coverage / blindspot / metrics / 4 守卫族 / test-growth）
+  // 7. quality-gates（lite 只传 --only typecheck,test,test-growth；pro 跑全套五组含插桩 coverage/metrics）
   if (selected('quality-gates')) {
     const t0 = Date.now()
     if (!existsSync(join(cwd, 'scripts/quality-gates.mjs'))) {
       record('quality-gates', 'SKIP', 0, 'quality-gates 脚本不存在（该分支未含 U1 commit）——本轮跳过并在 disclosures 显式披露，非静默绿')
     } else {
       const args = ['scripts/quality-gates.mjs', '--side', 'dev-merge', '--base', opts.base, '--json']
-      if (opts.qgOnly) args.push('--only', opts.qgOnly)
-      console.log(`[machine-gates] RUN quality-gates（日志实时落 ${join(logDir, 'quality-gates.log')}）`)
+      const effectiveQGOnly = opts.qgOnly ?? (opts.tier === 'lite' ? LITE_QG_GROUPS : null)
+      if (effectiveQGOnly) args.push('--only', effectiveQGOnly)
+      console.log(`[machine-gates] RUN quality-gates（tier=${opts.tier}，子组=${effectiveQGOnly ?? 'all'}，日志实时落 ${join(logDir, 'quality-gates.log')}）`)
       const r = await runLog('quality-gates', 'node', args)
       const j = extractJson(r.output)
       const subGates = j?.gates ?? []
       const fails = subGates.filter((g) => g.status === 'FAIL')
       const skips = subGates.filter((g) => g.status === 'SKIP').map((g) => g.name)
       if (r.status === 0 || (j && j.verdict === 'pass')) {
-        record('quality-gates', 'PASS', Date.now() - t0, `${subGates.length || 'all'} 组通过${skips.length ? `（SKIP: ${skips.join(',')}）` : ''}`)
+        record('quality-gates', 'PASS', Date.now() - t0, `${subGates.length || 'all'} 组通过（tier=${opts.tier}，子组=${effectiveQGOnly ?? '全量含 coverage/metrics'}${opts.qgOnly ? '，显式 --qg-only 覆盖档位默认子组' : ''}）${skips.length ? `（SKIP: ${skips.join(',')}）` : ''}`)
       } else if (j && fails.length === 1 && fails[0].name === 'test-growth' && String(fails[0].detail ?? '').includes('needs-human:')) {
         const needsLines = String(fails[0].detail).split('\n').filter((l) => l.includes('needs-human:')).join('\n')
         record('quality-gates', 'FAIL', Date.now() - t0,
-          `test-growth 首见包需按 standing policy（2026-12-22）直接登记基线（主 agent 执行，禁派 fixer 改快照）：\n${needsLines}\n步骤：确认该包测试耗时已正面收敛后，由主 agent 运行 node scripts/test-growth-gate.mjs --base ${opts.base} --accept --reason "<正面收敛说明>" --accept-keys "<包目录逗号，如 packages/runtime>" → 显式路径单独 commit scripts/test-growth-snapshot.json → 重跑 machine-gates.mjs --base ${opts.base} --only quality-gates。`,
+          `test-growth 首见包需按 standing policy（2026-12-22）直接登记基线（主 agent 执行，禁派 fixer 改快照）：\n${needsLines}\n步骤：确认该包测试耗时已正面收敛后，由主 agent 运行 node scripts/test-growth-gate.mjs --base ${opts.base} --accept --reason "<正面收敛说明>" --accept-keys "<包目录逗号，如 packages/runtime>" → 显式路径单独 commit scripts/test-growth-snapshot.json → 重跑 machine-gates.mjs --base ${opts.base} --tier ${opts.tier} --only quality-gates。`,
           { kind: 'needs-baseline', needsBaseline: true })
       } else if (j) {
         const detail = fails.map((g) => `FAIL ${g.name}: ${tail(g.detail ?? '', 60)}`).join('\n') || `exit=${r.status} verdict=${j.verdict}（详见 log）`
@@ -308,10 +343,14 @@ async function main() {
     }
   }
 
-  // 7. test-budget（复用 pr-lifecycle 生产调用口径：--tier coverage + coverage/metrics timing 与 junit）
+  // 8. test-budget（pro 档复用 coverage.json timing 与 junit 按 --tier coverage 对账；lite 档 coverage 未跑固定 SKIP 披露）
   if (selected('test-budget')) {
     const t0 = Date.now()
-    if (opts.only && !selected('quality-gates')) {
+    if (opts.tier === 'lite' && !String(opts.qgOnly ?? '').split(',').map((s) => s.trim()).includes('coverage')) {
+      const reason = 'lite 档不跑 coverage 插桩，跳过 coverage 口径预算对账（非阻塞 SKIP）；默认档全量 CPU 预算已由 unit-default（pnpm test 内建 CPU_BUDGET_SECONDS）承担，coverage 预算对账归 pro 档与 CI'
+      disclosures.push(`test-budget ${reason}`)
+      record('test-budget', 'SKIP', 0, reason)
+    } else if (opts.only && !selected('quality-gates')) {
       record('test-budget', 'SKIP', 0, '--only 未含 quality-gates，预算证据未刷新，跳过')
     } else if (!existsSync(join(cwd, 'scripts/check-slow-tests.mjs')) || !existsSync(join(cwd, 'scripts/test-budgets.json'))) {
       record('test-budget', 'SKIP', 0, 'check-slow-tests.mjs 或 test-budgets.json 不存在（预算未登记），跳过')
@@ -350,7 +389,7 @@ async function main() {
 
   const finalGates = orderedResults()
   const failed = finalGates.filter((r) => r.status === 'FAIL')
-  finalize(cwd, startedAt, finalGates, warningsFor(finalGates, warnings), disclosuresFor(finalGates, disclosures), opts.base, headCommit)
+  finalize(cwd, startedAt, finalGates, warningsFor(finalGates, warnings), disclosuresFor(finalGates, disclosures), opts.base, headCommit, opts.tier)
   process.exit(failed.length > 0 ? 1 : 0)
 }
 
@@ -368,11 +407,12 @@ function readLogJson(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
 }
 
-function finalize(cwd, startedAt, gates, warnings, disclosures, base, headCommit) {
+function finalize(cwd, startedAt, gates, warnings, disclosures, base, headCommit, tier) {
   const hasFail = gates.some((r) => r.status === 'FAIL')
   const verdict = hasFail ? 'fail' : (warnings.length > 0 || gates.some((g) => g.status === 'WARN') ? 'pass-with-warn' : 'pass')
   const finalObj = {
     schemaVersion: 1,
+    tier,
     verdict,
     base,
     headCommit,
