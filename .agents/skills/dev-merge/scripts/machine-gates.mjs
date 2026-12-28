@@ -153,7 +153,22 @@ async function main() {
   const logDir = join(cwd, '.review', 'machine-gates-logs')
   mkdirSync(logDir, { recursive: true })
   const resultFile = join(cwd, '.review', 'machine-gates.json')
+  const headCommit = gitTrim(cwd, ['rev-parse', 'HEAD'])
+  // --only 定向复跑时：同 base + 同 headCommit 下保留此前已通过的其它门记录，避免结果 JSON 只剩子集
+  const priorGates = new Map()
+  try {
+    const prior = JSON.parse(readFileSync(resultFile, 'utf8'))
+    if (prior.base === opts.base && prior.headCommit === headCommit) {
+      for (const g of prior.gates ?? []) priorGates.set(g.id, g)
+    }
+  } catch { /* 首次运行或旧文件不可读：不合并历史 */ }
   const results = []
+  const orderedResults = () => {
+    const byId = new Map(priorGates)
+    for (const r of results) byId.set(r.id, r)
+    const order = ['precheck', ...GATE_IDS]
+    return [...byId.values()].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id))
+  }
   const warnings = []
   const disclosures = []
   const selected = (id) => opts.only === null || opts.only.includes(id)
@@ -161,19 +176,22 @@ async function main() {
   const record = (id, status, durationMs, detail, extra = {}) => {
     const entry = { id, status, durationSeconds: +(durationMs / 1000).toFixed(1), detail, logFile: join(logDir, `${id}.log`), ...extra }
     results.push(entry)
+    priorGates.delete(id)
+    const merged = orderedResults()
+    const allWarnings = warningsFor(merged, warnings)
+    const allDisclosures = disclosuresFor(merged, disclosures)
     const colorMark = status === 'PASS' ? 'OK' : status === 'FAIL' ? 'FAIL' : status
     console.log(`[machine-gates] ${colorMark} ${id} (${entry.durationSeconds}s)${detail ? ' — ' + firstLine(detail) : ''}`)
-    if (status === 'WARN' && detail) warnings.push(`${id}: ${detail}`)
-    if (status === 'SKIP' && detail) disclosures.push(`${id} SKIP: ${firstLine(detail)}`)
     writeJsonAtomic(resultFile, {
       schemaVersion: 1,
-      verdict: results.some((r) => r.status === 'FAIL') ? 'fail' : (results.some((r) => r.status === 'WARN') ? 'pass-with-warn' : 'pass'),
+      verdict: merged.some((r) => r.status === 'FAIL') ? 'fail' : (allWarnings.length > 0 ? 'pass-with-warn' : 'pass'),
       base: opts.base,
+      headCommit,
       startedAt,
       updatedAt: Date.now(),
-      gates: results,
-      warnings,
-      disclosures,
+      gates: merged,
+      warnings: allWarnings,
+      disclosures: allDisclosures,
     })
   }
 
@@ -330,22 +348,34 @@ async function main() {
     }
   }
 
-  const failed = results.filter((r) => r.status === 'FAIL')
-  finalize(cwd, startedAt, results, warnings, disclosures, opts.base)
+  const finalGates = orderedResults()
+  const failed = finalGates.filter((r) => r.status === 'FAIL')
+  finalize(cwd, startedAt, finalGates, warningsFor(finalGates, warnings), disclosuresFor(finalGates, disclosures), opts.base, headCommit)
   process.exit(failed.length > 0 ? 1 : 0)
+}
+
+function warningsFor(gates, currentWarnings) {
+  const out = currentWarnings.filter((w) => gates.some((g) => g.id === w.split(':')[0] && g.status === 'WARN'))
+  return [...new Set(out)]
+}
+
+function disclosuresFor(gates, currentDisclosures) {
+  const out = currentDisclosures.filter((d) => gates.some((g) => g.id === d.split(' ')[0] && g.status === 'SKIP'))
+  return [...new Set(out)]
 }
 
 function readLogJson(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
 }
 
-function finalize(cwd, startedAt, gates, warnings, disclosures, base) {
+function finalize(cwd, startedAt, gates, warnings, disclosures, base, headCommit) {
   const hasFail = gates.some((r) => r.status === 'FAIL')
   const verdict = hasFail ? 'fail' : (warnings.length > 0 || gates.some((g) => g.status === 'WARN') ? 'pass-with-warn' : 'pass')
   const finalObj = {
     schemaVersion: 1,
     verdict,
     base,
+    headCommit,
     durationSeconds: +((Date.now() - startedAt) / 1000).toFixed(1),
     finishedAt: Date.now(),
     gates,
