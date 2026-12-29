@@ -276,7 +276,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "merge-ca779797"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "merge-1a52562a"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 // merge.shared.ts — merge skill 九阶段合并发布流程的单 workflow 公共体（zcode+pi 双平台单源）
 // 单源在 packages/subagent-core/workflows/project-src/，经 packages/subagent-core/scripts/build-project-workflows.mjs 拼接生成：
 //   zcode = .agents/workflows/merge.dwf.ts（薄壳同步）；pi = 本仓 scripts/workflows/merge.js（勿手工维护产物，不进 npm 包与 <available_workflows>）。
@@ -1353,25 +1353,30 @@ await runSubStage("npm-detect", async () => {
 });
 
 phase("Release Notes 撰写");
+/** 远端 release 是否已是「含双语言标记 + emoji 门禁过」的定稿——是则返回其 URL，否则返回 null。 */
+async function finalizedReleaseNotesUrl(tag: string, version: string): Promise<string | null> {
+  const curBody = await execCmd({ cwd: "main", argv: ["gh", "release", "view", tag, "--repo", repoSlug, "--json", "body", "-q", ".body"], timeoutMs: 60_000 });
+  if (curBody.exitCode !== 0) return null;
+  if (!curBody.text.includes("<!-- LANG:en -->")) return null;
+  if (!curBody.text.includes("<!-- LANG:zh -->")) return null;
+  const checkFile = `${runLogDir}/existing-notes-${version}.md`;
+  const w = await runNode(["-e", "require('fs').writeFileSync(process.argv[1], process.argv[2], 'utf8')", checkFile, curBody.text], { timeoutMs: 60_000 });
+  if (w.exitCode !== 0) return null;
+  const emoji = await execCmd({ cwd: "main", argv: ["python3", ".githooks/check_doc_emoji.py", checkFile], timeoutMs: 60_000 });
+  if (emoji.exitCode !== 0) return null;
+  const urlR = await execCmd({ cwd: "main", argv: ["gh", "release", "view", tag, "--repo", repoSlug, "--json", "url", "-q", ".url"], timeoutMs: 60_000 });
+  return urlR.exitCode === 0 ? urlR.text.trim() : "";
+}
+
 await runSubStage("notes", async () => {
   const version = await releaseVersion();
   const tag = `v${version}`;
-  // 幂等预检（对齐 SKILL 阶段 5「已定稿 notes 不覆盖重写」语义）：远端 release 已含双语言
-  // 标记且 emoji 门禁通过 → 视为已定稿/已人工修订定稿，直接放行不覆盖（重发或人工 gh
-  // release edit 后重跑不会把定稿 notes 冲掉）
-  const curBody = await execCmd({ cwd: "main", argv: ["gh", "release", "view", tag, "--repo", repoSlug, "--json", "body", "-q", ".body"], timeoutMs: 60_000 });
-  if (curBody.exitCode === 0 && curBody.text.includes("<!-- LANG:en -->") && curBody.text.includes("<!-- LANG:zh -->")) {
-    const checkFile = `${runLogDir}/existing-notes-${version}.md`;
-    const w = await runNode(["-e", "require('fs').writeFileSync(process.argv[1], process.argv[2], 'utf8')", checkFile, curBody.text], { timeoutMs: 60_000 });
-    if (w.exitCode === 0) {
-      const emoji = await execCmd({ cwd: "main", argv: ["python3", ".githooks/check_doc_emoji.py", checkFile], timeoutMs: 60_000 });
-      if (emoji.exitCode === 0) {
-        const urlR = await execCmd({ cwd: "main", argv: ["gh", "release", "view", tag, "--repo", repoSlug, "--json", "url", "-q", ".url"], timeoutMs: 60_000 });
-        releaseUrl = urlR.exitCode === 0 ? urlR.text.trim() : "";
-        log(`Release Notes 幂等预检命中：${tag} 已是含双语言标记的定稿（emoji 校验过）——保留现有 notes 不覆盖重写`);
-        return;
-      }
-    }
+  // 幂等预检（对齐 SKILL 阶段 5「已定稿 notes 不覆盖重写」语义）：重发或人工 gh release edit 后重跑不冲掉定稿
+  const doneUrl = await finalizedReleaseNotesUrl(tag, version);
+  if (doneUrl !== null) {
+    releaseUrl = doneUrl;
+    log(`Release Notes 幂等预检命中：${tag} 已是含双语言标记的定稿（emoji 校验过）——保留现有 notes 不覆盖重写`);
+    return;
   }
   // 素材机器取数（agent 只写文）：上一版本 tag（--match 过滤 npm-* tag 空间污染）+ commit 清单
   const prev = await execCmd({ cwd: "main", argv: ["git", "describe", "--tags", "--match", "v[0-9]*", "--abbrev=0", `${tag}^`], timeoutMs: 60_000 });

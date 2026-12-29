@@ -283,7 +283,7 @@ async function obsCloseExecution(outcome: string): Promise<void> {
 }
 
 const OBS_LAYER_SHA256 = "176ef8dfb549fe0d7e783035a9ede755e1d95b973914324958b6d13935244ee3"; // 构建注入：公共观测层安装位源（~/.agents/scripts/workflow-observability.shared.ts）内容 sha256，setup 首步现算比对
-const SKILL_VERSION = "pr-lifecycle-134afe9e"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
+const SKILL_VERSION = "pr-lifecycle-e910aeae"; // 构建注入：观测层 skill_version 溯源常量（taiji 无 frontmatter 版本源，取 shared 源 hash 前 8 位）
 
 // pr-lifecycle — PR 全生命周期单 workflow 单源公共体（PR 全生命周期单脚本）
 // 单源在 packages/subagent-core/workflows/project-src/（本文件不直接发起）；zcode 与 pi
@@ -3789,54 +3789,60 @@ await runSubStage("orphan-sweep", async () => {
 });
 await endStep("local-verify");
 
-// 粗 step 3：pr-submit（本地代码已冻结——一次 push 定稿 HEAD 触发唯一一轮 PR CI）
-await beginStep("pr-submit");
-await runSubStage("pr-submit", async () => {
-  if (!prTitle && !(await existsViaNode(`${prReviewDir}/pr-workflow/pr-title.txt`))) {
-    throw new Error("pr-submit 前置产物缺失：PR title/body 文件未产出（local-verify 被跳过或 pr-meta 未跑成）——请勿用 skipSteps 跳过 local-verify，人工补齐 pr-meta 后重发");
-  }
+/** pr-submit.sh 非零退出码 → 带恢复指引的错误（拆出控制圈复杂度）。 */
+function assertPrSubmitExitOk(res: { exitCode: number; stdout: string; stderr: string }): void {
+  if (res.exitCode === 0) return;
+  const detail = `${res.stderr}\n${res.stdout}`;
+  if (res.exitCode === 2) throw new Error(`pr-submit exit 2（git push 失败）：检查远端连通性/分支保护后重新发起（PR 已建时重跑幂等更新）。${tailLines(detail, 10)}`);
+  if (res.exitCode === 3) throw new Error(`pr-submit exit 3（gh 已认证但调用失败）：查 gh auth status / API 限流后重新发起。${tailLines(detail, 10)}`);
+  if (res.exitCode === 5) throw new Error(`pr-submit exit 5（title/body 文件缺失）：检查 ${prReviewDir}/pr-workflow/pr-title.txt 与 ${prReviewDir}/pr-workflow/pr-body.md。${tailLines(detail, 10)}`);
+  throw new Error(`pr-submit 失败（exit ${res.exitCode}）：\n${tailLines(detail, 20)}`);
+}
+
+/** 执行 pr-submit.sh（push 分支 + 开/更新 PR）并读 submit-result.json 返回 prUrl。 */
+async function runPrSubmitPush(): Promise<string> {
+  const titleFile = `${prReviewDir}/pr-workflow/pr-title.txt`;
   const topRes = await runSh("git", ["rev-parse", "--show-toplevel"]);
-  const submitScript = topRes.exitCode === 0
-    ? `${topRes.stdout.trim()}/scripts/pr-submit.sh`
-    : "scripts/pr-submit.sh";
-  const runSubmit = () => runSh("bash", [
-    submitScript,
-    "--title-file", `${prReviewDir}/pr-workflow/pr-title.txt`,
-    "--body-file", `${prReviewDir}/pr-workflow/pr-body.md`,
-    "--base", base,
-  ], { timeoutMs: 7_200_000 });
+  const submitScript = topRes.exitCode === 0 ? `${topRes.stdout.trim()}/scripts/pr-submit.sh` : "scripts/pr-submit.sh";
+  const runSubmit = () => runSh("bash", [submitScript, "--title-file", titleFile, "--body-file", `${prReviewDir}/pr-workflow/pr-body.md`, "--base", base], { timeoutMs: 7_200_000 });
   let res = await runSubmit();
   if (res.exitCode === 127) {
-    const cwdRes = await runSh("pwd");
-    const lsRes = await runSh("ls", ["-la", "scripts/pr-submit.sh"]);
-    log(`[pr-submit] exit 127（bash 打不开脚本文件）：pwd=${cwdRes.stdout.trim()}，script=${submitScript}，ls exit=${lsRes.exitCode}——重试一次`);
+    log(`[pr-submit] exit 127（bash 打不开脚本文件 script=${submitScript}）——重试一次`);
     res = await runSubmit();
   }
-  if (res.exitCode !== 0) {
-    const detail = `${res.stderr}\n${res.stdout}`;
-    if (res.exitCode === 2) throw new Error(`pr-submit exit 2（git push 失败）：检查远端连通性/分支保护后重新发起（PR 已建时重跑幂等更新）。${tailLines(detail, 10)}`);
-    if (res.exitCode === 3) throw new Error(`pr-submit exit 3（gh 已认证但调用失败）：查 gh auth status / API 限流后重新发起。${tailLines(detail, 10)}`);
-    if (res.exitCode === 5) throw new Error(`pr-submit exit 5（title/body 文件缺失）：检查 ${prReviewDir}/pr-workflow/pr-title.txt 与 pr-body.md。${tailLines(detail, 10)}`);
-    throw new Error(`pr-submit 失败（exit ${res.exitCode}）：\n${tailLines(detail, 20)}`);
-  }
+  assertPrSubmitExitOk(res);
   const url = await readSubmitResult();
   if (url === null) {
-    throw new Error(`pr-submit exit 0 但 submit-result.json 未读到或无 prUrl 字段（脚本未升级或产物目录异常）。stdout 尾部：\n${tailLines(res.stdout, 10)}`);
+    throw new Error(`pr-submit exit 0 但 submit-result.json 未读到或无 prUrl 字段。stdout 尾部：\n${tailLines(res.stdout, 10)}`);
   }
-  prUrl = url;
-  // 远端 ref 一致性核验：保证返回时本地 HEAD 与远端分支同一 SHA（下一轮唯一 PR CI 即跑此 SHA）
+  return url;
+}
+
+/** push 后核验远端分支 ref == 本地 HEAD（不一致抛错，保证唯一一轮 PR CI 跑最终 SHA）。 */
+async function assertRemoteHeadSynced(): Promise<void> {
   const headR = await runSh("git", ["rev-parse", "HEAD"]);
   finalHeadSha = headR.exitCode === 0 ? headR.stdout.trim() : "";
   const branchR = await runSh("git", ["branch", "--show-current"]);
   const branchName = branchR.stdout.trim() || crFixBranch;
+  remoteSynced = false;
   if (branchName !== "" && finalHeadSha !== "") {
     const remoteR = await runSh("git", ["ls-remote", "github", `refs/heads/${branchName}`], { timeoutMs: 120_000 });
     const remoteSha = remoteR.exitCode === 0 ? (remoteR.stdout.trim().split(/\s+/)[0] ?? "") : "";
     remoteSynced = remoteSha !== "" && remoteSha === finalHeadSha;
   }
   if (!remoteSynced) {
-    throw new Error(`pr-submit 后远端分支 ref 未同步到本地 HEAD（local=${finalHeadSha}，remoteSynced=false）——核对网络后重新发起本 workflow（pr-submit 幂等更新既有 PR）`);
+    throw new Error(`pr-submit 后远端分支 ref 未同步到本地 HEAD（local=${finalHeadSha}）——核对网络后重新发起本 workflow（pr-submit 幂等更新既有 PR）`);
   }
+}
+
+// 粗 step 3：pr-submit（本地代码已冻结——一次 push 定稿 HEAD 触发唯一一轮 PR CI）
+await beginStep("pr-submit");
+await runSubStage("pr-submit", async () => {
+  if (!prTitle && !(await existsViaNode(`${prReviewDir}/pr-workflow/pr-title.txt`))) {
+    throw new Error("pr-submit 前置产物缺失：PR title/body 文件未产出（local-verify 被跳过或 pr-meta 未跑成）——请勿用 skipSteps 跳过 local-verify，人工补齐 pr-meta 后重发");
+  }
+  prUrl = await runPrSubmitPush();
+  await assertRemoteHeadSynced();
 });
 await endStep("pr-submit");
 
