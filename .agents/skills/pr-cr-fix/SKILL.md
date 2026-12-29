@@ -252,7 +252,7 @@ node scripts/select-constraints.mjs --base "$PR_BASE"
 
 **review-fix-loop 宿主路由（循环本体）**：只跑 review+fix 循环（不进门禁、不开 PR）时按宿主路由——pi 主 agent 用 **pi 内置版** `review-fix-loop`（subagent-workflow extension 的 `workflow_run` 工具，`{"name":"<location>","args":{...}}`）；zcode 主 agent 用 **zcode 原生 saved workflow `review-fix-loop`**（全局注册 `~/.zcode/workflows/`，经 CreateWorkflow `saved: { name: "review-fix-loop", args: {...} }` 发起；`args.reviewers` = agent .md 绝对路径数组，等价 pi 版 `batch1`；`base` 等价 `target=main`；**`reviewers` 参数同名异义注意**：saved 版 = agent .md 绝对路径数组（必需），pr-lifecycle 版 = 路径子串白名单（可选，不传 = cr-fix 代码审查不派，见「审查维度集」节））。这两个「只跑循环」实体之间存在分叉（见下方差异登记表）；**完整 PR 生命周期的循环本体不分叉**——两版 pr-lifecycle 的 cr-fix 内联循环由同一份共享体单源生成（pi 产物 + zcode 产物天然同语义），与 zcode saved 版构成两份实现，改 saved 版或共享体的循环语义时须同步另一份。
 
-两版 **pr-lifecycle 全链 workflow 语义完全一致**（同一份共享体单源生成，一致性由构建 + 对账测试保证；9 step：preflight / static-gate(含条件 skill-yaml 校验) / pr-meta(changeset 复核，缺失时按 Gate-1a.5 原逻辑补起草兜底) / pr-submit / constraints / gate-suite / cr-fix(条件——默认不派，显式 reviewers 才派，见「审查维度集」节) / simplify / final-gates），仅宿主发起形态不同（pi = `workflow_run`（`name` 传内置脚本 `<location>` 绝对路径、参数放 `args`）；zcode = CreateWorkflow path 发起）。共用的并行化与数据传递约定：review 阶段 **4 个一批分批并行**；聚合（独立 phase）去重合并各维度问题与修复指南（guidance）并按相关性与独立性**分组**；fix 阶段**按组并行派发（同时最多 3 组）**，commit 由循环统一显式路径执行（并行 fixer 不各自 commit）。数据传递 = **文件总线**：各角色产物全部落盘 run 目录（reviewer 报告 / aggregated.md / per-fixer 任务文档 `aggregate-4-fixer-<k>.md`，由循环从聚合分组数据确定性渲染——修复指南随文档直达 fixer），agent 之间不内联传递内容；结构化返回值只承载控制数据（计数/对账/分组 id）。
+两版 **pr-lifecycle 全链 workflow 语义完全一致**（同一份共享体单源生成，一致性由构建 + 对账测试保证；**3 个粗 step**：`prepare`（preflight）/ `local-verify`（全部本地门禁与全部 agent 归一：static-gate（含条件 skill-yaml）→ pr-meta（changeset 复核+缺失兜底）→ constraints → gate-suite → cr-fix（条件，默认不派）→ simplify → pre-ci-gate（CI 前确定性全集：`scripts/ci-pre-gate.mjs`）→ final-gates + 终态清扫 → orphan-sweep）/ `pr-submit`（代码冻结后一次 push 触发唯一一轮 PR CI + 开/更新 PR + 远端 ref 核验）），仅宿主发起形态不同（pi = `workflow_run`（`name` 传内置脚本 `<location>` 绝对路径、参数放 `args`）；zcode = CreateWorkflow path 发起）。共用的并行化与数据传递约定：review 阶段 **4 个一批分批并行**；聚合（独立 phase）去重合并各维度问题与修复指南（guidance）并按相关性与独立性**分组**；fix 阶段**按组并行派发（同时最多 3 组）**，commit 由循环统一显式路径执行（并行 fixer 不各自 commit）。数据传递 = **文件总线**：各角色产物全部落盘 run 目录（reviewer 报告 / aggregated.md / per-fixer 任务文档 `aggregate-4-fixer-<k>.md`，由循环从聚合分组数据确定性渲染——修复指南随文档直达 fixer），agent 之间不内联传递内容；结构化返回值只承载控制数据（计数/对账/分组 id）。
 
 **循环本体行为差异登记表**（作用域 = pi **内置通用** `review-fix-loop` ↔ zcode 循环镜像——只跑 review+fix 循环场景的两个实体间的已知语义分叉，改任一侧前先查此表。**完整 PR 生命周期的 cr-fix 内联循环不分叉**：两版 prl 内联由同一份共享体单源生成 + zcode saved 版为另一份实现，共同熔断与复活语义：fixAttempts = 修复失败次数（仅 regressed 申报时 +1）、needs-redesign 要求条目 regressed（修了又坏）、deferred 条目跨轮保留台账且唯一复活入口 = reviewer 对注入清单的结构化 escalate 申报）：
 
@@ -284,20 +284,21 @@ node scripts/select-constraints.mjs --base "$PR_BASE"
 
 | 字段（均在 `args` 内） | 说明 |
 |---|---|
-| `base` | 可选，门禁/审查基线 ref 名（默认 `main`） |
+| `base` | 必填，门禁/审查基线 ref 名（dev→main 终局传 `main`，feature→dev 传目标 dev 分支；脚本要求非空，不再默认 `main`） |
 | `worktree` | 可选，feat worktree 绝对路径（会话 cwd 已在该 worktree 时可省） |
 | `maxRounds` | 可选，cr-fix 轮次上限（1-50，默认 10；按 JSON number 传） |
 | `reviewers` | 可选，维度白名单（逗号分隔字符串，对 review-*.md 按路径子串匹配裁剪；缺省不传 = cr-fix 代码审查默认不派；显式传入 = 按白名单派发） |
 | `simplifyMode` | 可选，`apply` \| `report`（默认 apply） |
-| `skipSteps` | 可选，人工接管逃生舱（逗号分隔字符串；参数校验在 meta JSON Schema，脚本内再转列表） |
+| `skipSteps` | 可选，粗 step 跳过逃生舱（逗号分隔字符串，合法值 `prepare` / `local-verify` / `pr-submit`；不传 `pr-submit` 时 workflow 内一次 push，传 `"pr-submit"` 则停在 `awaiting-push` 且 `pushNeeded=true` 由主 agent 3b 手动 push） |
+| `skipCrFix` | 可选布尔（默认 false）：仅跳过 `local-verify` 内的 `cr-fix` 子阶段（cr-fix 误报/申述经人工裁决后的重发接管逃生舱，不拆粗 step 粒度） |
 | `taskId` / `executionId` / `sampleType` | 可选，阶段观测参数（`taskId` 与 `executionId` 同给才启用） |
 
 - `workflow_control` 动作词表：`status`（查单个 run 视图）、`list`（本会话全部 run，唯一不需 `runId` 的动作）、`stop`（中断运行中的 run，不收终、可恢复）、`discard`（把 running/interrupted run 结算为 cancelled）、`resume`（恢复非终态中断 run，须 `runId`）、`setModel`（切换后续 step 模型，须 `runId` + `model`，可选 `thinkingLevel`）。
-- workflow 按 `base` 锁 commit hash 后编排全部 9 step，主 agent 一次发起，只做「等完成通知 → 披露 → 请求 push 授权」
+- workflow 按 `base` 锁 commit hash 后编排全部 3 个粗 step（`local-verify` 内完成全部代码修改、门禁与清扫后，才在末尾 `pr-submit` 一次 push 定稿代码并触发唯一一轮 PR CI）。主 agent 一次发起：已获 push 授权时只做「等完成通知 → 披露」；未预授权 push 时发起传 `skipSteps: "pr-submit"` 走 3b push 授权断点
 
 **发起前披露义务 [MANDATORY]**（与路径 2 同款）：告知用户 simplifyMode 默认 **apply**——code-simplify 的「先报告、确认后改」确认断点已被该模式显式覆盖，**A 档（行为不变）高置信简化会在 push 授权之前自动改码并独立 commit**（`refactor: code-simplify — N 项`）；B 档（行为敏感）与低置信项只进报告不落地。用户不接受时传 `simplifyMode: "report"`。
 
-**终态与处置**：return 契约与处置动作与路径 2 完全一致（`status=awaiting-push` 含 `prUrl/terminated/simplify/gates/sweptFiles/skippedSteps/review/nextAction`；`status=failed` 含 `failedStep/error/recovery`，pr-submit 已成功时另含 `prUrl`）——按路径 2「终态映射表」执行：awaiting-push → 逐项披露 skippedSteps + sweptFiles + 请求 push 授权；failed → 按 failedStep/error 处置后重新发起（可带 skipSteps 接管已人工裁决的 step）。**断点恢复规则**：非终态中断 run（用户 `stop` 或进程退出等）可用 `workflow_control {action:"resume", runId}` 按冻结源码恢复；failed 等终态不可 `resume`（会拒绝且不写事件），处置后重新 `workflow_run` + `args.skipSteps`（cr-fix 重跑 = loop 整体重跑，fix commit 已进 git 历史，通常 1-2 轮收敛）。重发起前先确认无残留 gate 子进程（`pgrep -f "pr-pre-merge|coverage-gate|metrics-gate"`），避免与新 run 并发写产物目录。
+**终态与处置**：return 契约与处置动作与路径 2 完全一致（`status=awaiting-push` 含 `prUrl/headSha/remoteSynced/pushNeeded/terminated/simplify/gates/subStages/sweptFiles/skippedSteps/review/nextAction`；`status=failed` 含 `failedStep/failedSubStep/error/failure（结构化 detail）/subStages/recovery`，pr-submit 已成功时另含 `prUrl`）——按路径 2「终态映射表」执行。**断点恢复规则**：非终态中断 run（用户 `stop` 或进程退出等）可用 `workflow_control {action:"resume", runId}` 按冻结源码恢复；failed 等终态不可 `resume`（会拒绝且不写事件），处置后重新 `workflow_run`（默认**不传 `skipSteps`** 全链重发：pr-submit 幂等更新既有 PR；cr-fix 误报人工接管传 `skipCrFix: true`；只有人工明确接管某个粗 step 时才传 `args.skipSteps`）。重发起前先确认无残留 gate 子进程（`pgrep -f "pr-pre-merge|coverage-gate|metrics-gate"`），避免与新 run 并发写产物目录。
 
 cr-fix 内联循环的熔断语义与路径 2 完全一致：某 agent `mustFix === 0 且 suggestion === 0` 判 clean（修复范围 = 全部等级）；连续 3 轮 must_fix 不降 → `terminated=stuck`；问题经 2 次修复均复发（regressed）→ `terminated=needs-redesign`（fixAttempts 计修复失败次数，not-fixed 由 stuck 防线承接；deferred 条目唯一复活入口 = reviewer 对注入清单的结构化 escalate 申报）；fixer 疑似误报走 `disputed` 申述（file:line 反证，格式非法即 ES3 违规；合法申述豁免 must-fix 记账并随 failed 终态 error 的申述清单带出）；cr-fix `stuck`/`max-rounds`/`needs-redesign`/`needs-human` 一律 failed 人工接管（不放行，语义同路径 2 门禁收紧条款）。
 
@@ -307,7 +308,7 @@ cr-fix 内联循环的熔断语义与路径 2 完全一致：某 agent `mustFix 
 
 **适用条件**：当前主 agent 是 zcode（有 `CreateWorkflow` 工具）。无需任何插件依赖。
 
-pr-lifecycle（`.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`）把本 skill 的阶段 1（preflight / static gate 含条件 skill-yaml 校验 / pr-meta = changeset 复核 + PR 元数据起草 / pr-submit）→ 阶段 2 前置（constraints）→ 阶段 1.5/1.6（gate-suite：coverage + metrics 聚合门禁 + 耗时预算对账 + 增长快照门 test-growth（`quality-gates.mjs --only test-growth --json` 定向消费，SKIP = 门未执行不当 PASS、FAIL 带 `needs-human:` 短路交人工、修复 agent 禁改 `scripts/test-growth-snapshot.json` 且提交被机械检查）+ PR 规模披露）→ 阶段 2（cr-fix：内联循环本体，与全局 saved `review-fix-loop` 同源双份，改任一侧须同步；默认不派，显式 `reviewers` 时执行）→ code-simplify（simplify step，固化契约见 `agents/simplify-apply.md`）→ 阶段 3a（final-gates 四道联动 coverage → metrics → test-growth → pr-pre-merge + 收尾防线 + e2e 影响面披露）全部编排进单一 workflow 脚本（9 step）。**agent 上下文重合度合并约定**：两个会话各自必须加载的工作上下文重合高且无独立性要求的合并为一个 agent 一次处理——changeset 与 pr-meta 输入全同（commits + diff stat + changeset 清单）合为一个会话；coverage 与 metrics 失败常同文件同源，gate-suite 每轮聚合两道明细派单个修复会话（同文件多类问题一次修完）。独立视角要求的会话不合并（显式 reviewers 模式下各维度 reviewer 各自 fresh eyes 读同一份 diff 是 review 的对价）。主 agent 一次发起，只做「等终态 → 披露 → 请求 push 授权」。
+pr-lifecycle（`.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`）以 **3 个粗 step** 编排全部阶段：`prepare`（preflight 机器预检）→ `local-verify`（全部本地检查与全部 agent 统一收进一个大 step：static-gate 静态门禁（含条件 skill-yaml）→ pr-meta = changeset 复核 + PR 元数据起草 → constraints 动态加载 → gate-suite（coverage + metrics 聚合门禁 + 耗时预算对账 + 增长快照门 test-growth（`quality-gates.mjs --only test-growth --json` 定向消费，SKIP = 门未执行不当 PASS、FAIL 带 `needs-human:` 短路交人工、修复 agent 禁改 `scripts/test-growth-snapshot.json` 且提交被机械检查）+ PR 规模披露）→ cr-fix（条件——默认不派，显式 `reviewers` 才派；内联循环与全局 saved `review-fix-loop` 同源）→ code-simplify（固化契约 `agents/simplify-apply.md`）→ **pre-ci-gate（`scripts/ci-pre-gate.mjs` CI 前本地确定性检查全集：holder/main 等 5 处缺漏 typecheck、4 族守卫测试（taste-lint/resources-plugins/builtin-ext-bundle/scripts-guards）、Invariants 全仓守卫、compat judge，及按 package.json/tsup diff 触发的 dist build + publish-surface；红走 3 轮修复循环）** → final-gates 四道联动 + 终态清扫 + e2e 影响面披露 → orphan-sweep）→ `pr-submit`（在代码彻底冻结后执行唯一一次 push 触发一轮 PR CI、开/更新 PR，并核验远端分支 ref == 本地 HEAD；`status` 返回 `awaiting-push` 但远端已同步时 `remoteSynced=true, pushNeeded=false`）。**粗 step 内子阶段定位**：内部子阶段以 `runSubStage` 承载，`stages`/`subStages` 与失败 `failedSubStep` 如实给出细粒度状态，但不进 `STEP_IDS` 与 `skipSteps`（观测边界只按粗 step 切分）。**agent 上下文重合度合并约定**：两个会话各自必须加载的工作上下文重合高且无独立性要求的合并为一个 agent 一次处理——changeset 与 pr-meta 输入全同（commits + diff stat + changeset 清单）合为一个会话；coverage 与 metrics 失败常同文件同源，gate-suite 每轮聚合两道明细派单个修复会话（同文件多类问题一次修完）。独立视角要求的会话不合并（显式 reviewers 模式下各维度 reviewer 各自 fresh eyes 读同一份 diff 是 review 的对价）。主 agent 一次发起，只做「等终态 → 披露 →（未预授权 push 时）push 授权」。
 
 **发起（CreateWorkflow）**：
 
@@ -315,36 +316,37 @@ pr-lifecycle（`.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`）把本
 CreateWorkflow:
   path: <repo 绝对路径>/.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts
   args:
-    base: main            # 可选，门禁/审查基线 ref 名
+    base: main            # 必填，门禁/审查基线 ref 名
     reviewers: [...]      # 可选，维度白名单（缺省不传 = cr-fix 代码审查默认不派；显式传入 = 按白名单派发，见「审查维度集」节）
     maxRounds: 10         # 可选，cr-fix 轮次上限
     simplifyMode: apply   # 可选，apply | report
-    skipSteps: [...]      # 可选，人工接管逃生舱（9 step id）
+    skipSteps: [...]      # 可选，粗 step id 逃生舱（仅 prepare / local-verify / pr-submit）
+    skipCrFix: false      # 可选布尔，true = 仅跳过 cr-fix 子阶段（人工裁决误报后的重发接管）
     worktree: /abs/...    # 可选，feature worktree 绝对路径——宿主会话目录即该 worktree 时可省；
                           # zcode 会话目录绑 workspace 根（bare 容器非 git 仓库）时必传
   name: "PR 生命周期"
 ```
 
-- 脚本 args 白名单 fail-fast（拼错键直接报错不静默回落）；`skipSteps` 合法值 = 九 step id（preflight / static-gate / pr-meta / pr-submit / constraints / gate-suite / cr-fix / simplify / final-gates），被跳过的 step 终态逐项披露（changeset 复核已并入 pr-meta——跳过 changeset 复核用 skipSteps 含 pr-meta；coverage 与 metrics 合并为 gate-suite，不可单独跳其一；skill-yaml 校验已并入 static-gate——跳过 skill-yaml 校验须连带跳过 static-gate，终态披露）
+- 脚本 args 白名单 fail-fast（拼错键直接报错不静默回落）；`skipSteps` 合法值 = 3 个粗 step id（`prepare` / `local-verify` / `pr-submit`），被跳过的粗 step 终态逐项披露。子阶段不再单独接受 `skipSteps`：cr-fix 误报人工接管传 `skipCrFix: true`；changeset 复核、静态门、coverage、pre-ci-gate 均在 `local-verify` 内顺序执行（不要用 `skipSteps` 跳过 `local-verify` 带病交付）
 - run 后台执行，完成通知自动回流（禁止轮询）；中途被停止（用户 / provider 故障 / 进程退出）→ `ResumeWorkflowRun` 续跑（引擎 journal 重放，已完成的 ask 与 world.run 不重付费）
 
-**发起前披露义务 [MANDATORY]**：告知用户 simplifyMode 默认 **apply**——code-simplify 的「先报告、确认后改」确认断点已被该模式显式覆盖（固化契约 `agents/simplify-apply.md`），**A 档（行为不变）高置信简化会在 push 授权之前自动改码并独立 commit**（`refactor: code-simplify — N 项`）；B 档（行为敏感）与低置信项只进报告不落地。用户不接受时传 `simplifyMode: "report"`（完全不改码，断点语义完整保留）。
+**发起前披露义务 [MANDATORY]**：告知用户 simplifyMode 默认 **apply**——code-simplify 的「先报告、确认后改」确认断点已被该模式显式覆盖（固化契约 `agents/simplify-apply.md`），**A 档（行为不变）高置信简化会在 `local-verify` 内自动改码并独立 commit，随后经 pre-ci-gate/final-gates 验证并由 `pr-submit` 推出**（`refactor: code-simplify — N 项`）；B 档（行为敏感）与低置信项只进报告不落地。用户不接受时传 `simplifyMode: "report"`（完全不改码）。同时披露：未传 `skipSteps: "pr-submit"` 时 `pr-submit` 会在本地全绿后于 workflow 内直接执行唯一一次 push 并开/更新 PR。
 
-**终态映射表**（脚本 return 必含 `status`；成功另含 `prUrl/terminated/simplify/gates/sweptFiles/skippedSteps/review/nextAction`——`review` = cr-fix 执行披露（默认不派 / 显式 reviewers 指定的维度清单）；失败另含 `failedStep/error/recovery`）。**工作区残留语义**：流程不因未提交改动中途停机（preflight / gate 修复轮 / cr-fix 重试 / simplify 均只记 log）；final-gates 尾部做**终态清扫**——全部残留显式路径提交（`chore: prl end-of-run sweep`），使 HEAD == 门禁刚验证过的工作树，清单进 `sweptFiles` 随终态披露，push 授权即对清扫内容的否决点：
+**终态映射表**（脚本 return 必含 `status`；成功另含 `prUrl/headSha/remoteSynced/pushNeeded/terminated/simplify/gates/subStages/sweptFiles/skippedSteps/review/nextAction`——`review` = cr-fix 执行披露（默认不派 / 显式 reviewers 指定的维度清单）；失败另含 `failedStep/failedSubStep/error/failure/subStages/recovery`）。**工作区残留语义**：流程不因未提交改动中途停机（修复轮 / cr-fix 重试 / simplify 均只记 log）；`local-verify` 尾部 final-gates 后做**终态清扫**——全部残留显式路径提交（`chore: prl end-of-run sweep`），使 HEAD == 门禁刚验证过的工作树，随后 `pr-submit` 把该 HEAD 一次 push 推出，清单进 `sweptFiles` 随终态披露：
 
 | scriptResult.status | 主 agent 动作 |
 |---|---|
-| `awaiting-push` | ① **逐项披露 skippedSteps**（每项 step + reason——被跳过的门禁必须让用户知情后才谈 push）与 `review` 判定（cr-fix 空集/回退/逃生舱的判定依据）；② 汇报 prUrl / gates（coverage/metrics/premerge/test-budget/test-growth）/ terminated / simplify / **sweptFiles（终态清扫清单——非空时逐文件列出，push 授权即对其否决）**；③ 请求 push 授权。**push 恒 `git push github HEAD:<branch> --force-with-lease`**（与 workflow 内 pr-submit.sh 同构：无条件 `--force-with-lease`，lease 在快进场景无副作用、远端有新提交时安全拒绝）；push 后验证远端 ref（`git rev-parse HEAD github/<branch>` 一致） |
-| `failed` | 按 `failedStep` + `error`（内含恢复指引）处置：gate 修复子循环 3 轮超限 → 人工修复、显式路径 commit 后**重新发起**；gate-suite/final-gates exit 2（工具错误）→ 按输出修复后重新发起；pr-submit exit 2/3/5 → 按 error 指引（远端连通性 / `gh auth status`）后重新发起；cr-fix `stuck`/`max-rounds`/`needs-redesign` → 读 error 中报告路径（`~/.agents/skill-data/review-fix-loop/<project-slug>/prl-<hash>/round-N/`）人工判定：**误报 → 重新发起并带 skipSteps 含 `"cr-fix"`（接管，终态逐项披露）；真问题 → 修复 commit 后重新发起**；cr-fix `needs-human` → 按 error 中申述清单（fixer 反证 file:line）逐项裁决（真问题修复 commit 后重新发起，误报带 skipSteps 接管），裁决结论逐项披露 |
+| `awaiting-push` | ① **逐项披露 skippedSteps** 与 `review` 判定；② 汇报 prUrl / headSha / gates / terminated / simplify / **sweptFiles（终态清扫清单）**；③ **按 `remoteSynced` 分流**：`remoteSynced=true`（默认）= workflow 内 `pr-submit` 已把最终定稿 HEAD push 到远端并核验 `local HEAD == remote ref`，**3b 不再重复 push**（远端已是最终 HEAD，重复 push 无意义），直接进入下一阶段等 PR CI；`remoteSynced=false`（发起时传了 `skipSteps: "pr-submit"`）→ 向用户请求 push 授权后执行 `git push github HEAD --force-with-lease`（push 恒带 `--force-with-lease`，远端有新提交时安全拒绝），push 后验证远端 ref 一致 |
+| `failed` | 先读结构化 `failure`（`failure.summary` / `failure.detail`（含 preCi 明细、logFile 路径））与 `failedStep/failedSubStep/error` 定位，无需盲目调工具重查：gate/pre-ci-gate 修复子循环 3 轮超限 → 人工修复、显式路径 commit 后**重新发起（不传 skipSteps）**；exit 2 工具错误 → 按输出修复后重发；`pr-submit` push/gh 失败 → 处置远端连通性 / `gh auth status` 后重发（幂等更新既有 PR）；cr-fix `stuck`/`max-rounds`/`needs-redesign`（`failedSubStep=cr-fix`）→ 按报告路径人工判定：**误报 → 重发并传 `skipCrFix: true`（仅跳 cr-fix 子阶段）；真问题 → 修复 commit 后重发**；cr-fix `needs-human` → 按申述清单裁决（真问题修复后重发，误报传 `skipCrFix: true` 接管），裁决结论逐项披露 |
 
-**断点恢复语义**：run 被**中断**（非 failed 终态——用户停止 / provider 故障 / 进程退出）→ `ResumeWorkflowRun` 原地续跑（引擎 journal 重放：已完成的确定性 gate 与 ask 零成本重放）；**failed 终态**（gate 超限 / cr-fix 熔断 / 工具错误）→ 处置后**重新发起**（可带 skipSteps 跳过已人工接管的 step）。cr-fix 重跑 = loop 整体重跑（fix commit 已进 git 历史，重跑面向当前 diff，已修复问题不再报出，通常 1-2 轮收敛）。脚本有结构性错误（编译诊断 / 逻辑错）→ 编辑 run 的脚本文件后 `AmendWorkflow`（导入已完成工作为缓存，只重付改动部分）。
+**断点恢复语义**：run 被**中断**（非 failed 终态——用户停止 / provider 故障 / 进程退出）→ `ResumeWorkflowRun` 原地续跑（zcode journal 重放；pi 用 `workflow_control resume`）；**failed 终态**（gate 超限 / cr-fix 熔断 / 工具错误）→ 处置后**重新发起（默认不传 `skipSteps`）**。cr-fix 重跑 = loop 整体重跑（fix commit 已进 git 历史，重跑面向当前 diff，已修复问题不再报出；若已人工裁决误报用 `skipCrFix: true`）。脚本有结构性错误（编译诊断 / 逻辑错）→ 编辑 run 的脚本文件后 `AmendWorkflow`（导入已完成工作为缓存，只重付改动部分）。
 
 **门禁语义映射声明（两版 pr-lifecycle 相对路径 3 手工流程的四处收紧/承接，均非降级）**：
 
 1. **修复范围收紧**：cr-fix 循环修复全部等级（must-fix + suggestion）且 clean 判定要求 suggestion 同为 0——严于路径 3「SUGGESTION 顺手修、INFO 忽略」。
 2. **real-pi 分工**（SSOT = AGENTS.md「测试」节）：final-gates 的 test:runtime 由 pr-pre-merge.sh 内置 `TAIJI_SKIP_REAL_PI=1` 只跑 unit 轨（与 CI test-runtime job 同口径），real-pi 等价性用例在开发阶段按改动范围跑（tech-design e2e 影响面评估 + dev-flow 验收计划表圈定，机器对账入口 = `node scripts/select-affected-e2e.mjs --base <base>`，SSOT = `docs/testing/e2e-map.json`）。final-gates 不设 real-pi 凭证预检、不解析输出 skip 标记：skip 标记是 unit 轨的预期输出，不构成失败。
-3. **stuck 收紧为 failed**：`stuck`/`max-rounds`/`needs-redesign`/`needs-human` 一律 failed 人工接管（两版 pr-lifecycle 同语义）。对照「只跑循环」实体（pi 内置 review-fix-loop / zcode saved）的放行语义（`terminated ∈ {clean, converged, stuck}` 均可进阶段 3，stuck 的「误报可人工 ack」处置见失败恢复表只跑循环行）——全链路径下该放行语义不存在：接管必须经 skipSteps 逃生舱，且终态逐项披露保证知情。
-4. **Gate-3 三分量承接**：`pr_exists` = pr-submit step done；`premerge.result == "PASS"` = final-gates step done；`local_ahead_of_origin == 0` 由 push 动作本身达成（push 后验证远端 ref）。
+3. **stuck 收紧为 failed**：`stuck`/`max-rounds`/`needs-redesign`/`needs-human` 一律 failed 人工接管（两版 pr-lifecycle 同语义）。对照「只跑循环」实体（pi 内置 review-fix-loop / zcode saved）的放行语义——全链路径下该放行语义不存在：cr-fix 接管必须经 `skipCrFix: true` 参数（仅跳过 `cr-fix` 子阶段、不拆粗 step），且终态逐项披露保证知情。
+4. **Gate-3 三分量承接**：`pr_exists` = `pr-submit` 子阶段 done（成功开/更新 PR）；`premerge.result == "PASS"` = `final-gates` 子阶段 done；`local_ahead_of_origin == 0` 由 `pr-submit` 远端 ref 核验（`remoteSynced=true`）达成。
 
 #### 路径 3：无 workflow 能力环境（手工编排，上限 2 轮）
 
@@ -440,7 +442,7 @@ bash scripts/pr-pre-merge.sh --test-result <PASS|FAIL> --quiet
 
 **e2e 影响面披露（非门禁）**：Gate-3a 通过后跑 `node scripts/select-affected-e2e.mjs --base <base>`，向用户披露本次 diff 影响的 e2e 资产（受影响 rule 清单 + 各自运行命令，SSOT = `docs/testing/e2e-map.json`）。PR/merge 门禁不跑真实 LLM e2e（见下方「real-pi 测试分工」），此披露只保证「哪些 e2e 面被本次改动触及、由开发阶段承接」对用户可见，不阻塞流程。
 
-**孤儿进程硬保证（orphan-sweep，机器执行不靠会话自觉）**：pr-lifecycle workflow 的 step 10「orphan-sweep」（final-gates 之后，2026-12-08 起）自动执行 `scripts/orphan-process-scan.mjs` 三步——扫描 → 发现孤儿即 `--kill`（SIGTERM→5s→残留 SIGKILL，只杀父已死的无主进程，prod 在册树与 crashpad 形态豁免）→ 复扫。残留 → step fail（PR 交付失败，逐个核实残留清单后精确 kill 再重跑）；扫描器缺失（旧分支）→ skippedSteps 披露跳过；扫描器自身故障（exit ∉ {0,1}）→ 工具错误 fail。终态摘要含 orphan-sweep 行。dev-merge 侧对称保证 = dev-merge.sh cleanup 闸 5 前置闸（rm -rf 前，残留 die）。
+**孤儿进程硬保证（orphan-sweep，机器执行不靠会话自觉）**：pr-lifecycle workflow 在 `local-verify` 粗 step 收尾（final-gates 与终态清扫之后）执行 `orphan-sweep` 子阶段（`scripts/orphan-process-scan.mjs` 三步：扫描 → 发现孤儿即 `--kill`（SIGTERM→5s→残留 SIGKILL，只杀父已死的无主进程，prod 在册树与 crashpad 形态豁免）→ 复扫）。残留 → 该粗 step fail（`failedStep=local-verify`、`failedSubStep=orphan-sweep`；逐个核实残留清单后精确 kill 再重发）；扫描器缺失（旧分支）→ skippedSteps 披露跳过；扫描器自身故障（exit ∉ {0,1}）→ 工具错误 fail。终态摘要含 orphan-sweep 行。dev-merge 侧对称保证 = dev-merge.sh cleanup 闸 5 前置闸（rm -rf 前，残留 die）。
 
 **real-pi 测试分工 [MANDATORY]**：CI 不跑 real-pi 测试（ci.yml test-runtime 显式设 `TAIJI_SKIP_REAL_PI=1`，只跑凭证无关子集）；**PR/merge 门禁同样不跑**（SSOT = AGENTS.md「测试」节）——3a 的 `test:runtime` 以 `TAIJI_SKIP_REAL_PI=1` 只跑 unit 轨，与 CI 完全同口径（skip 标记属预期输出，不是验收缺口）。真实 pi 等价性用例（live ≡ reload 基线，SSOT 见 TEST-STRATEGY.md「等价性测试双轨」）在**开发阶段按改动范围**执行：清单由 tech-design 设计文档的 e2e 影响面评估圈定、dev-flow 验收计划表承接，空载串行跑（跨包并发会饱和 CPU 使真实 LLM 轮次延迟越过事件预算）；涉及 pi 协议链路 / entry reducer / replicated-states 失效收敛的改动，开发期跑对应子集，不进 PR/merge。
 
@@ -458,7 +460,7 @@ git push github HEAD:<branch>
 git push github HEAD:<branch> --force-with-lease
 ```
 
-**路径 2（pr-lifecycle）**：3b 恒 `git push github HEAD:<branch> --force-with-lease`——workflow 内 pr-submit.sh 即无条件 `--force-with-lease`（两者同构：lease 在快进场景无副作用、远端有新提交时安全拒绝），`force_push` 判定链在本路径不存在。
+**路径 1 / 2（pr-lifecycle workflow）**：workflow 末尾 `pr-submit` 已在本地全部门禁过后对最终定稿 HEAD 执行了唯一一次 push（`pr-submit.sh` 恒 `--force-with-lease`）并返回 `remoteSynced=true`——此时 3b 只核验远端 ref（`git rev-parse HEAD` 与远端一致）**不再重复 push**；仅当 workflow 返回 `pushNeeded=true`（发起时传了 `skipSteps: "pr-submit"` 保留手动 push 授权断点）或走阶段 3 路径 3 手工编排时，才在本步获用户授权后执行 `git push github HEAD:<branch> --force-with-lease`（裸 `--force` 禁止）。
 
 PR 已在阶段 1 开好，同分支 push 即自动更新 PR。push 后验证远端 ref 等于本地 HEAD（`git rev-parse HEAD github/<branch>`），可选跑 `scripts/pr-status.sh` 确认 PR 健康，已有 PR 时 `gh pr checks` 看 CI。
 
@@ -528,13 +530,13 @@ push 了发布 tag（`v*`/`npm-*`）时必须等 CI 构建完成并验证产物�
 | Gate-2（只跑循环）`terminated=needs-human` | fixer 误报申述转人工：按 `result.disputed` 反证逐项裁决——真问题修复后进阶段 3，误报 ack 后进阶段 3；裁决结论逐项披露（disputed 条目格式非法仍会 fix-failure，见 fix-failure 行） |
 | Gate-2（只跑循环）`terminated=stuck` | 看 aggregated.md 判断是 reviewer 误报还是真问题；误报可人工 ack 后进阶段 3，真问题上报用户（两版 pr-lifecycle 全链的 stuck 一律 failed，处置见下行 pr-lifecycle 行——不适用本行 ack 语义） |
 | Gate-2（路径 1/2）cr-fix 环境类失败（review-failure / aggregator-failure / fix-failure） | pr-lifecycle 已自动重试 1 次（fix-failure 且工作区有未提交残留时不重试直接 failed——error 文案自带说明）；failed 终态按 `error` 恢复指引处置（检查引擎凭证 / 模型配额后重新发起，cr-fix 整体重跑） |
-| Gate-2（路径 1/2）cr-fix 终态 `stuck` / `max-rounds` / `needs-redesign` | failedStep=cr-fix：读 error 中报告路径（`~/.agents/skill-data/review-fix-loop/<project-slug>/prl-<hash>/`）人工判定——误报重新发起并带 skipSteps 含 `"cr-fix"`，真问题修复 commit 后重新发起 |
-| Gate-2（路径 1/2）cr-fix 终态 `needs-human` | failedStep=cr-fix：按 error 中申述清单（fixer 反证 file:line）逐项裁决——真问题修复 commit 后重新发起，误报带 skipSteps 含 `"cr-fix"` 接管，裁决结论逐项披露 |
+| Gate-2（路径 1/2）cr-fix 终态 `stuck` / `max-rounds` / `needs-redesign` | failedStep=local-verify、failedSubStep=cr-fix：读 error/failure 中报告路径（`~/.agents/skill-data/review-fix-loop/<project-slug>/prl-<hash>/`）人工判定——误报重新发起并传 `skipCrFix: true`，真问题修复 commit 后重新发起 |
+| Gate-2（路径 1/2）cr-fix 终态 `needs-human` | failedStep=local-verify、failedSubStep=cr-fix：按 error/failure 中申述清单（fixer 反证 file:line）逐项裁决——真问题修复 commit 后重新发起，误报传 `skipCrFix: true` 接管，裁决结论逐项披露 |
 | 3a coverage-gate exit 1 | 注入 `--test-result FAIL` 写 marker 后拦截：增量不足派测试 subagent 补测试、测试失败按失败用例派 worker；从 3a ① 重跑 |
 | 3a pre-merge exit 2（coverage.json 缺失 / base 不一致） | 工具错误：重跑 3a ① coverage-gate 后再 ③ |
 | Gate-3a pre-merge FAIL | 按 `failed_step` 重派 worker 修复后从 3a ① 重跑 |
 | 阶段 3b push 冲突 | `git fetch && git rebase` 后重试；重写历史后重审未解决的 review 线程 |
-| （路径 1/2）pr-lifecycle failed（任意 failedStep） | 一律先读 return 的 `error`（内含恢复指引）与 `recovery` 字段（pr-submit 已成功时 return 另含 `prUrl`，重跑幂等更新既有 PR）；处置（修复 commit / 环境修复）后重新发起，已人工接管的 step 经 skipSteps（pi）/ args.skipSteps（zcode）跳过（详见路径 2 终态映射表） |
+| （路径 1/2）pr-lifecycle failed（任意 failedStep/failedSubStep） | 一律先读 return 的 `failure`（结构化摘要与 detail，含日志路径/pre-ci 失败清单）与 `error` / `recovery`（pr-submit 已成功时 return 另含 `prUrl`，重跑幂等更新既有 PR）；处置（修复 commit / 环境修复）后重新发起（默认不传 `skipSteps`；cr-fix 人工裁决误报接管传 `skipCrFix: true`；仅人工明确接管整个粗 step 时才传 `skipSteps`/`args.skipSteps`，详见路径 2 终态映射表） |
 | （zcode 路径 2）run 被中断（用户停止 / provider 故障 / 进程退出，非 failed） | `ResumeWorkflowRun` 原地续跑（引擎 journal 重放，已完成 ask 与 world.run 零成本）；脚本本身有结构性错误时编辑 run 脚本文件后 `AmendWorkflow` |
 
 ## 本 skill 目录结构
