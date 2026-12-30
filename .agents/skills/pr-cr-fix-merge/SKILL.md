@@ -24,13 +24,11 @@ description: >-
 1. **第一段 pr-cr-fix**：按 `../pr-cr-fix/SKILL.md` 完整执行（pr-lifecycle workflow 3 个粗 step：
    `prepare` → `local-verify`（全部本地门禁、pre-ci-gate 确定性与全部修复/评审/简化 agent 归一、
    代码冻结）→ `pr-submit` 一次 push 定稿代码并开/更新 PR）。终点 = push 完成、远端 ref 与
-   本地 HEAD 一致（默认 `remoteSynced=true`，主 agent 无需再 push）。zcode 环境走路径 2
-   （CreateWorkflow + `<workspace>/.agents/skills/pr-cr-fix/workflows/pr-lifecycle.dwf.ts`）；
-   pi 环境走路径 1（`workflow_run` 调 `<当前 worktree 根>/scripts/workflows/pr-lifecycle.js`
-   绝对路径，参数放 `args`；`args.base` 必传——dev→main 传 `"main"`，已获 push 授权时不传
+   本地 HEAD 一致（默认 `remoteSynced=true`，主 agent 无需再 push）。发起走 `workflow_run`
+   调 `<当前 worktree 根>/scripts/workflows/pr-lifecycle.js` 绝对路径，参数放 `args`；`args.base` 必传——dev→main 传 `"main"`，已获 push 授权时不传
    `skipSteps: "pr-submit"` 让 workflow 在定稿后一次 push）。
-2. **第二段 merge**：第一段终点即 merge 前置条件（feature 分支已有 PR）。zcode 环境走
-   CreateWorkflow + `<workspace>/.agents/workflows/merge.dwf.ts`（`args.worktree` = 当前
+2. **第二段 merge**：第一段终点即 merge 前置条件（feature 分支已有 PR）。发起走
+   `workflow_run` + `<当前 worktree 根>/scripts/workflows/merge.js`（`args.worktree` = 当前
    feature worktree 绝对路径），终态 `released` 后主 agent 承接 4N 人工段（若终态
    npmHandoff.detected = true）、3.7 真机 e2e 定夺与三节合并总结；`failed` /
    `needs-squash-approval` / `needs-human` 按终态 recovery 指引处置后恢复（优先读结构化

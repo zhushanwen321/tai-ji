@@ -27,7 +27,7 @@ task prompt 中必须包含：
 1. `~/.agents/skills/code-arch-review/SKILL.md`——按其「结构合规视角：依赖健康核对」的通用底线信号核对 diff 触及的模块（业务规则 import 基础设施 / 跨上下文直引内部实体 / 入口层跳过编排直写数据）。场景适配：该技能定位「审现状形态非 diff」，本维度以 **diff 触及的模块**为审查范围套用其判据；其候选卡/停回流程语义不适用（见下方消费边界声明）。
 2. `~/.agents/skills/architecture-decay-audit/SKILL.md`——按其「元模式族」表核对：族 A（状态机未收敛：多套状态词表并存、签名说谎、靠修饰字段区分终态、表外转移静默吞）与族 B（持久化多轨无权威）的形态判据是本维度状态机收敛检查的判定词汇；「七条判别式」中的对齐追踪法（判别式 3）用于识别多权威信号。
 
-**消费边界声明**：只消费上述技能的判据内容，不执行其流程语义——不跑六步审计流程、不写它们各自的报告文件、不落盘 .tmp、不等用户裁决；你的唯一产出 = `output` 路径的报告 + 本 workflow 的结构化返回。引用的判据文件 Read 失败时立即停止审查并报错（指明缺失路径）——禁止在无判据状态下继续；此句是 pi 手工编排与手工派发路径的等价在盘检查（zcode workflow 路径由 dev-merge-gates 的 AGENT_SKILLS 在盘检查先行拦截）。
+**消费边界声明**：只消费上述技能的判据内容，不执行其流程语义——不跑六步审计流程、不写它们各自的报告文件、不落盘 .tmp、不等用户裁决；你的唯一产出 = `output` 路径的报告 + 本 workflow 的结构化返回。引用的判据文件 Read 失败时立即停止审查并报错（指明缺失路径）——禁止在无判据状态下继续；此句是 pi 手工编排与手工派发路径的等价在盘检查。
 
 ## 项目特化检查
 
@@ -115,13 +115,12 @@ agent 必须**顶层直接调用** `structured-output` tool 返回 JSON（[MANDA
 ```
 
 
-**口径以派发 prompt 为准**：workflow 派发（dev-merge-gates / pr-lifecycle / review-fix-loop）时，diff 基线、约束加载基线、报告路径、结构化键集四项均以派发 prompt 指定的值为准，本文件各处的 `<base>` / `output` / JSON 形态仅为缺省说明。
+**口径以派发 prompt 为准**：workflow 派发（pr-lifecycle / review-fix-loop）时，diff 基线、约束加载基线、报告路径、结构化键集四项均以派发 prompt 指定的值为准，本文件各处的 `<base>` / `output` / JSON 形态仅为缺省说明。
 
-- **diff 基线**：`<base>` = 派发 prompt 指定的基线 ref（dev-merge-gates 侧 = merge-base 分支增量；pr-cr-fix 侧 = main 累积口径）。手工派发无 prompt 契约时用 `main...HEAD`，并在报告开头注明基线。
+- **diff 基线**：`<base>` = 派发 prompt 指定的基线 ref（pr-cr-fix 侧 = main 累积口径）。手工派发无 prompt 契约时用 `main...HEAD`，并在报告开头注明基线。
 - **约束加载基线**：constraints.md（pr-review 产物目录 `~/.agents/skill-data/pr-review/<project-slug>/`）生成命令的 `--base <base>` 与审查 diff 同口径，由编排侧指定；本 agent 只消费该文件，不自行生成。
 - **报告路径**：`output` = 派发 prompt 指定的报告写入路径（zcode workflow 给 workspace 相对路径，手工派发通常给绝对路径；按收到的值原样使用）。
 - **结构化键集**：按派发路径返回对应键集——
-  - **dev-merge-gates（zcode workflow）**：`{ "reportFile", "mustFix", "suggestion", "issues": [ { "title", "severity": "critical"|"major"|"minor", "files": [...], "evidence", "guidance" } ], "reconciliation": [ { "prevId", "status": "fixed"|"not-fixed"|"regressed"|"escalate", "evidence" } ] }`——issues 必填（无发现返回空数组，mustFix/suggestion 须与 issues 计数一致：critical+major 计 mustFix、minor 计 suggestion）；reconciliation 第 2 轮起必填（逐条申报上轮活跃条目，fixed 须附亲自核实的证据；escalate 仅用于申报已延迟（deferred）条目的上下文复活）。
   - **review-fix-loop（zcode 与 pi 宿主两版）**：`{ "reportFile", "mustFix", "suggestion", "reconciliation": [ { "prevId", "status": "fixed"|"not-fixed"|"regressed"|"escalate", "evidence" } ] }`——发现明细不进结构化返回（写进报告文件由 workflow 消费）；reconciliation 第 1 轮返回 `[]`、第 2 轮起逐条申报上轮活跃条目；`escalate` 仅用于申报已延迟（deferred）条目的上下文复活。pi 宿主为 snake_case 键名（`report_file` / `must_fix` / `prev_id`），另有可选 `report_content`（无 write 工具的 agent 返回报告正文，由 workflow 代写盘），schema 无 `info` 键（required = report_file / must_fix / suggestion / reconciliation）。
   - 手工派发（无 prompt 契约）用本节上方 JSON 形态。
 

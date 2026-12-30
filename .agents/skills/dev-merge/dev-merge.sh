@@ -29,11 +29,11 @@
 #   后者先删登记，目录删除失败时留下登记已失、目录内 git 全废的半删态且曾被误诊，2026-09 事故后改此）
 #
 # 阶段观测：merge / cleanup 阶段边界经统一命令 ~/.agents/scripts/workflow-observe.mjs
-# （zsw 仓 scripts/workflow-observe.mjs 的安装 symlink）写入 workflow-observability JSONL，
-# 事件契约与 dev-merge-gates workflow 内建观测（公共观测层）完全一致。观测可选：env
-# WORKFLOW_OBS_TASK_ID + WORKFLOW_OBS_EXECUTION_ID 都设置才启用（主 agent 发起
-# dev-merge-gates workflow 时传的 taskId/executionId 在跑本脚本前 export 同值即可贯通两段，
-# env 透传由本函数包装为 CLI 参数）；未设置时 CLI 按参数缺失报用法错误，obs() 经
+# （zsw 仓 scripts/workflow-observe.mjs 的安装 symlink）写入 workflow-observability JSONL
+# （与仓内 workflow 产物公共观测层同一套事件契约）。观测可选：env
+# WORKFLOW_OBS_TASK_ID + WORKFLOW_OBS_EXECUTION_ID 都设置才启用（与 workflow 发起时传的
+# taskId/executionId 同值即可贯通两段观测，env 透传由本函数包装为 CLI 参数）；
+# 未设置时 CLI 按参数缺失报用法错误，obs() 经
 # || true 吞退出码不阻断（辅助通道；CLI 的 stderr 用法提示原样透出可见）。
 
 set -euo pipefail

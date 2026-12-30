@@ -117,7 +117,6 @@ node "$(git rev-parse --show-toplevel)/.agents/skills/dev-merge/scripts/machine-
        fixPrompt: "只修复申报的问题与直接相关文件；显式路径 commit，禁 git add -A、禁 --no-verify；禁修改 scripts/test-growth-snapshot.json 或执行 --accept；遇到 pre-commit 拦截按报错正面修复",
      }
      ```
-   - **zcode 宿主**：用同名 saved workflow `review-fix-loop`（`~/.zcode/workflows/review-fix-loop.dwf.ts`），参数语义一致。
    - 发起后**等完成通知**，不要 bash sleep 或轮询。需要状态查询只用 `workflow_control(action="status", runId=...)` 做一次失联排查。
 3. 终态处置（简洁三档）：
    - **可继续**：workflow 收敛/clean，或剩余项只有 suggestion/minor（随分支带走，写进汇报与 commit/TODO 说明）。若结束时工作区留有本轮自动修复的未提交改动，先核对归属（仅属本轮修复的文件）commit 后再继续。
