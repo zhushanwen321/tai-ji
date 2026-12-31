@@ -5,7 +5,7 @@
  * 两档测试策略（测试主门 = 默认档纯 mock 单测，插桩覆盖率与集成池测试归 pro / CI）：
  * - 两档共通：unit-default 门（根目录 `pnpm test` = scripts/run-unit-tests.mjs 全仓默认档单测，
  *   默认档内建排除 fs 池与 @real-impl 真测，自带负载无关 CPU_BUDGET_SECONDS 预算门）+ changeset /
- *   test-hygiene / stale-ctx / smoke。
+ *   test-hygiene / stale-ctx / smoke / pi-upgrade（pi 新版本发现 + 已用 API 兼容性，兼容风险 WARN 不阻塞）。
  * - lite（缺省）：quality-gates 只跑 --only typecheck,test,test-growth（typecheck×5、4 守卫测试族、
  *   无插桩默认档 test-growth 文件数/CPU 棘轮）；不跑 coverage 整包插桩与 metrics 门，test-budget
  *   （依赖 coverage.json timing 对账）记非阻塞 SKIP 并写入 disclosures。
@@ -39,7 +39,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const SKILL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const GATE_IDS = ['unit-default', 'changeset', 'test-hygiene', 'stale-ctx', 'smoke', 'quality-gates', 'test-budget']
+const GATE_IDS = ['unit-default', 'changeset', 'test-hygiene', 'stale-ctx', 'smoke', 'pi-upgrade', 'quality-gates', 'test-budget']
 const LITE_QG_GROUPS = 'typecheck,test,test-growth'
 const TIER_IDS = ['lite', 'pro']
 const MAX_STDOUT_BUFFER = 8 * 1024 * 1024
@@ -308,6 +308,37 @@ async function main() {
         record('smoke', 'PASS', Date.now() - t0, j ? `${j.entryCount} 个扩展入口真实 pi 加载通过` : 'smoke exit 0')
       } else {
         record('smoke', 'FAIL', Date.now() - t0, j ? `${j.reason ?? ''}\n${JSON.stringify(j.failures ?? [], null, 2)}` : tail(r.output, 25))
+      }
+    }
+  }
+
+  // 6.5 pi-upgrade（pi 新版本发现 + 已用 API 兼容性，纯机器规则、离线可用；新版本兼容风险 WARN 不阻塞）
+  if (selected('pi-upgrade')) {
+    const t0 = Date.now()
+    const script = join(SKILL_DIR, 'scripts', 'pi-upgrade-gate.mjs')
+    if (!existsSync(script)) {
+      record('pi-upgrade', 'SKIP', 0, `skill 内脚本缺失: ${script}（skill 实体损坏，请检查 .agents symlink）`)
+    } else {
+      const outJson = join(logDir, 'pi-upgrade-result.json')
+      const r = await runLog('pi-upgrade', 'node', [script, '--json', '--out', outJson])
+      const j = existsSync(outJson) ? readLogJson(outJson) : extractJson(r.output)
+      if (r.status !== 0 || !j?.verdict) {
+        record('pi-upgrade', 'FAIL', Date.now() - t0, `pi-upgrade-gate 输出不可解析（exit=${r.status}）：${tail(r.output, 20)}\n处置：检查 --repo/PI_UPGRADE_REPO 指向的 pi git 仓库是否有效；或先单跑 node ${script} --self-test 排查脚本本身`, { kind: 'tool-error' })
+      } else if (j.verdict === 'skip-no-repo') {
+        const reason = '本机未找到可用 pi git 仓库（--repo / PI_UPGRADE_REPO 未指定，动态候选均未命中），跳过新版本兼容检查——skip 已披露，非静默绿'
+        disclosures.push(`pi-upgrade ${reason}`)
+        record('pi-upgrade', 'SKIP', Date.now() - t0, `${reason}；恢复：export PI_UPGRADE_REPO=<pi 仓库 git-dir 或工作树> 后 node machine-gates.mjs --base ${opts.base} --tier ${opts.tier} --only pi-upgrade 复跑`)
+      } else if (j.verdict === 'no-update') {
+        record('pi-upgrade', 'PASS', Date.now() - t0, `pi 已是最新：本地最新稳定 tag = 声明版本 ${j.currentVersion}，无升级面`)
+      } else if (j.verdict === 'compatible') {
+        record('pi-upgrade', 'PASS', Date.now() - t0, `pi 新版 ${j.currentVersion} → ${j.latestVersion}：已用 API 机械比对零缺失/零变更、Breaking 与 piAnchor 零命中——dev-merge 阶段可直接按 SKILL.md「pi 机械升级应用」执行升级（独立 commit，不夹带业务改动；不执行则 WARN 缺席，升级与否由本次合并负责人决定）`)
+      } else {
+        const miss = j.missingUsedExports?.length ?? 0
+        const chg = j.changedUsedDeclarations?.length ?? 0
+        const brk = j.breakingHits?.length ?? 0
+        const anc = j.anchorMissing?.length ?? 0
+        warnings.push(`pi-upgrade: pi ${j.currentVersion} → ${j.latestVersion} 兼容风险：缺失导出 ${miss} / 声明变更 ${chg} / Breaking 命中已用 API ${brk} / piAnchor 失效 ${anc}——升级前需人工复核（完整清单见 .review/machine-gates-logs/pi-upgrade-result.json）`)
+        record('pi-upgrade', 'WARN', Date.now() - t0, `WARN（不阻塞合并）：pi ${j.currentVersion} → ${j.latestVersion} 存在兼容风险——缺失导出 ${miss}、声明变更 ${chg}、Breaking 命中已用 API ${brk}、piAnchor 失效 ${anc}。处置：逐条复核明细后决定升级方案或显式跳过升级（记入汇报）；若仍要升级，按 SKILL.md「pi 机械升级应用」执行并先修列出的漂移项。明细字段：missingUsedExports / changedUsedDeclarations / breakingHits / anchorMissing`)
       }
     }
   }

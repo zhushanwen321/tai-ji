@@ -75,6 +75,7 @@ node "$(git rev-parse --show-toplevel)/.agents/skills/dev-merge/scripts/machine-
 | `test-hygiene`（新增） | skill 内置增量 AST 检查（三点 diff 对 `merge-base..HEAD`）：①被改动的 `it/test` 块全弱断言（`toBeDefined`/`toBeTruthy`/`toBeFalsy`/无参 `toHaveBeenCalled` 等，DOM `.exists()` 与具体值断言豁免）；②同 describe 路径下重名 `it` 标题；③新增未挂门控的 `exec`/`execSync` 子进程调用。另有 `*ForTest`/`__*` 新增导出 WARN | 换具体值/结构断言、区分或合并重名用例、子进程挂 `TAIJI_TEST_INTEGRATION` 门控（或按 TEST-STRATEGY 合法豁免）。WARN 项披露即可 |
 | `stale-ctx`（新增） | `scripts/check-stale-ctx-audit-coverage.mjs`（原孤儿守卫，防新扩展绕过 stale 语义审计，原只在没人调的 `extensions:lint` 里） | 按报错补登普查表或修包清单；脚本不存在时记 SKIP 并披露 |
 | `smoke` | skill 内 `pi-extension-smoke.mjs`：真实 pi 加载本 worktree 全部扩展入口（零 LLM） | 按失败入口修 `package.json#main` 或加载期崩溃；`skip`（pi 不可用）不阻塞但必须披露 |
+| `pi-upgrade`（新增） | skill 内 `pi-upgrade-gate.mjs`：读本地 pi git 仓库 tags 找最新稳定版，有新版则机械比对 taiji 已用 `@earendil-works/*` 包与符号（扫 packages/extensions/apps 源码 import 面，含 import type/子路径）在新 tag 的导出面缺失/变更、两版本间 CHANGELOG Breaking Changes 与已用 API 交集、`docs/pi-semantics.json` piAnchor 在新 tag 是否仍可机械定位（旧 tag 基线 token 过滤，无法机械映射的锚点如实披露不计缺失）；默认离线（本地 tags，不 fetch），零 LLM | verdict 映射：`no-update`/`compatible` → PASS；`review-required`（缺失导出/声明变更/Breaking 命中/piAnchor 失效任一非零，或声明与实装版本不一致）→ **WARN 不阻塞**，逐条复核明细后决定升级或显式跳过并记入汇报；`skip-no-repo` → SKIP 披露（`export PI_UPGRADE_REPO=<pi git-dir 或工作树>` 后 `--only pi-upgrade` 复跑）；输出不可解析 → FAIL tool-error。完整结构化报告落 `.review/machine-gates-logs/pi-upgrade-result.json`（verdict/missingUsedExports/changedUsedDeclarations/breakingHits/anchorMissing/anchorUnmapped/upgradeChecklist） |
 | `quality-gates` | `quality-gates.mjs --side dev-merge --base <dev> --json`：`lite` 固定加 `--only typecheck,test,test-growth`（typecheck×5、4 守卫测试族 taste-lint/resources-plugins/builtin-ext-bundle/scripts-guards、无插桩默认档 test-growth 文件数与 CPU 棘轮）；`pro` 不加 `--only` 跑全套五组（另含 coverage 包 ≥80% / 单文件 ≥60%、coverage-blindspot、metrics）；传 `--qg-only` 时两档都按指定组跑 | 见下方「quality-gates FAIL 分型」 |
 | `test-budget` | `pro` 档跑 `check-slow-tests.mjs --budgets`（用 `coverage.json` 的 `timing` 与 junit 按 `--tier coverage` 对账）；**`lite` 档固定非阻塞 SKIP**，理由写入 `disclosures`（coverage 未跑，默认档全量 CPU 预算已由 `unit-default` 承担） | 只做正面优化（mock 重组件/拆套件/消 setup 泄漏），**禁止改 `test-budgets.json` 抬高数字**；无标定前提时门自身判 SKIP，如实披露不阻塞 |
 
@@ -88,7 +89,26 @@ node "$(git rev-parse --show-toplevel)/.agents/skills/dev-merge/scripts/machine-
    - 修完 commit 后优先**定向复跑**失败门：`machine-gates.mjs --base <dev-branch> --tier <lite|pro> --only quality-gates`（也可传 `--qg-only typecheck,test` 等组缩小范围；`pro` 复跑 coverage 用 `--qg-only coverage`）。
    - **pro 档 coverage 门测试失败的额外归因要求**：pro 的 `coverage` 子组带 `TAIJI_TEST_INTEGRATION=1` 整包跑，若红因是未改动 `src/` 的 OS 集成测试（如 `fs.watch` 超时）而非改动代码或覆盖率不达标，先单独无插桩复跑该失败测试文件并记录归因，不得直接放宽覆盖率阈值或给快照 `accept`；仅覆盖率数值不达标按补测试/豁免裁决正常流程处理。
    - 每个失败门最多 2 轮修复；仍红停下呈报用户失败详情，**不进第 ④/⑤ 步合并**。
-   - 其它门定向复跑用 `--only test-hygiene`（或 `unit-default` / `changeset` / `stale-ctx` / `smoke` / `test-budget` 组合，复跑时同样带 `--tier`），不必每次重跑全套。
+   - 其它门定向复跑用 `--only test-hygiene`（或 `unit-default` / `changeset` / `stale-ctx` / `smoke` / `pi-upgrade` / `test-budget` 组合，复跑时同样带 `--tier`），不必每次重跑全套。
+
+### pi-upgrade 门：判定与 pi 机械升级应用
+
+`pi-upgrade` 是纯机器规则门（`pi-upgrade-gate.mjs`，自包含零第三方依赖，`node <skill>/scripts/pi-upgrade-gate.mjs --self-test` 可独立自检）：
+
+1. **版本发现**：当前版本 = 根 package.json 的 `@earendil-works/pi-coding-agent` 声明（并与 node_modules 实装对账，不一致记入 `details.versionMismatch` 并判 review-required）；最新版 = 本地 pi git 仓库 tags（`v*` 稳定版，semver 最大）。仓库解析优先级：`--repo` 参数 > `PI_UPGRADE_REPO` 环境变量 > 动态候选（taiji root 的 `..` / `../..` 下探测 `pi-mono-workspace` 工作树或 `.bare`）；不写死绝对路径，显式指定无效报工具错误 exit 2，自动候选落空判 `skip-no-repo`。`--fetch` 显式传参才联网 fetch tags，缺省离线。
+2. **兼容性机械比对**（仅当有新版）：扫描 packages/extensions/apps 源码（排除 node_modules/dist/apps 下 resources 构建产物）import 面两版 `@earendil-works/*` 导出面（git show + 解析 src/index.ts 及 re-export 链）判缺失（export-removed / module-missing）与声明变更（value↔type 翻转）；解析两版间 CHANGELOG Breaking Changes 与已用符号求交；pi-semantics.json piAnchor 在新 tag 的存活检查（旧 tag 基线 token 过滤 + 注释剥离；两 tag 均无 src 对应的 build-only 路径在 `anchorUnmapped` 如实披露，不计失效）。
+3. **与仓库既有门禁分工**：本门是升级前发现；`check-pi-sync.mjs`（派生锚点跟随）与 `check-pi-semantics.mjs`（实装一致 + verifiedWith 探针）在升级提交期/升级后跑，三者不重叠。
+
+**gate 判定 `compatible` 时的机械升级应用**（命令清单已按目标版本插值在报告 `details.upgradeChecklist`，按序执行）：
+
+1. 版本声明 bump：根 package.json devDeps（pi-coding-agent/pi-ai/pi-tui，精确版本禁 caret）→ `packages/runtime/package.json` 双 pin → `extensions/*/*/package.json` pi 依赖跟随（check-pi-sync S5 对账）。
+2. 构建期派生锚点：`.github/workflows/build.yml` `PI_VERSION` env → `scripts/prepare-pi-resources.sh` 默认值 → `packages/shared/src/pi-distribution.ts` `PI_VERSION` 常量 → `packages/shared/src/constants.ts` `KNOWN_PI_API_TYPES`（S6 红时报错打印期望值）。
+3. `ELECTRON_SKIP_BINARY_DOWNLOAD=1 pnpm install` → `pnpm gen:builtin-providers` 重生成快照并同 commit → `bash scripts/prepare-pi-resources.sh` 下载新 pi 二进制（自动缓存）。
+4. 机器门复验：`node scripts/check-pi-sync.mjs` → `node scripts/check-pi-semantics.mjs`（verifiedWith 过期时按报错输出的探针族重验命令跑探针，全绿后把 `docs/pi-semantics.json` verifiedWith 批量更新为新版本再复跑）。
+5. `pnpm test`（unit-default 同口径）确认无回归；升级落**独立 commit**（`chore: upgrade pi to x.y.z`，不夹带业务改动）。
+6. 复跑本门确认 verdict → `no-update`：`node <skill>/scripts/machine-gates.mjs --base <dev-branch> --tier <lite|pro> --only pi-upgrade`。
+
+升级时机由本次合并负责人决定：`compatible` 不强制升级（PASS 放行）；`review-required` 升级前必须逐条复核漂移明细。本分支不实际执行升级时在汇报记一句「pi 有新版 x.y.z，gate 判定 compatible/review-required，未升级」。
 
 ## 5. 第 ③ 步：横切审查（仅 pro 档）
 

@@ -89,7 +89,8 @@ function stripComments(text) {
 }
 
 function gitRun(gitDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) {
-  return execFileSync('git', ['--git-dir', gitDir, ...args], { encoding: 'utf8', maxBuffer })
+  // stderr 显式接管（execFileSync 缺省会把子进程 stderr 直通终端，失败探针会污染门禁输出）
+  return execFileSync('git', ['--git-dir', gitDir, ...args], { encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'pipe'] })
 }
 
 // ── pi 仓库发现与解析 ──────────────────────────────────────────────────
@@ -408,27 +409,40 @@ export function parseExportDeclarations(text) {
   return { exports, stars }
 }
 
-/** 把 exports 子路径映射到 src 内 TS 文件：dist/X.js → src/X.ts；支持通配 ./providers/*。 */
-export function resolveSubpathSource(exportsMap, subpath) {
-  if (!exportsMap) return null
+/**
+ * 把 exports 子路径映射到 src 内 TS 文件：dist/X.js → src/X.ts；支持通配键（./providers/*）。
+ * 无 exports 字段的包回退 main/types（pi-tui 形态）。返回 { src, wildcardValue? } 或 null。
+ */
+export function resolveSubpathSource(pkgJson, subpath) {
+  if (!pkgJson || typeof pkgJson !== 'object') return null
+  const exportsMap = pkgJson.exports
   const key = subpath === '.' ? '.' : `./${subpath}`
-  const entry = exportsMap[key] ?? exportsMap[subpath]
-  if (entry === undefined) return null
-  const target = typeof entry === 'string' ? entry : entry?.import ?? entry?.default ?? entry?.types
+  let target = null
+  let wildcardValue = null
+  if (exportsMap && typeof exportsMap === 'object') {
+    const entry = exportsMap[key] ?? exportsMap[subpath]
+    if (entry !== undefined) {
+      target = typeof entry === 'string' ? entry : entry?.import ?? entry?.default ?? entry?.types
+    } else {
+      for (const [k, v] of Object.entries(exportsMap)) {
+        if (!k.includes('*')) continue
+        const re = new RegExp(`^${escapeRegExp(k).replace(/\\\*/g, '([^/]+)')}$`)
+        const m = key.match(re)
+        if (m) {
+          wildcardValue = m[1]
+          target = typeof v === 'string' ? v : v?.import ?? v?.default ?? v?.types
+          break
+        }
+      }
+    }
+  }
+  if (!target) target = pkgJson.main ?? (typeof pkgJson.types === 'string' ? pkgJson.types : null)
   if (typeof target !== 'string') return null
   let rel = target.replace(/^\.\//, '')
-  if (rel.includes('*')) {
-    // 通配：./dist/providers/*.js ← providers/all
-    const segs = key.replace(/^\.\//, '').split('/')
-    const wildcardSegs = rel.replace(/^\.\//, '').split('/')
-    let value = ''
-    for (let i = 0; i < wildcardSegs.length; i++) {
-      if (wildcardSegs[i] === '*') value = segs[i] ?? ''
-    }
-    rel = rel.replace(/\*/g, value)
-  }
+  if (rel.includes('*')) rel = rel.replace(/\*/g, wildcardValue ?? subpath)
   const src = rel.startsWith('dist/') ? `src/${rel.slice(5)}` : rel
-  return src.replace(/\.(js|mjs|cjs)$/, (ext) => ({ '.js': '.ts', '.mjs': '.mts', '.cjs': '.cts' })[ext] ?? ext)
+  const mapped = src.replace(/\.(js|mjs|cjs)$/, (ext) => ({ '.js': '.ts', '.mjs': '.mts', '.cjs': '.cts' })[ext] ?? ext)
+  return { src: mapped }
 }
 
 /** 在 src 树内解析相对导入目标（./a.ts / ./a.js / ./a / ./a/index）。返回包内相对路径或 null。 */
@@ -505,19 +519,20 @@ function buildSurfaces(readerFrom, readerTo, usedModules, dirMapFrom, dirMapTo) 
       continue
     }
     const pkgDir = pkgDirTo ?? pkgDirFrom
-    const exportsMap = (() => {
+    const pkgJson = (() => {
       const text = readerTo.show(`${pkgDir}/package.json`) ?? readerFrom.show(`${pkgDir}/package.json`)
       try {
-        return text ? JSON.parse(text).exports ?? null : null
+        return text ? JSON.parse(text) : null
       } catch {
         return null
       }
     })()
-    const srcRel = resolveSubpathSource(exportsMap, mod.subpath)
-    if (!srcRel) {
-      out.set(key, { pkg: mod.pkg, subpath: mod.subpath, error: `exports 映射不到源文件（subpath=${mod.subpath}）` })
+    const resolved = resolveSubpathSource(pkgJson, mod.subpath)
+    if (!resolved) {
+      out.set(key, { pkg: mod.pkg, subpath: mod.subpath, error: `exports/main 均映射不到源文件（subpath=${mod.subpath}）` })
       continue
     }
+    const srcRel = resolved.src
     const fromExists = readerFrom.exists(`${pkgDir}/${srcRel}`)
     const toExists = readerTo.exists(`${pkgDir}/${srcRel}`)
     const from = fromExists ? collectExportSurface(readerFrom, pkgDir, srcRel) : { surface: new Map(), unmappedStars: [] }
@@ -571,11 +586,11 @@ export function parseChangelogBreaking(text, fromExclusive, toInclusive) {
 
 // ── pi-semantics.json piAnchor 机械定位检查 ────────────────────────────
 
-/** distPath → src 路径（dist/X.js → src/X.ts）；非 dist 形态原样返回（可能本身指向 src）。 */
+/** distPath → src 路径（dist/X.js → src/X.ts；dist/X.d.ts → src/X.ts）；非 dist 形态原样返回。 */
 function anchorDistToSrc(distPath) {
   if (typeof distPath !== 'string' || !distPath) return null
   if (distPath.startsWith('dist/')) {
-    return 'src/' + distPath.slice(5).replace(/\.(js|mjs|cjs)$/, (e) => ({ '.js': '.ts', '.mjs': '.mts', '.cjs': '.cts' })[e] ?? e)
+    return 'src/' + distPath.slice(5).replace(/\.(d\.mts|d\.cts|d\.ts|mjs|cjs|js)$/, (e) => ({ '.d.ts': '.ts', '.d.mts': '.mts', '.d.cts': '.cts', '.js': '.ts', '.mjs': '.mts', '.cjs': '.cts' })[e] ?? e)
   }
   return distPath
 }
@@ -609,7 +624,8 @@ function checkAnchors(semantics, readerFrom, readerTo, dirMapFrom, dirMapTo) {
     try {
       const files = gitRun(reader.gitDir, ['ls-tree', '-r', '--name-only', `${reader.tag}:${pkgDir}/src`])
       for (const f of files.split('\n').map((s) => s.trim()).filter((s) => s.endsWith('.ts') || s.endsWith('.tsx'))) {
-        const c = reader.show(f)
+        // ls-tree 子树输出的路径相对该子树，需拼回包内全路径
+        const c = reader.show(`${pkgDir}/src/${f}`)
         if (c) text += `\n// ${f}\n${c}`
       }
     } catch { /* src 目录不存在 → 空文本 */ }
@@ -643,12 +659,24 @@ function checkAnchors(semantics, readerFrom, readerTo, dirMapFrom, dirMapTo) {
         unmapped.push({ id, pkg, distPath: anchor?.distPath, symbol: anchor?.symbol, reason: 'symbol 无可机械比对的标识符 token' })
         continue
       }
-      const fileText = readerTo.show(`${pkgDir}/${srcRel}`) ?? ''
-      const inFile = tokens.filter((t) => wordPresent(fileText, t))
-      if (inFile.length === tokens.length) continue // 全部存活
-      const pkgAllText = pkgText(readerTo, pkgDir)
-      const inPkg = tokens.filter((t) => wordPresent(pkgAllText, t))
-      const gone = tokens.filter((t) => !inPkg.includes(t))
+      const fileTextNew = stripComments(readerTo.show(`${pkgDir}/${srcRel}`) ?? '')
+      // 基线过滤：只判「旧 tag 映射文件内确实存在的 token」——描述性英文词（setter/falsy/F6 等）
+      // 在旧版基线不出现，不参与失效判定，避免中文注记里的普通词造成假阳性
+      if (!readerFrom.exists(`${pkgDir}/${srcRel}`)) {
+        unmapped.push({ id, pkg, distPath: anchor?.distPath, symbol: anchor?.symbol, reason: '旧 tag 无基线文件，无法机械比对（文件为新增）' })
+        continue
+      }
+      const fileTextOld = stripComments(readerFrom.show(`${pkgDir}/${srcRel}`) ?? '')
+      const baselineTokens = tokens.filter((t) => wordPresent(fileTextOld, t))
+      if (baselineTokens.length === 0) {
+        unmapped.push({ id, pkg, distPath: anchor?.distPath, symbol: anchor?.symbol, reason: 'token 在旧 tag 基线文件均不出现（描述性文本，无法机械比对）', tokens: tokens })
+        continue
+      }
+      const inFile = baselineTokens.filter((t) => wordPresent(fileTextNew, t))
+      if (inFile.length === baselineTokens.length) continue // 基线 token 全部存活
+      const pkgAllText = stripComments(pkgText(readerTo, pkgDir))
+      const inPkg = baselineTokens.filter((t) => wordPresent(pkgAllText, t))
+      const gone = baselineTokens.filter((t) => !inPkg.includes(t))
       if (gone.length === 0 && inPkg.length > 0) {
         weak.push({ id, pkg, distPath: anchor?.distPath, symbol: anchor?.symbol, foundElsewhereTokens: inPkg })
         continue
@@ -658,7 +686,7 @@ function checkAnchors(semantics, readerFrom, readerTo, dirMapFrom, dirMapTo) {
         pkg,
         distPath: anchor?.distPath,
         symbol: anchor?.symbol,
-        reason: gone.length === tokens.length ? 'symbols-not-found' : 'symbols-partially-found',
+        reason: gone.length === baselineTokens.length ? 'symbols-not-found' : 'symbols-partially-found',
         missingTokens: gone,
       })
     }
@@ -678,17 +706,18 @@ function diffUsedApis(usedModules, surfaces) {
     const s = surfaces.get(key)
     if (!s) continue
     if (s.error) {
-      preExistingUnknown.push({ pkg: mod.pkg, subpath: mod.subpath, symbols: mod.symbols, reason: s.error, files: mod.files.slice(0, 5) })
+      preExistingUnknown.push({ pkg: mod.pkg, subpath: mod.subpath, symbols: mod.symbols, reason: s.error, files: mod.files })
+      continue
+    }
+    if (s.moduleMissingAtTo) {
+      // 整模块在新 tag 消失：单条模块级缺失，不逐符号展开重复计数
+      missingUsedExports.push({ pkg: mod.pkg, subpath: mod.subpath, symbols: mod.symbols, reason: 'module-missing-at-new-tag', files: mod.files })
       continue
     }
     for (const sym of mod.symbols) {
       checkedSymbols++
       const oldKind = s.from.surface.get(sym)
       const newKind = s.to.surface.get(sym)
-      if (s.moduleMissingAtTo) {
-        missingUsedExports.push({ pkg: mod.pkg, subpath: mod.subpath, symbol: sym, usedKind: mod.kindBySymbol[sym] ?? 'unknown', reason: 'module-missing-at-new-tag', files: mod.files.filter((f) => f.includes(sym) || true).slice(0, 3) })
-        continue
-      }
       if (oldKind === undefined) {
         preExistingUnknown.push({ pkg: mod.pkg, subpath: mod.subpath, symbol: sym, usedKind: mod.kindBySymbol[sym] ?? 'unknown', note: '旧 tag 导出面未见该符号（可能本 gate 解析盲区或历史遗留），只登记不判缺失' })
         continue
@@ -925,7 +954,7 @@ async function main() {
 
 function gitToplevel(cwd) {
   try {
-    return execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
+    return execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   } catch {
     return null
   }
@@ -943,3 +972,180 @@ function emit(report, opts) {
   console.error(`[pi-upgrade-gate] ${oneLine}`)
   if (opts.json) console.log(json)
 }
+
+// ── self-test（夹具覆盖 no-update / compatible / 缺失导出 / Breaking 命中 / skip-no-repo）──
+
+function sh(cwd, args) {
+  return execFileSync(args[0], args.slice(1), { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+}
+
+/** 构建夹具 pi 仓库：v1.0.0 → v1.1.0（v1.1.0 删除 bar 导出 + Breaking Changes 提及 bar）。 */
+function buildFixturePiRepo(baseDir) {
+  const repo = join(baseDir, 'pi-mono-fixture')
+  mkdirSync(join(repo, 'packages', 'pi-coding-agent', 'src'), { recursive: true })
+  const write = (rel, content) => {
+    mkdirSync(dirname(join(repo, rel)), { recursive: true })
+    writeFileSync(join(repo, rel), content)
+  }
+  write('packages/pi-coding-agent/package.json', JSON.stringify({
+    name: '@earendil-works/pi-coding-agent', version: '1.0.0', type: 'module',
+    exports: { '.': { import: './dist/index.js' } },
+  }, null, 2))
+  write('packages/pi-coding-agent/src/index.ts', [
+    'export { foo, bar } from "./core.ts";',
+    'export const baz = 1;',
+    'export type { Cfg } from "./core.ts";',
+    '',
+  ].join('\n'))
+  write('packages/pi-coding-agent/src/core.ts', [
+    'export const foo = 1;',
+    'export const bar = 2;',
+    'export const phantom_sym = 3;',
+    'export interface Cfg { a: number }',
+    '',
+  ].join('\n'))
+  write('packages/pi-coding-agent/CHANGELOG.md', [
+    '# Changelog', '', '## [1.0.0] - 2026-01-01', '', '### Added', '- init', '',
+  ].join('\n'))
+  sh(repo, ['git', 'init', '-b', 'main'])
+  sh(repo, ['git', 'config', 'user.email', 'gate@example.invalid'])
+  sh(repo, ['git', 'config', 'user.name', 'gate'])
+  sh(repo, ['git', 'add', '-A'])
+  sh(repo, ['git', 'commit', '-m', 'v1.0.0'])
+  sh(repo, ['git', 'tag', 'v1.0.0'])
+  write('packages/pi-coding-agent/src/index.ts', [
+    'export { foo } from "./core.ts";',
+    'export const baz = 1;',
+    'export type { Cfg } from "./core.ts";',
+    '',
+  ].join('\n'))
+  write('packages/pi-coding-agent/src/core.ts', [
+    'export const foo = 1;',
+    'export interface Cfg { a: number }',
+    '',
+  ].join('\n'))
+  write('packages/pi-coding-agent/CHANGELOG.md', [
+    '# Changelog', '',
+    '## [1.1.0] - 2026-02-01', '',
+    '### Breaking Changes',
+    '- Removed the `bar` export from the root module.', '',
+    '### Changed', '- unrelated change', '',
+    '## [1.0.0] - 2026-01-01', '', '### Added', '- init', '',
+  ].join('\n'))
+  sh(repo, ['git', 'add', '-A'])
+  sh(repo, ['git', 'commit', '-m', 'v1.1.0'])
+  sh(repo, ['git', 'tag', 'v1.1.0'])
+  return repo
+}
+
+/** 构建夹具 taiji 根：版本声明、使用代码、可选 pi-semantics.json。 */
+function buildFixtureTaijiRoot(baseDir, name, { version, imports, semantics }) {
+  const root = join(baseDir, name)
+  mkdirSync(join(root, 'packages', 'app', 'src'), { recursive: true })
+  writeFileSync(join(root, 'package.json'), JSON.stringify({
+    name: 'fixture', private: true, devDependencies: { '@earendil-works/pi-coding-agent': version },
+  }, null, 2))
+  writeFileSync(join(root, 'packages', 'app', 'src', 'index.ts'), imports.join('\n') + '\n')
+  if (semantics) {
+    mkdirSync(join(root, 'docs'), { recursive: true })
+    writeFileSync(join(root, 'docs', 'pi-semantics.json'), JSON.stringify(semantics, null, 2))
+  }
+  return root
+}
+
+function runSelfTest() {
+  const cases = []
+  const assert = (cond, label) => cases.push({ ok: Boolean(cond), label })
+  const base = mkdtempSync(join(tmpdir(), 'pi-upgrade-gate-selftest-'))
+  let exit = 0
+  try {
+    const repo = buildFixturePiRepo(base)
+    const repoGitDir = resolveGitDir(repo)?.gitDir
+    assert(repoGitDir !== undefined && repoGitDir !== null, '夹具 repo 可解析 git-dir')
+
+    // 夹具 A：review-required（缺失导出 bar + Breaking 命中 bar + piAnchor 失效）
+    const rootA = buildFixtureTaijiRoot(base, 'taijiA', {
+      version: '1.0.0',
+      imports: [
+        "import { foo, bar } from '@earendil-works/pi-coding-agent'",
+        "import type { Cfg } from '@earendil-works/pi-coding-agent'",
+        'export const use = (c?: Cfg) => [foo, bar, c]',
+      ],
+      semantics: [
+        {
+          id: 'PS-01', claim: 'fixture anchor', verifiedWith: '1.0.0',
+          piAnchor: [
+            { pkg: 'pi-coding-agent', distPath: 'dist/index.js', symbol: 'baz' },
+            { pkg: 'pi-coding-agent', distPath: 'dist/core.js', symbol: 'phantom_sym' },
+          ],
+          guard: { type: 'observe', note: 'fixture' },
+        },
+      ],
+    })
+    const a = analyzePiUpgrade({ root: rootA, gitDir: repoGitDir })
+    assert(a.verdict === 'review-required', `A verdict=review-required（实际 ${a.verdict}）`)
+    assert(a.isNewVersion === true, 'A isNewVersion')
+    assert(a.latestVersion === '1.1.0', `A latestVersion=1.1.0（实际 ${a.latestVersion}）`)
+    assert(a.missingUsedExports.some((m) => m.symbol === 'bar' && m.reason === 'export-removed'), 'A 缺失导出 bar')
+    assert(!a.missingUsedExports.some((m) => m.symbol === 'foo'), 'A foo 未误报缺失')
+    assert(a.breakingChanges.some((b) => b.version === '1.1.0' && b.hitsUsedApi && b.matchedSymbols.includes('bar')), 'A Breaking 命中 bar')
+    assert(a.breakingChanges.every((b) => b.version !== '1.0.0'), 'A Breaking 不含下界版本（开区间）')
+    assert(Array.isArray(a.anchorMissing) && a.anchorMissing.some((m) => m.symbol === 'phantom_sym' && m.id === 'PS-01'), 'A piAnchor phantom_sym 判失效')
+    assert(Array.isArray(a.anchorUnmapped) === false || a.anchorUnmapped.length === 0, 'A 无 unmapped 锚')
+    assert(a.changedUsedDeclarations.length === 0, 'A 无声明变更误报')
+
+    // 夹具 B：compatible（只用仍存活的 foo/baz/Cfg，无 semantics 文件）
+    const rootB = buildFixtureTaijiRoot(base, 'taijiB', {
+      version: '1.0.0',
+      imports: ["import { foo, baz } from '@earendil-works/pi-coding-agent'"],
+    })
+    const b = analyzePiUpgrade({ root: rootB, gitDir: repoGitDir })
+    assert(b.verdict === 'compatible', `B verdict=compatible（实际 ${b.verdict}）`)
+    assert(b.missingUsedExports.length === 0 && b.changedUsedDeclarations.length === 0, 'B 无缺失/变更')
+    assert(b.breakingChanges.length > 0 && b.breakingHits.length === 0, 'B Breaking 存在但无命中')
+    assert(b.details.upgradeChecklist !== null, 'B 附升级清单')
+
+    // 夹具 C：no-update（声明已等于最新 tag）
+    const rootC = buildFixtureTaijiRoot(base, 'taijiC', {
+      version: '1.1.0',
+      imports: ["import { foo, bar } from '@earendil-works/pi-coding-agent'"],
+    })
+    const c = analyzePiUpgrade({ root: rootC, gitDir: repoGitDir })
+    assert(c.verdict === 'no-update', `C verdict=no-update（实际 ${c.verdict}）`)
+    assert(c.isNewVersion === false, 'C isNewVersion=false')
+
+    // 夹具 D：skip-no-repo（repo 指向不存在目录）
+    let d = null
+    try {
+      d = analyzePiUpgrade({ root: rootB, gitDir: join(base, 'no-such-repo') })
+    } catch { /* analyzePiUpgrade 直接抛错属预期 */ }
+    assert(d === null, 'D 无效 repo 抛错（由 main 映射为工具错误；自动发现落空才 skip-no-repo）')
+    const noRepo = resolvePiRepo({ root: base })
+    assert(noRepo === null, 'D 自动发现落空返回 null → skip-no-repo')
+
+    // 夹具 E：显式无效 repo → 工具错误
+    let eThrew = false
+    try {
+      resolvePiRepo({ repoArg: join(base, 'not-a-repo'), root: base })
+    } catch { eThrew = true }
+    assert(eThrew, 'E 显式无效 repo 抛工具错误')
+
+    const failed = cases.filter((c) => !c.ok)
+    for (const c of cases) console.error(`  ${c.ok ? 'PASS' : 'FAIL'} ${c.label}`)
+    console.error(`[pi-upgrade-gate] self-test: ${cases.length - failed.length}/${cases.length} 通过`)
+    if (failed.length > 0) exit = 1
+  } catch (err) {
+    console.error(`[pi-upgrade-gate] self-test 异常: ${err?.stack ?? err}`)
+    exit = 1
+  } finally {
+    try {
+      rmSync(base, { recursive: true, force: true })
+    } catch { /* 清理失败不影响判定 */ }
+  }
+  return exit
+}
+
+main().catch((err) => {
+  console.error(`[pi-upgrade-gate] 未捕获异常: ${err instanceof Error ? err.stack : err}`)
+  process.exit(2)
+})
