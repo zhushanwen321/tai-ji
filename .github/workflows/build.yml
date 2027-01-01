@@ -307,16 +307,29 @@ jobs:
 
       - name: Resolve pi platform anchors
         # 仅发布构建（upload-artifacts=true）解析锚定：平台包按 app 版本发布（pi-bolt-bundled
-        # 每次 release 重建），PR CI 的 dir-only 构建版本号尚未发布 → 必然 404，且不产出
-        # 可下载产物、不消费锚定。发布路径保留 404 fail-fast（常量与 registry 不一致即红）。
+        # 每次 release 重建，由 release.yml 的 publish-pi-platforms job 排在本 build 之前发到 npm），
+        # PR CI 的 dir-only 构建版本号尚未发布 → 必然 404，且不产出可下载产物、不消费锚定。
+        # 发布路径保留 404 fail-fast（pi 平台包未发成即红，不把缺包带进 manifest）。
         if: inputs.upload-artifacts
         shell: bash
         run: |
-          # 锚定版本取应用实际打包的共享常量，不取 node_modules 的 pi 版本：
-          # 首启下载按该常量请求平台包，常量与 registry 不一致时必须在这里 404 失败。
-          PI_VERSION=$(node --input-type=module -e "import { PI_VERSION } from './packages/shared/src/pi-distribution.ts'; console.log(PI_VERSION)")
+          # 锚定版本 = 应用实际打包的 app 版本（新客户端 ≥0.13.22 按 packageVersion 请求平台包），
+          # 不取 node_modules 的 pi 版本；manifest piAssets 的 tarball/integrity 由此产出。
           PACKAGE_VERSION=$(node -p "require('./apps/electron/package.json').version")
           node scripts/pi-dist/registry-anchor.mjs "$PACKAGE_VERSION" https://registry.npmmirror.com .run/pi-dist/pi-assets.json
+
+      - name: Verify PI_VERSION aliases for legacy clients (<=0.13.21)
+        # ≤0.13.21 旧客户端没有 packageVersion 概念，升级前按 manifest compat.piVersion（= 下游
+        # shared 常量 PI_VERSION）直接请求 /@zhushanwen/pi-binary-<p>@<PI_VERSION>；平台包改按
+        # app 版本发布后该端点 404 → 升级预取失败 → 安装中止（v0.13.22 发出后在野旧客户端全部
+        # 卡死，Intel mac 首报）。pi-bolt-bundled 发布时同一 tarball 双发一份 PI_VERSION 别名，
+        # 这里用同一解析器对权威源做 404 fail-fast：别名缺失 = 双发未落地，不把缺包 release 出去。
+        # 产物不进 manifest（旧客户端不读 piAssets），只作校验。
+        if: inputs.upload-artifacts
+        shell: bash
+        run: |
+          PI_VERSION=$(node --input-type=module -e "import { PI_VERSION } from './packages/shared/src/pi-distribution.ts'; console.log(PI_VERSION)")
+          node scripts/pi-dist/registry-anchor.mjs "$PI_VERSION" https://registry.npmmirror.com .run/pi-dist/pi-assets-legacy-alias.json
 
       - name: Generate manifest
         shell: bash

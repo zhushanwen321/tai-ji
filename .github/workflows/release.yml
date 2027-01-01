@@ -100,14 +100,30 @@ jobs:
           # tsup 产物为 *.js/*.d.ts（ESM，非 pi-extension 的 *.mjs 约定），include 按实际产物格式
           check_pkg @zhushanwen/extension-protocol "multiSelect" --include="*.js" --include="*.d.ts"
 
+  # ── pi 平台包发布（先于 build）──────────────────────────────
+  # build.yml 末尾按 app 版本从 registry 解析平台包锚（manifest piAssets），并校验
+  # PI_VERSION 别名在位（≤0.13.21 旧客户端按 compat.piVersion 取包），平台包必须已发到
+  # npm。此前 pi-bolt-bundled 监听 release:published 排在 build 之后，顺序倒挂，每次发布
+  # 都得在 bump 与 tag 之间手动 dispatch 补一刀（v0.13.22 实录：靠 Release 排队 70 分钟
+  # 才没撞上）。排在 npm-contract-gate 之后、build 之前，tag push 单触发零人工。
+  publish-pi-platforms:
+    name: Publish pi platform packages
+    needs: npm-contract-gate
+    # 与 build 同一放行条件：gate failed → 不发（省掉三平台 bundled 重建）；
+    # gate skipped（prerelease tag，ref 含 '-'）→ 照发（prerelease 构建同样解析锚）。
+    if: ${{ !cancelled() && (needs.npm-contract-gate.result == 'success' || needs.npm-contract-gate.result == 'skipped') }}
+    uses: ./.github/workflows/pi-bolt-bundled.yml
+    secrets: inherit
+
   # ── 三平台并行构建（调用 reusable workflow）──────────────────
   # build 逻辑收敛到 .github/workflows/build.yml，CI 和 release 共用，避免两份漂移。
   build:
     name: Build
-    needs: npm-contract-gate
+    needs: [npm-contract-gate, publish-pi-platforms]
     # gate failed → build 不跑（fail-fast，省掉三平台 mac/win/linux 构建时间）；
     # gate skipped（prerelease tag，ref 含 '-'）→ build 正常跑（prerelease 不受 npm 契约 gate 约束）。
-    if: ${{ !cancelled() && (needs.npm-contract-gate.result == 'success' || needs.npm-contract-gate.result == 'skipped') }}
+    # pi 平台包未发成 → build 不跑（末尾锚解析必然 404，提前在这里红）。
+    if: ${{ !cancelled() && (needs.npm-contract-gate.result == 'success' || needs.npm-contract-gate.result == 'skipped') && needs.publish-pi-platforms.result == 'success' }}
     uses: ./.github/workflows/build.yml
     with:
       upload-artifacts: true
