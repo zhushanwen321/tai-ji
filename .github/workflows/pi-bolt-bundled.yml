@@ -242,11 +242,25 @@ jobs:
       - name: Verify all six PI_VERSION aliases resolvable
         # build.yml 锚解析步骤会对 PI_VERSION 再做一次 registry 权威源 404 fail-fast；这里先在本 job 内
         # 闭环核对，发布半成功（部分平台 alias 漏发）不等到 build 才红。
+        # npm publish 是异步处理（官方提示 "may take a few minutes to become available"），
+        # 立即 view 会撞传播窗口（v0.13.23 发布实录：发布成功、核验 404 红灯）。逐包带间隔重试，
+        # 上限 10 次 × 30s（CI 发布脚本的网络等待，ADR-0190 白名单⑤；上限依据 = npm 官方传播提示）。
         env:
           PI_VERSION: ${{ needs.prepare.outputs.pi_version }}
         run: |
           set -euo pipefail
           for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-arm64; do
-            npm view "@zhushanwen/pi-binary-${p}@${PI_VERSION}" version --registry https://registry.npmjs.org
+            for attempt in $(seq 1 10); do
+              if npm view "@zhushanwen/pi-binary-${p}@${PI_VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+                echo "pi-binary-${p}@${PI_VERSION} resolvable (attempt ${attempt})"
+                break
+              fi
+              if [ "$attempt" -eq 10 ]; then
+                echo "::error::pi-binary-${p}@${PI_VERSION} 不可解析（传播超 5 分钟）——检查 publish 步骤日志确认是否真发成功"
+                exit 1
+              fi
+              echo "pi-binary-${p}@${PI_VERSION} 尚未可见（attempt ${attempt}/10），30s 后重试"
+              sleep 30
+            done
           done
           echo "six PI_VERSION aliases present"
