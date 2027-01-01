@@ -1,4 +1,7 @@
-/** pi 平台分发的唯一矩阵与版本锚点；平台包版本必须逐字等于 pi 上游版本。
+/** pi 平台分发的唯一矩阵与版本锚点。平台包双版本发布（.github/workflows/pi-bolt-bundled.yml）：
+ *  ① version = Taiji app 版本——新客户端（≥0.13.22）按 packageVersion 请求；
+ *  ② version = 本常量 PI_VERSION——≤0.13.21 旧客户端没有 packageVersion 概念，升级前按 manifest
+ *     compat.piVersion（即本常量）请求；缺这个别名旧客户端升级预取 404 中止（v0.13.22 事故）。
  *  运行时（app 主进程 / runtime / 引导链）判定装机与引导一律只读本常量，不读 ambient PI_VERSION env；
  *  env 覆盖仅限 pi-dist 构建脚本作用域（argv/env 形态），否则双锚点各查各版本，装机缺失 fail-visible 失效。 */
 export const PI_VERSION = '1.12.0'

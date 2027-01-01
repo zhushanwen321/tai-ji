@@ -4,24 +4,33 @@ name: pi-bolt-bundled
 # (Pi-Bolt supported platforms) and official Pi fallback packages (unsupported platforms).
 # The Pi-Bolt base (official Pi tree + runtime) is NOT built here: it is reused from the
 # `pi-bolt-v<PI_VERSION>` GitHub Release produced by pi-bolt-base.yml when PI_VERSION changes.
+#
+# 调用方 = release.yml 的 publish-pi-platforms job（workflow_call），排在 build 之前：
+# build.yml 末尾要按 app 版本从 registry 解析平台包锚（manifest piAssets），平台包必须
+# 先于它发到 npm。此前监听 release:published 排在 build 之后，顺序天生倒挂，每次发布
+# 都得在 bump 与 tag 之间手动 dispatch 补一刀（v0.13.22 实录）。workflow_dispatch 仅作
+# 手动重跑 / 补发逃生口。
+#
+# 平台包双版本发布（publish job）：同一份 tarball 发两次——
+#   ① version = Taiji app 版本：新客户端（≥0.13.22）按 packageVersion 请求；
+#   ② version = PI_VERSION：≤0.13.21 旧客户端没有 packageVersion 概念，升级前按 manifest
+#      compat.piVersion 直接请求 /@zhushanwen/pi-binary-<p>@<PI_VERSION>，缺它就 404 →
+#      升级预取失败 → 安装中止（v0.13.22 发出后在野旧客户端全部卡死，Intel mac 首报）。
+# 两者都 skip-if-exists；②用独立 dist-tag，不动 latest。
 on:
-  release:
-    types: [published]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pi-bolt-bundled-${{ github.event.release.tag_name || github.ref_name }}
+  group: pi-bolt-bundled-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     name: Resolve release and base
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (startsWith(github.event.release.tag_name, 'v') && !startsWith(github.event.release.tag_name, 'pi-bolt-'))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -192,8 +201,52 @@ jobs:
               continue
             fi
             # 相对路径必须带 ./ 前缀：不带前缀的 `dir/file.tgz` 会被 npm 当成 github 短链解析
-          # （git ls-remote ssh://git@github.com/dir/file.tgz.git → exit 128）。
-          # --tag latest 必须显式：平台包切换为 app 版本号方案后（0.13.x < 旧 PI 版本方案 1.8.0），
-          # npm 拒绝隐式把 latest 指到更低版本（"You must specify a tag using --tag"）。
-          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc" npm publish "./$f" --access public --tag latest
+            # （git ls-remote ssh://git@github.com/dir/file.tgz.git → exit 128）。
+            # --tag latest 必须显式：平台包切换为 app 版本号方案后（0.13.x < 旧 PI 版本方案 1.8.0），
+            # npm 拒绝隐式把 latest 指到更低版本（"You must specify a tag using --tag"）。
+            NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc" npm publish "./$f" --access public --tag latest
           done
+      - name: Publish PI_VERSION aliases for legacy clients (<=0.13.21)
+        # 同一份 tarball 改 package.json version 为 PI_VERSION 再发一份（文件头注释②）。
+        # 重打包沿用 pi-bolt/package.mjs 与 pi-dist.mjs 的同一形态（tar czf -C <staging> package），
+        # 不走 npm pack——两者文件集过滤规则不同，别名包必须与正包逐字节同布局。
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PI_VERSION: ${{ needs.prepare.outputs.pi_version }}
+        run: |
+          set -euo pipefail
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > "$RUNNER_TEMP/.npmrc"
+          for f in platform-tarballs/*.tgz; do
+            META=$(tar -xOf "$f" package/package.json)
+            NAME=$(printf '%s' "$META" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).name))")
+            if npm view "${NAME}@${PI_VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "skip ${NAME}@${PI_VERSION} alias (already published)"
+              continue
+            fi
+            work=$(mktemp -d)
+            tar -xzf "$f" -C "$work"
+            node -e '
+              const fs = require("node:fs");
+              const p = process.argv[1];
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              pkg.version = process.argv[2];
+              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+            ' "$work/package/package.json" "$PI_VERSION"
+            alias="$work/${NAME#@zhushanwen/}-${PI_VERSION}.tgz"
+            tar -czf "$alias" -C "$work" package
+            # alias 是 mktemp 的绝对路径，不加 ./ 前缀（"./$abs" 会被拼成相对路径，npm ENOENT）；
+            # ./ 守卫只对相对路径有意义（防 dir/file.tgz 被当 github 短链），绝对路径无歧义。
+            NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc" npm publish "$alias" --access public --tag "pi-${PI_VERSION}"
+            rm -rf "$work"
+          done
+      - name: Verify all six PI_VERSION aliases resolvable
+        # build.yml 锚解析步骤会对 PI_VERSION 再做一次 registry 权威源 404 fail-fast；这里先在本 job 内
+        # 闭环核对，发布半成功（部分平台 alias 漏发）不等到 build 才红。
+        env:
+          PI_VERSION: ${{ needs.prepare.outputs.pi_version }}
+        run: |
+          set -euo pipefail
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-arm64; do
+            npm view "@zhushanwen/pi-binary-${p}@${PI_VERSION}" version --registry https://registry.npmjs.org
+          done
+          echo "six PI_VERSION aliases present"

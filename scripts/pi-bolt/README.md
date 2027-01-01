@@ -65,7 +65,8 @@ node scripts/pi-bolt/package.mjs --out .run/pi-bolt/bundle --platform darwin-arm
 ```
 
 - **Pi 基座**（`pi-bolt-v<PI_VERSION>` GitHub Release）：仅 `PI_VERSION` 升级时由 `.github/workflows/pi-bolt-base.yml` 构建；其他 release 复用（base 构建输入包 `pi-bolt-work-<platform>-<piVersion>.tar.gz` 含已构建 Pi 树 + runtime）。
-- **扩展级 bundled**：每次 Taiji release 由 `.github/workflows/pi-bolt-bundled.yml` 用 base 输入 + 当前 staged 扩展重建 4 平台（其中 win32-x64 目前临时走官方 fallback，待 PowerShell Pi-Bolt 构建路径验证）+ 官方 fallback 平台，平台包版本 = Taiji app 版本。
+- **扩展级 bundled**：每次 Taiji release 由 `.github/workflows/pi-bolt-bundled.yml` 用 base 输入 + 当前 staged 扩展重建 4 平台（其中 win32-x64 目前临时走官方 fallback，待 PowerShell Pi-Bolt 构建路径验证）+ 官方 fallback 平台。调用方 = `release.yml` 的 `publish-pi-platforms` job（`workflow_call`，排在 build 之前——build.yml 末尾要从 registry 解析平台包锚）；`workflow_dispatch` 仅作手动重跑 / 补发。
+- **平台包双版本发布**：同一份 tarball 发两次——`version` = Taiji app 版本（新客户端 ≥0.13.22 按 packageVersion 请求）+ `version` = `PI_VERSION`（≤0.13.21 旧客户端按 manifest `compat.piVersion` 请求，缺它升级预取 404 中止，v0.13.22 事故）；两者 skip-if-exists，`PI_VERSION` 别名用独立 dist-tag `pi-<PI_VERSION>` 不动 `latest`。别名重打包沿用 `tar czf -C <staging> package` 同形态，不走 `npm pack`（文件集过滤规则不同）。
 
 ## 补丁
 
