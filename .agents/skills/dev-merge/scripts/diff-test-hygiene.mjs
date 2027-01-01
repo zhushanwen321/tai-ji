@@ -66,6 +66,10 @@ export function parseAddedLines(diffText) {
 
 function isWeakMatcher(m) {
   if (m === null) return true
+  // [HISTORICAL] 2027-01-01：带 .not 的否定 matcher（如 expect(spy).not.toHaveBeenCalled()）
+  // 是对「未调用 / 不存在」的精确契约断言（等价 toHaveBeenCalledTimes(0)），不判弱断言；
+  // 原规则 outermostMatcher 跳过 .not 未记标志，把负向 spy 断言误伤为无参弱断言。
+  if (m.negated) return false
   if (WEAK_SIMPLE_MATCHERS.has(m.name)) return true
   if (m.name === 'toHaveBeenCalled' && m.argCount === 0) return true
   if (m.name === 'toBeGreaterThan' && m.argCount === 1 && m.argText === '0' && m.receiverText.includes('.length')) return true
@@ -86,12 +90,14 @@ export function analyzeTestSource(ts, relPath, text, addedSet) {
   function outermostMatcher(expectCall) {
     let cur = expectCall
     let matcher = null
+    let negated = false
     for (;;) {
       const p = cur.parent
       if (!p || !ts.isPropertyAccessExpression(p) || p.expression !== cur) break
       const propName = p.name.text
       const next = p.parent
       if (propName === 'not') {
+        negated = true
         cur = p
         continue
       }
@@ -102,6 +108,7 @@ export function analyzeTestSource(ts, relPath, text, addedSet) {
           argCount: args.length,
           argText: args.length === 1 ? args[0].getText(sf).trim() : '',
           receiverText: cur.getText(sf),
+          negated,
         }
         cur = next
       } else {
@@ -266,8 +273,10 @@ function runSelftest(ts) {
   it('rejects-strong', () => { await expect(fn()).rejects.toThrow('bad') })
   it('call-strong', () => { expect(fn).toHaveBeenCalledTimes(2) })
   it('bare-call-weak', () => { expect(fn).toHaveBeenCalled() })
+  it('neg-call-strong', () => { expect(fn).not.toHaveBeenCalled() })
+  it('neg-defined-strong', () => { expect(x).not.toBeDefined() })
 })`
-  const wFind = analyzeTestSource(ts, 'x.test.ts', srcWeak, new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]))
+  const wFind = analyzeTestSource(ts, 'x.test.ts', srcWeak, new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]))
   const weakNames = wFind.filter((f) => f.rule === 'weak-assertions').map((f) => f.detail)
   assert(weakNames.length === 3 && weakNames.some((s) => s.includes("it('weak')")) && weakNames.some((s) => s.includes("it('count-zero')")) && weakNames.some((s) => s.includes("it('bare-call-weak')")), '弱断言块精确命中（不误伤强断言/DOM冒烟/调用次数/rejects）')
 
